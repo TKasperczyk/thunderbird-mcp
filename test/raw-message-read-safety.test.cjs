@@ -185,6 +185,43 @@ describe("raw message read safety: ordinary unusual MIME remains readable", () =
   });
 });
 
+describe("raw message read safety: unquoted attachment names", () => {
+  const filename = "Signed decision (1).pdf";
+  const type = `application/pdf; name=${filename}`;
+  const disposition = `attachment; filename=${filename}`;
+  const attachment = entity([`Content-Type: ${type}`, `Content-Disposition: ${disposition}`]);
+
+  it("agrees with both parameter parsers on unquoted name and filename values", () => {
+    assert.equal(api.isStrictlyWellFormedRawMime(attachment), true);
+    for (const [value, key] of [[type, "name"], [disposition, "filename"]]) {
+      assert.equal(api.parseRawMimeHeaderValue(value).params[key], filename);
+      const out = { names: [], undecodable: false };
+      api.collectRawMimeParameterNames(value, key, out);
+      assert.deepEqual(out, { names: [filename], undecodable: false });
+    }
+    assertFallback(multipart([attachment]), "clear");
+  });
+
+  for (const [type, parameter] of [
+    ["text/plain", "charset=utf-8 (1) x"],
+    ["multipart/signed", "protocol=checksum v1 (1)"],
+    ["multipart/mixed", "boundary=simple extra (1)"],
+    ["text/plain", "format=flowed text (1)"],
+  ]) {
+    it(`rejects unquoted spaces outside attachment names: ${parameter}`, () => {
+      const part = entity([`Content-Type: ${type}; ${parameter}`]);
+      assert.equal(api.isStrictlyWellFormedRawMime(part), false);
+      assertFallback(multipart([part]), "unknown");
+    });
+  }
+
+  it("withholds unquoted protected names with spaces and parentheses", () => {
+    const part = entity(["Content-Type: application/octet-stream", "Content-Disposition: attachment; filename=Signed decision (1).p7m"]);
+    assert.equal(api.classifyRawMessageEncryption(part, 0, { signedRaw: true }), "unknown");
+    assertFallback(multipart([part]), "unknown");
+  });
+});
+
 describe("raw message read safety: every S/MIME and PGP type/protocol indication withholds", () => {
   const types = [
     "application/pkcs7-mime", "application/x-pkcs7-mime", "application/pkcs7-signature",
