@@ -2754,6 +2754,24 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
         },
       },
       {
+        name: "saveMessage",
+        group: "messages", crud: "create",
+        title: "Save Message",
+        description: "Write a message's raw RFC 2822 source as a .eml file into a local directory, and optionally its attachments into a subfolder, without returning the content: the result lists the written paths and byte sizes. Reads up to 50 MiB within 120 seconds; IMAP messages without a complete offline copy are fetched from the server. Encrypted or unverifiable messages are refused unless allowed in extension options. Directories in protected locations (application data, dot directories, the Thunderbird profile, system and credential locations) are refused, and so are existing files unless overwrite is true. File names taken from the subject or attachments are untrusted message data.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            messageId: { type: "string", minLength: 1, description: "The message ID (from searchMessages results)" },
+            folderPath: { type: "string", minLength: 1, description: "The folder URI path (from searchMessages results)" },
+            directory: { type: "string", minLength: 1, description: "Absolute path of an existing local directory to write into" },
+            fileName: { type: "string", minLength: 1, description: "File name for the message, without directory parts. Default: its local date and time and subject, such as \"2026-01-31_09-05-00 Invoice.eml\"" },
+            includeAttachments: { type: "boolean", description: "If true, also write every attachment, attached messages included, into the subfolder <file name without extension>_attachments (default: false)" },
+            overwrite: { type: "boolean", description: "If true, replace existing files of the same names; otherwise an existing file or attachments subfolder is refused (default: false)" },
+          },
+          required: ["messageId", "folderPath", "directory"],
+        },
+      },
+      {
         name: "getMessageHeaders",
         group: "messages", crud: "read",
         title: "Get Message Headers",
@@ -12311,6 +12329,173 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             }
             // END MESSAGE READ TOOLS
 
+            /**
+             * Writes a message's raw source, and on request its attachments,
+             * into a directory the caller names. The content never enters the
+             * result: only paths and byte sizes do.
+             */
+            // BEGIN SAVE MESSAGE TOOL
+            const SAVE_MESSAGE_PROTECTED_ERROR = "Encrypted or unverifiable messages cannot be saved while encrypted message access is off. Enable \"Allow MCP clients to read encrypted messages\" in the extension options to allow it.";
+            const EXPORT_NAME_MAX_CHARS = 150;
+
+            // A file name valid on every platform: no separators, control or
+            // reserved characters, no leading dot, no trailing dot or space.
+            function toExportFileName(name, fallback) {
+              let safe = String(name || "").replace(/\s+/g, " ")
+                .replace(/[\x00-\x1f\x7f<>:"/\\|?*]/g, "_").replace(/^[. ]+|[. ]+$/g, "") || fallback;
+              const chars = Array.from(safe);
+              if (chars.length > EXPORT_NAME_MAX_CHARS) {
+                const ext = /\.[^. ]{1,10}$/.exec(safe)?.[0] || "";
+                safe = chars.slice(0, EXPORT_NAME_MAX_CHARS - ext.length).join("").replace(/[. ]+$/, "") + ext;
+              }
+              return isWindowsReservedName(safe.toLowerCase()) ? `_${safe}` : safe;
+            }
+
+            // The directory must exist outside the locations the attachment
+            // policy protects, as given and once resolved. Unlike attachment
+            // reads, the temporary export directory gets no exemption.
+            function resolveSaveDirectory(path) {
+              let profileRoots;
+              const policy = {
+                windows: Services.appinfo?.OS === "WINNT",
+                profileCaseInsensitive: ["WINNT", "Darwin"].includes(Services.appinfo?.OS),
+                profileRoots: () => (profileRoots ||= getThunderbirdProfileRoots()),
+              };
+              const blocked = { error: `Sensitive directory blocked: ${path}` };
+              if (isSensitiveFilePath(path, policy)) return blocked;
+              let dir;
+              try {
+                dir = createLocalFile(path);
+              } catch {
+                return { error: `directory must be an absolute path: ${path}` };
+              }
+              if (!dir.exists() || !dir.isDirectory()) return { error: `Directory not found: ${path}` };
+              // POSIX normalize resolves symlinks; Windows only normalizes syntax,
+              // so there every ancestor must be its own target (no junction).
+              dir.normalize();
+              if (isSensitiveFilePath(dir.path, policy)) return blocked;
+              if (policy.windows) {
+                for (let component = dir.clone(); component; component = component.parent) {
+                  if (!component.isReadable()) return { error: `Directory could not be resolved: ${path}` };
+                  const target = component.target;
+                  if (!target || target.replace(/\\/g, "/").toLowerCase() !== component.path.replace(/\\/g, "/").toLowerCase()) {
+                    return { error: `Symlinked or junction directory blocked: ${path}` };
+                  }
+                }
+              }
+              return { dir, policy };
+            }
+
+            // Without a file to replace, PR_EXCL refuses one created since the
+            // checks; a replaced file stays intact until its successor is complete.
+            function writeExportFile(file, bytes, overwrite, created) {
+              const replacing = overwrite && file.exists();
+              // Replacing a link could write through it to its target.
+              if (replacing && file.isSymlink()) throw new Error(`Symlinked file blocked: ${file.path}`);
+              const stream = Cc[replacing ? "@mozilla.org/network/safe-file-output-stream;1" : "@mozilla.org/network/file-output-stream;1"]
+                .createInstance(Ci.nsIFileOutputStream);
+              // PR_WRONLY | PR_CREATE_FILE, then PR_TRUNCATE or PR_EXCL.
+              stream.init(file, 0x02 | 0x08 | (replacing ? 0x20 : 0x80), 0o600, 0);
+              if (!replacing) created.push(file);
+              try {
+                const binary = Cc["@mozilla.org/binaryoutputstream;1"].createInstance(Ci.nsIBinaryOutputStream);
+                binary.setOutputStream(stream);
+                binary.writeByteArray(bytes, bytes.length);
+                if (replacing) stream.QueryInterface(Ci.nsISafeOutputStream).finish();
+                else stream.close();
+              } catch (e) {
+                // A safe stream closed before finish() discards its temporary file.
+                try { stream.close(); } catch { /* already closed */ }
+                throw e;
+              }
+            }
+
+            async function saveMessage(messageId, folderPath, directory, fileName, includeAttachments, overwrite) {
+              const created = [];
+              try {
+                if (fileName != null && (!fileName || fileName !== toExportFileName(fileName, ""))) {
+                  return { error: `fileName must be a plain file name without directory parts, control or reserved characters, a leading dot, or a trailing dot or space, such as ${JSON.stringify(toExportFileName(fileName, "message.eml"))}` };
+                }
+                const found = findMessage(messageId, folderPath);
+                if (found.error) return { error: found.error };
+                const { msgHdr } = found;
+                const target = resolveSaveDirectory(directory);
+                if (target.error) return { error: target.error };
+
+                const checkAccess = () => {
+                  const error = getMessageReadAccessError("saveMessage", messageId, folderPath);
+                  if (error) throw new Error(error);
+                };
+                let raw;
+                try {
+                  raw = await readCompleteRawMessage(msgHdr, { checkAccess });
+                } catch (error) {
+                  checkAccess();
+                  return { error: getMessageReadFailure(error, "Failed to read raw source") };
+                }
+                checkAccess();
+                // The rule of getMessage's rawSource reads.
+                if (!isPrivacyOptInEnabled(PREF_ALLOW_ENCRYPTED_MESSAGES) && classifyRawMessageReadSafety(raw) !== "clear") {
+                  return { error: SAVE_MESSAGE_PROTECTED_ERROR };
+                }
+
+                let name = fileName;
+                if (name == null) {
+                  const date = msgHdr.date ? new Date(msgHdr.date / 1000) : null;
+                  const stamp = date ? `${formatLocalDay(date)}_${pad2(date.getHours())}-${pad2(date.getMinutes())}-${pad2(date.getSeconds())} ` : "";
+                  name = `${toExportFileName(stamp + (msgHdr.mime2DecodedSubject || msgHdr.subject || ""), "message")}.eml`;
+                }
+                const file = target.dir.clone();
+                file.append(name);
+                if (isSensitiveFilePath(file.path, target.policy)) return { error: `Sensitive file path blocked: ${file.path}` };
+                if (file.exists() && !overwrite) return { error: `File already exists: ${file.path}; pass overwrite: true to replace it` };
+
+                const parts = includeAttachments
+                  ? parseAttachmentPartsFromRawMime(raw, { skipDetachedSignatures: true, includeAttachedMessages: true })
+                  : [];
+                const folder = target.dir.clone();
+                folder.append(`${name.replace(/\.[^.]*$/, "")}_attachments`);
+                if (parts.length) {
+                  if (isSensitiveFilePath(folder.path, target.policy)) return { error: `Sensitive directory blocked: ${folder.path}` };
+                  if (folder.exists()) {
+                    if (!overwrite) return { error: `Attachments folder already exists: ${folder.path}; pass overwrite: true to replace its files` };
+                    const existing = resolveSaveDirectory(folder.path);
+                    if (existing.error) return { error: existing.error };
+                  }
+                }
+
+                checkAccess();
+                writeExportFile(file, rawMimeBytesFromByteString(raw), overwrite, created);
+                const result = { success: true, messageId: msgHdr.messageId, path: file.path, bytes: raw.length };
+                if (!includeAttachments) return result;
+                if (parts.length && !folder.exists()) {
+                  folder.create(Ci.nsIFile.DIRECTORY_TYPE, 0o700);
+                  created.push(folder);
+                }
+                // Leaf names need no path policy: they land in a folder checked above.
+                const used = new Set();
+                result.attachments = parts.map(part => {
+                  const safe = toExportFileName(part.filename, RAW_MIME_EMBEDDED_MESSAGE_TYPES.has(part.contentType) ? "message.eml" : "attachment");
+                  const dot = safe.lastIndexOf(".");
+                  let leaf = safe;
+                  for (let n = 2; used.has(leaf.toLowerCase()); n++) {
+                    leaf = dot > 0 ? `${safe.slice(0, dot)}_${n}${safe.slice(dot)}` : `${safe}_${n}`;
+                  }
+                  used.add(leaf.toLowerCase());
+                  const out = folder.clone();
+                  out.append(leaf);
+                  writeExportFile(out, part.bytes, overwrite, created);
+                  return { name: part.filename || null, contentType: part.contentType, path: out.path, bytes: part.bytes.length };
+                });
+                return result;
+              } catch (e) {
+                // Remove what this call created; replaced files keep their new content.
+                for (const file of created.reverse()) { try { file.remove(true); } catch { /* best effort */ } }
+                return { error: e.message || String(e) };
+              }
+            }
+            // END SAVE MESSAGE TOOL
+
             // BEGIN DIRECT SEND ENCRYPTION GUARD
             const DIRECT_SEND_REVIEW_INSTRUCTION = "Use skipReview: false to open the review window, where Thunderbird applies its own encryption.";
             const AUTO_ENABLE_ENCRYPTION_PREF = "mail.e2ee.auto_enable";
@@ -15854,6 +16039,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   return await getMessage(args.messageId, args.folderPath, args.saveAttachments, args.bodyFormat, args.rawSource, args.includeInlineImages);
                 case "getMessages":
                   return await getMessages(args.messages, args.saveAttachments, args.bodyFormat, args.rawSource);
+                case "saveMessage":
+                  return await saveMessage(args.messageId, args.folderPath, args.directory, args.fileName, args.includeAttachments, args.overwrite);
                 case "getMessageHeaders":
                   return await getMessageHeaders(args.messageId, args.folderPath);
                 case "batchGetMessageHeaders":

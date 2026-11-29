@@ -185,6 +185,7 @@ describe('bridge request outcomes', () => {
     ['getMessage', {}],
     ['getMessages', {}],
     ['displayMessage', {}],
+    ['saveMessage', {}],
   ]) {
     it(`${name} ${JSON.stringify(args)} outlasts the extension's 120 s server fetch`, async () => {
       const { runtime, requests } = loadRequests();
