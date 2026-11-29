@@ -216,8 +216,9 @@ describe('Bridge attachment tool routing', () => {
   });
 
   it('lists every production tool that accepts attachments', () => {
-    const names = new Set(loadToolSchema().buildTools().filter(tool => tool.inputSchema.properties.attachments).map(tool => tool.name));
-    assert.ok(names.has('sendMail') && names.has('dryRunCompose'));
+    const names = new Set(loadToolSchema().buildTools()
+      .filter(tool => tool.inputSchema.properties.attachments || tool.inputSchema.properties.addAttachments).map(tool => tool.name));
+    assert.ok(names.has('sendMail') && names.has('dryRunCompose') && names.has('updateDraft'));
     for (const name of names) assert.ok(ATTACHMENT_TOOLS.has(name), `${name} accepts attachments but is not in ATTACHMENT_TOOLS`);
   });
 });

@@ -852,7 +852,9 @@ function isSensitiveFilePath(attachmentPath, { windows = false, exportRoots = []
 // paths like /data/... or the host's /tmp; passing those paths through to the
 // extension fails when file.exists() returns false inside the sandbox. Reading
 // on the bridge side and shipping inline base64 sidesteps the sandbox entirely.
-const ATTACHMENT_TOOLS = new Set(['sendMail', 'saveDraft', 'replyToMessage', 'forwardMessage', 'dryRunCompose']);
+const ATTACHMENT_TOOLS = new Set(['sendMail', 'saveDraft', 'replyToMessage', 'forwardMessage', 'dryRunCompose', 'updateDraft']);
+// The argument holding that array when it is not `attachments`.
+const ATTACHMENT_ARGUMENTS = new Map([['updateDraft', 'addAttachments']]);
 // END BRIDGE ATTACHMENT POLICY
 
 // Minimal MIME map covering common attachment types (documents, images,
@@ -1315,7 +1317,7 @@ function getThunderbirdRequestPolicy(message) {
     // becomes true before validation and dispatch.
     const saveAsDraft = args?.saveAsDraft === true || args?.saveAsDraft === 'true';
     const skipReview = args?.skipReview === true || args?.skipReview === 'true';
-    if (name === 'saveDraft' || (name === 'replyToMessage' && saveAsDraft)) {
+    if (name === 'saveDraft' || name === 'updateDraft' || (name === 'replyToMessage' && saveAsDraft)) {
       checkFolders = 'Drafts';
     } else if (['sendMail', 'replyToMessage', 'forwardMessage'].includes(name) && skipReview) {
       checkFolders = 'the Sent folder and the Outbox';
@@ -1508,8 +1510,9 @@ async function forwardToThunderbird(message) {
 
   while (connInfo) {
     let requestMessage = message;
+    const attachmentKey = ATTACHMENT_ARGUMENTS.get(message.params?.name) || 'attachments';
     if (message.method === 'tools/call' && ATTACHMENT_TOOLS.has(message.params?.name) &&
-        message.params.arguments?.attachments != null) {
+        message.params.arguments?.[attachmentKey] != null) {
       try {
         // Only discovery-verified metadata supplies roots, never tool arguments.
         // Include all verified candidates so failover does not read another
@@ -1518,7 +1521,9 @@ async function forwardToThunderbird(message) {
           .flatMap(candidate => normalizeAttachmentProfileRoots(candidate.profileRoots, process.platform === 'win32'));
         const args = { ...message.params.arguments };
         // Keep the original paths for revalidation if discovery changes on retry.
-        await inlineAttachmentPaths(args, { profileRoots });
+        const staged = { attachments: args[attachmentKey] };
+        await inlineAttachmentPaths(staged, { profileRoots });
+        args[attachmentKey] = staged.attachments;
         requestMessage = { ...message, params: { ...message.params, arguments: args } };
       } catch (e) {
         return { jsonrpc: '2.0', id: message.id, error: { code: -32602, message: e.message } };

@@ -89,6 +89,7 @@ const ALL_TOOLS = [
   { name: "updateMessage", group: "messages", crud: "update" },
   { name: "deleteMessages", group: "messages", crud: "delete" },
   { name: "saveDraft", group: "messages", crud: "create" },
+  { name: "updateDraft", group: "messages", crud: "update" },
   { name: "dryRunCompose", group: "messages", crud: "read" },
   { name: "createFolder", group: "folders", crud: "create" },
   { name: "createVirtualFolder", group: "folders", crud: "create" },

@@ -113,6 +113,7 @@ const mailOperations = [
   ['replyToMessage', { skipReview: 'true' }, /Sent folder and the Outbox/],
   ['forwardMessage', { skipReview: 'true' }, /Sent folder and the Outbox/],
   ['saveDraft', {}, /Drafts/],
+  ['updateDraft', {}, /Drafts/],
   ['replyToMessage', { saveAsDraft: true }, /Drafts/],
   ['replyToMessage', { saveAsDraft: 'true' }, /Drafts/],
 ];

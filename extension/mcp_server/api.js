@@ -2900,6 +2900,58 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
         },
       },
       {
+        name: "updateDraft",
+        group: "messages", crud: "update",
+        title: "Update Draft",
+        description: "Change only the given fields of an existing draft, without opening a compose window. Every field not given is kept from the stored draft: recipients, subject, sender identity, body (HTML or plain text, no signature added), attachments and threading headers. The draft is saved anew and the old one deleted once the new one is stored; the new Message-ID is returned as messageId, with the list of changed fields and the final attachment names. Refuses missing drafts, unknown removeAttachments names, calls that change nothing, encrypted drafts, drafts scheduled by Send Later and drafts with inline (cid:) images. Requires saveDraft to be enabled.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            messageId: { type: "string", minLength: 1, description: "Message ID of the draft to change (from searchMessages)" },
+            folderPath: { type: "string", minLength: 1, description: "Folder URI holding the draft (from searchMessages). Must be accessible under account restrictions, carry the Drafts flag, and match the identity's configured drafts folder." },
+            to: { type: "string", description: "New To recipients (comma-separated); omit to keep the draft's" },
+            cc: { type: "string", description: "New CC recipients (comma-separated); omit to keep, empty string to clear" },
+            bcc: { type: "string", description: "New BCC recipients (comma-separated); omit to keep, empty string to clear" },
+            subject: { type: "string", description: "New subject; omit to keep the draft's" },
+            body: { type: "string", description: "New body, replacing the whole stored body; omit to keep it unchanged" },
+            isHtml: { type: "boolean", description: "Body format; omitted keeps the draft's format. Given without body, converts the stored body to that format." },
+            from: { type: "string", description: "New sender identity (email address or identity ID from listAccounts); omit to keep the draft's" },
+            addAttachments: {
+              type: "array",
+              maxItems: MAX_ATTACHMENTS_PER_MESSAGE,
+              description: "Attachments to add: file paths (strings) or inline objects ({name, contentType, base64}). One whose name equals an existing attachment replaces it.",
+              items: {
+                oneOf: [
+                  { type: "string", description: "Absolute file path to attach" },
+                  {
+                    type: "object",
+                    properties: {
+                      name: { type: "string", minLength: 1, description: "Attachment filename" },
+                      contentType: { type: "string", description: "MIME type, e.g. application/pdf" },
+                      base64: { type: "string", minLength: 1, contentEncoding: "base64", description: "Base64-encoded file content" },
+                      content: { type: "string", minLength: 1, contentEncoding: "base64", description: "Alias for base64 (accepted for backwards compatibility); base64 takes precedence when both are set" },
+                    },
+                    required: ["name"],
+                    anyOf: [
+                      { type: "object", required: ["base64"] },
+                      { type: "object", required: ["content"] },
+                    ],
+                    additionalProperties: false,
+                  },
+                ],
+              },
+            },
+            removeAttachments: {
+              type: "array",
+              maxItems: MAX_ATTACHMENTS_PER_MESSAGE,
+              description: "File names of existing attachments to drop; every name must exist in the draft",
+              items: { type: "string", minLength: 1 },
+            },
+          },
+          required: ["messageId", "folderPath"],
+        },
+      },
+      {
         name: "listCalendars",
         group: "calendar", crud: "read",
         title: "List Calendars",
@@ -12941,6 +12993,24 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               const ids = value.split(" ");
               return ids.length <= maxCount && ids.every(id => id.length <= 998 && /^<[^<>\s@]+@[^<>\s@]+>$/.test(id));
             }
+
+            // A stored draft that saveDraft may replace. The send API deletes via
+            // the header's own folder, which must be the same accessible folder
+            // checked by findMessage, and carry the Drafts flag.
+            function findStoredDraft(messageId, folderPath) {
+              const found = findMessage(messageId, folderPath);
+              if (found.error) return { error: found.error };
+              const folder = found.msgHdr?.folder;
+              if (!folder?.URI || folder.URI !== found.folder?.URI) {
+                return { error: "Cannot replace draft: the message is not stored in the requested Drafts folder" };
+              }
+              let isDrafts = false;
+              try { isDrafts = typeof folder.getFlag === "function" && folder.getFlag(Ci.nsMsgFolderFlags.Drafts); } catch { /* fail closed */ }
+              if (!isDrafts) {
+                return { error: "The draft must be a message in an accessible folder with the Drafts flag" };
+              }
+              return { msgHdr: found.msgHdr, folder };
+            }
             // END DRAFT HELPERS
 
             // BEGIN SAVE DRAFT TOOL
@@ -13031,8 +13101,12 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
              * is stored, the old one is deleted permanently, as Thunderbird's
              * compose window does on every draft save. The new draft gets a new
              * Message-ID, reported as messageId for the next replacement.
+             *
+             * keepHtmlBody (updateDraft only) saves an HTML body as given:
+             * formatBodyHtml strips newlines for compose windows, which would
+             * join the lines of a stored draft's <pre> blocks.
              */
-            function saveDraft(to, subject, body, cc, bcc, isHtml, from, attachments, inReplyTo, references, replaceMessageId, replaceFolderPath, includeSignature, sendAt) {
+            function saveDraft(to, subject, body, cc, bcc, isHtml, from, attachments, inReplyTo, references, replaceMessageId, replaceFolderPath, includeSignature, sendAt, { keepHtmlBody = false } = {}) {
               try {
                 // Omitted or null sendAt keeps the plain draft behavior unchanged.
                 let scheduled = null;
@@ -13091,21 +13165,10 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   if (!replaceFolderPath) {
                     return { error: "replaceMessageId requires replaceFolderPath (the folder URI from searchMessages)" };
                   }
-                  const found = findMessage(replaceMessageId, replaceFolderPath);
-                  if (found.error) return { error: found.error };
-                  // The send API deletes via the header's own folder, which must
-                  // be the same accessible folder checked by findMessage.
-                  const sourceFolder = found.msgHdr?.folder;
-                  if (!sourceFolder?.URI || sourceFolder.URI !== found.folder?.URI) {
-                    return { error: "Cannot replace draft: the message is not stored in the requested Drafts folder" };
-                  }
-                  let isDrafts = false;
-                  try { isDrafts = typeof sourceFolder.getFlag === "function" && sourceFolder.getFlag(Ci.nsMsgFolderFlags.Drafts); } catch { /* fail closed */ }
-                  if (!isDrafts) {
-                    return { error: "replaceMessageId must name a message in an accessible folder with the Drafts flag" };
-                  }
-                  msgToReplace = found.msgHdr;
-                  replaceFolder = sourceFolder;
+                  const draft = findStoredDraft(replaceMessageId, replaceFolderPath);
+                  if (draft.error) return { error: draft.error };
+                  msgToReplace = draft.msgHdr;
+                  replaceFolder = draft.folder;
                 }
 
                 msgComposeParams.type = replaceMessageId
@@ -13138,7 +13201,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 // compose window never runs and never inserts the signature --
                 // we have to append it ourselves. A fetched draft normally has
                 // its signature already, so replacements default to preserving it.
-                composeFields.body = buildBodyWithSignature(body, msgComposeParams.identity, useHtml, isHtml, includeSignature ?? !msgToReplace);
+                composeFields.body = keepHtmlBody && useHtml
+                  ? body
+                  : buildBodyWithSignature(body, msgComposeParams.identity, useHtml, isHtml, includeSignature ?? !msgToReplace);
 
                 const { descs: fileDescs } = filePathsToAttachDescs(attachments);
 
@@ -13189,6 +13254,107 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               }
             }
             // END SAVE DRAFT TOOL
+
+            /**
+             * Changes only the given fields of a stored draft. Recipients,
+             * subject, identity, body, attachments and threading headers that
+             * are not given are read from the draft's stored MIME, and the result
+             * goes through saveDraft's replacement path: the old draft is deleted
+             * only once the new one is saved.
+             */
+            // BEGIN UPDATE DRAFT TOOL
+            const UPDATE_DRAFT_PROTECTED_ERROR = "Cannot update an encrypted or signed draft; use saveDraft with replaceMessageId, or edit it in Thunderbird";
+
+            async function updateDraft(messageId, folderPath, fields = {}) {
+              try {
+                const { to, cc, bcc, subject, body, isHtml, from } = fields;
+                const added = fields.addAttachments ?? [];
+                const removed = fields.removeAttachments ?? [];
+                if (typeof messageId !== "string" || !messageId.trim()) return { error: "messageId must be a non-empty message ID" };
+                if (!folderPath) return { error: "folderPath is required (the Drafts folder URI from searchMessages)" };
+                const draft = findStoredDraft(messageId, folderPath);
+                if (draft.error) return { error: draft.error };
+                if (hasRecordedEncryption(draft.msgHdr)) return { error: UPDATE_DRAFT_PROTECTED_ERROR };
+
+                const checkAccess = () => {
+                  const error = getMessageReadAccessError("updateDraft", messageId, folderPath);
+                  if (error) throw new Error(error);
+                };
+                let raw;
+                try {
+                  raw = await readCompleteRawMessage(draft.msgHdr, { checkAccess });
+                } catch (error) {
+                  checkAccess();
+                  return { error: getMessageReadFailure(error, "Failed to read the draft") };
+                }
+                checkAccess();
+                if (classifyRawMessageReadSafety(raw) !== "clear") return { error: UPDATE_DRAFT_PROTECTED_ERROR };
+                const root = parseRawMimeEntity(raw, { maxDepth: 10 });
+                if (!root) return { error: "Could not parse the stored draft" };
+                const header = name => getRawMimeHeader(root.headers, name);
+                if (header("x-send-later-at")) {
+                  return { error: "The draft is scheduled by Send Later; use saveDraft with replaceMessageId and sendAt to change it" };
+                }
+
+                const parts = parseAttachmentPartsFromRawMime(raw, { includeAttachedMessages: true, includeInlineImages: true });
+                // shortcut: images the HTML shows by cid: would become plain attachments; refused until saveDraft can embed related parts.
+                if (parts.some(part => part.insideRelated || (part.isInline && part.contentId))) {
+                  return { error: "The draft has inline images, which updateDraft cannot carry over; edit it in Thunderbird" };
+                }
+                const existing = parts.map(part => ({
+                  name: part.filename || "attachment",
+                  contentType: part.contentType,
+                  base64: encodeByteStringToBase64(rawMimeToByteString(part.bytes)),
+                }));
+                const missing = removed.filter(name => !existing.some(att => att.name === name));
+                if (missing.length) {
+                  return { error: `The draft has no attachment named ${missing.map(name => JSON.stringify(name)).join(", ")}` };
+                }
+                const addedNames = filePathsToAttachDescs(added, { dryRun: true }).descs.map(desc => desc.name);
+                // An added attachment replaces an existing one of the same name.
+                const dropped = new Set([...removed, ...addedNames]);
+                const kept = existing.filter(att => !dropped.has(att.name));
+
+                const parseAddresses = value => MailServices.headerParser.parseEncodedHeaderW(value || "");
+                const addresses = name => header(name) ? MailServices.headerParser.makeMimeHeader(parseAddresses(header(name))) : "";
+                const old = { to: addresses("to"), cc: addresses("cc"), bcc: addresses("bcc"), subject: decodeMimeHeaderValue(header("subject")) };
+                const next = { to: to ?? old.to, cc: cc ?? old.cc, bcc: bcc ?? old.bcc, subject: subject ?? old.subject };
+                const changed = Object.keys(old).filter(key => next[key] !== old[key]);
+
+                // Thunderbird stores the identity key in drafts; fall back to the From address.
+                const oldEmail = parseAddresses(header("from"))[0]?.email || undefined;
+                const oldIdentity = findIdentity(header("x-identity-key")) || findIdentity(oldEmail);
+                if (from != null && findIdentity(from)?.key !== oldIdentity?.key) changed.push("from");
+
+                const oldBody = extractBodyPartFromRawMime(raw, "html") || { text: "", isHtml: false };
+                // A single-part text body keeps the message's last line break, which saving adds again.
+                if (!root.contentType.value.startsWith("multipart/") && !/base64/i.test(header("content-transfer-encoding"))) {
+                  oldBody.text = oldBody.text.replace(/\r?\n$/, "");
+                }
+                const useHtml = isHtml ?? oldBody.isHtml;
+                let newBody = body ?? oldBody.text;
+                if (body == null && useHtml !== oldBody.isHtml) {
+                  newBody = useHtml ? formatBodyHtml(oldBody.text, false) : stripHtml(oldBody.text);
+                }
+                if (body != null && body !== oldBody.text) changed.push("body");
+                if (useHtml !== oldBody.isHtml) changed.push("isHtml");
+                if (added.length || removed.length) changed.push("attachments");
+                if (!changed.length) return { error: "Nothing to change: every given field equals the draft's current value" };
+
+                // Stored threading headers may be folded; saveDraft wants single spaces.
+                const ids = name => header(name).split(/\s+/).filter(Boolean).join(" ") || undefined;
+                checkAccess();
+                const result = await saveDraft(next.to, next.subject, newBody, next.cc, next.bcc, useHtml,
+                  // An unresolvable old sender fails in saveDraft rather than becoming the default identity.
+                  from ?? oldIdentity?.key ?? oldEmail, [...kept, ...added], ids("in-reply-to"), ids("references"),
+                  messageId, folderPath, false, undefined, { keepHtmlBody: body == null && useHtml && oldBody.isHtml });
+                if (!result.success) return result;
+                return { ...result, changed, attachments: [...kept.map(att => att.name), ...addedNames] };
+              } catch (e) {
+                return { error: e.message || String(e) };
+              }
+            }
+            // END UPDATE DRAFT TOOL
 
             /**
              * Replies to a message with quoted original. Opens a compose window
@@ -15907,6 +16073,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   return await composeMail(args);
                 case "saveDraft":
                   return await saveDraft(args.to, args.subject, args.body, args.cc, args.bcc, args.isHtml, args.from, args.attachments, args.inReplyTo, args.references, args.replaceMessageId, args.replaceFolderPath, args.includeSignature, args.sendAt);
+                case "updateDraft":
+                  return await updateDraft(args.messageId, args.folderPath, args);
                 case "replyToMessage":
                   return await replyToMessage(args.messageId, args.folderPath, args.body, args.replyAll, args.isHtml, args.to, args.cc, args.bcc, args.from, args.attachments, args.skipReview, args.saveAsDraft);
                 case "forwardMessage":

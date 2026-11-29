@@ -6,7 +6,7 @@
 // Classic script: loadSubScript binds `this` to its supplied scope; the
 // Options page binds it to the window. No preference or DOM access lives here.
 this.ToolAccess = (() => {
-  const dependencies = Object.freeze({ dryRunCompose: Object.freeze(["sendMail"]) });
+  const dependencies = Object.freeze({ dryRunCompose: Object.freeze(["sendMail"]), updateDraft: Object.freeze(["saveDraft"]) });
   // Permanent inventory, not a default for unregistered names. Every later
   // tool needs one introduction entry, even if another tool already blocks it.
   const baselineRelease = "0.9.3";
@@ -30,6 +30,7 @@ this.ToolAccess = (() => {
     createVirtualFolder: "0.10.0",
     listVirtualFolders: "0.10.0",
     deleteVirtualFolder: "0.10.0",
+    updateDraft: "0.10.0",
   });
   const stateVersion = 1;
   // Searched version comparisons and preference parsers: none handles our

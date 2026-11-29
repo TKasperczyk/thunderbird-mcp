@@ -835,4 +835,34 @@ describe('Bridge attachment dispatch', () => {
       await new Promise(resolve => server.close(resolve));
     }
   });
+
+  it('inlines updateDraft addAttachments paths and refuses blocked ones before HTTP', async () => {
+    const received = [];
+    const server = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', chunk => { body += chunk; });
+      req.on('end', () => {
+        received.push(JSON.parse(body));
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }));
+      });
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      writeTestConnectionInfo(server.address().port, 'a'.repeat(64));
+      const file = path.join(CONN_DIR, 'agenda.txt');
+      fs.writeFileSync(file, 'updated attachment');
+      const call = addAttachments => ({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+        params: { name: 'updateDraft', arguments: { messageId: 'draft-id', folderPath: 'mailbox://x/Drafts', addAttachments } } });
+      assert.ok((await sendToBridge(call([file]))).result);
+      assert.deepEqual(received[0].params.arguments.addAttachments, [{
+        name: 'agenda.txt', contentType: 'text/plain', base64: Buffer.from('updated attachment').toString('base64'),
+      }]);
+      assert.equal(received[0].params.arguments.attachments, undefined);
+      const refused = path.join(CONN_DIR, '.env');
+      assert.equal((await sendToBridge(call([refused]))).error?.code, -32602);
+      assert.equal(received.length, 1);
+    } finally {
+      await new Promise(resolve => server.close(resolve));
+    }
+  });
 });
