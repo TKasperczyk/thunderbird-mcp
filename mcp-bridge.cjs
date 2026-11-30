@@ -1006,7 +1006,9 @@ async function inspectAttachmentPath(filePath, context) {
 }
 
 function sameFile(left, right) {
-  return left.dev === right.dev && left.ino === right.ino;
+  // Node 24.0 on Windows reports dev 0 from a path stat but the volume serial from fstat.
+  const devKnown = left.dev !== 0 && right.dev !== 0;
+  return left.ino === right.ino && (!devKnown || left.dev === right.dev);
 }
 
 async function readFileHandleExactly(handle, filePath, size) {

@@ -1454,12 +1454,12 @@ describe('Bridge discovery', () => {
     const content = Buffer.from(JSON.stringify({ port: 21000, token: 'a'.repeat(64), pid: 4242 }));
 
     // In-memory win32 filesystem; `resolve` stands in for the native resolver.
-    function makeWindowsDiscoveryOptions(resolve, { statIno = 7, env = {} } = {}) {
+    function makeWindowsDiscoveryOptions(resolve, { statIno = 7, statDev = 1, env = {} } = {}) {
       const opened = [];
       let position = 0;
       const realpathSync = () => assert.fail('the native resolver must be used');
       realpathSync.native = resolve;
-      const fileStat = ino => ({ isFile: () => true, size: content.length, dev: 1, ino, uid: 0, mode: 0o666 });
+      const fileStat = (ino, dev = 1) => ({ isFile: () => true, size: content.length, dev, ino, uid: 0, mode: 0o666 });
       const options = makeTestOptions(root, {
         platform: 'win32',
         uid: null,
@@ -1472,7 +1472,7 @@ describe('Bridge discovery', () => {
           realpathSync,
           openSync(filePath) { opened.push(filePath); position = 0; return 3; },
           fstatSync: () => fileStat(7),
-          statSync: () => fileStat(statIno),
+          statSync: () => fileStat(statIno, statDev),
           readSync(fd, buffer, offset) {
             const count = content.copy(buffer, offset, position);
             position += count;
@@ -1525,6 +1525,18 @@ describe('Bridge discovery', () => {
 
     it('refuses an opened file that is not the confined file', () => {
       const { options } = makeWindowsDiscoveryOptions(expandShortNames, { statIno: 8 });
+      const result = discoverConnectionInfo(options);
+      assert.equal(result.candidates.length, 0);
+      assert.match(reasonFor(result), /changed while being opened/);
+    });
+
+    it('accepts the confined file when the path stat reports dev 0 (Node 24.0 on Windows)', () => {
+      const { options } = makeWindowsDiscoveryOptions(expandShortNames, { statDev: 0 });
+      assert.equal(discoverConnectionInfo(options).candidates.length, 1);
+    });
+
+    it('still refuses a different file when the path stat reports dev 0', () => {
+      const { options } = makeWindowsDiscoveryOptions(expandShortNames, { statDev: 0, statIno: 8 });
       const result = discoverConnectionInfo(options);
       assert.equal(result.candidates.length, 0);
       assert.match(reasonFor(result), /changed while being opened/);
