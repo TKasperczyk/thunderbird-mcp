@@ -144,9 +144,16 @@ function getRuntimeDir({ env, pathImpl, uid }) {
   return null;
 }
 
+function getConnectionTempRoot({ platform, env, pathImpl, osImpl }) {
+  if (platform === 'win32' && env.LOCALAPPDATA && pathImpl.isAbsolute(env.LOCALAPPDATA)) {
+    return pathImpl.join(env.LOCALAPPDATA, 'Temp');
+  }
+  return osImpl.tmpdir();
+}
+
 function getDefaultConnectionFile(context) {
   return context.pathImpl.join(
-    context.osImpl.tmpdir(),
+    getConnectionTempRoot(context),
     THUNDERBIRD_MCP_SUBDIR,
     CONNECTION_FILE_BASENAME
   );
@@ -488,8 +495,8 @@ function isWindowsPathWithin(rootPath, filePath, pathImpl) {
 // Windows has no owner/mode bits to check, so a discovered connection file
 // must resolve inside the current user's own temp directory.
 function resolveConfinedWindowsConnectionFile(filePath, context) {
-  const { fsImpl, osImpl, pathImpl } = context;
-  const tempRoot = realpathNative(fsImpl, osImpl.tmpdir());
+  const { fsImpl, pathImpl } = context;
+  const tempRoot = realpathNative(fsImpl, getConnectionTempRoot(context));
   const realPath = realpathNative(fsImpl, filePath);
   if (!isWindowsPathWithin(tempRoot, realPath, pathImpl)) {
     throw new Error('connection file is outside the current user\'s temp directory');
@@ -941,8 +948,8 @@ function validateAttachmentStat(filePath, stat) {
 
 // Recognize only Thunderbird temp roots, never a root supplied in tool arguments.
 function getAttachmentExportRoots(context) {
-  const { pathImpl, homeDir, platform } = context;
-  const roots = [pathImpl.dirname(getDefaultConnectionFile(context))];
+  const { pathImpl, homeDir, platform, osImpl } = context;
+  const roots = [pathImpl.join(osImpl.tmpdir(), THUNDERBIRD_MCP_SUBDIR)];
   if (platform === 'linux') {
     if (homeDir) roots.push(pathImpl.join(homeDir, ...SNAP_TMP_SUBDIR, THUNDERBIRD_MCP_SUBDIR));
     for (const root of getFlatpakScanRoots(context)) {

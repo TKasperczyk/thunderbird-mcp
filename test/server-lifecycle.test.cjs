@@ -230,7 +230,7 @@ function loadServerLifecycle(overrides = {}) {
       dirsvc: {
         get: (key) => {
           if (state.profileDirs?.[key]) return state.profileDirs[key];
-          if (key !== "TmpD") throw new Error("Directory unavailable");
+          if (key !== "TmpD" && key !== "LocalAppData") throw new Error("Directory unavailable");
           return {
             append() {},
             exists: () => true,
@@ -239,7 +239,7 @@ function loadServerLifecycle(overrides = {}) {
               path: connectionPath,
               append() {},
               exists: () => state.connection !== null,
-              remove() { state.connection = null; },
+              remove() { state.removals++; state.connection = null; },
             }),
           };
         },
@@ -318,10 +318,6 @@ function loadServerLifecycle(overrides = {}) {
     isListenAllEnabled: () => !!state.listenAll,
     PREF_LISTEN_ALL: "extensions.thunderbird-mcp.listenAll",
     readConnectionInfo: () => ({ path: connectionPath, data: state.connection }),
-    removeConnectionInfo() {
-      state.removals++;
-      state.connection = null;
-    },
   };
   if (state.extensionRoot) {
     // Execute the entire Experiment, including getAPI's import order. The

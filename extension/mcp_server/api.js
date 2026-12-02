@@ -55,6 +55,24 @@ function isListenAllEnabled() {
 }
 
 // BEGIN CONNECTION INFO REFRESH HELPERS
+function getConnectionDirectory() {
+  const windows = Services.appinfo.OS === "WINNT";
+  const dir = Services.dirsvc.get(windows ? "LocalAppData" : "TmpD", Ci.nsIFile);
+  if (windows) dir.append("Temp");
+  dir.append("thunderbird-mcp");
+  return dir;
+}
+
+function removeConnectionInfo() {
+  try {
+    const connFile = getConnectionDirectory().clone();
+    connFile.append("connection.json");
+    if (connFile.exists()) connFile.remove(false);
+  } catch {
+    // Best-effort cleanup
+  }
+}
+
 function stopConnectionInfoRefreshTimer() {
   if (globalThis.__tbMcpConnectionInfoRefreshTimer) {
     try {
@@ -3826,9 +3844,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
     // BEGIN CONNECTION INFO READER
     function readConnectionInfo() {
-      const tmpDir = Services.dirsvc.get("TmpD", Ci.nsIFile);
-      tmpDir.append("thunderbird-mcp");
-      const connFile = tmpDir.clone();
+      const connFile = getConnectionDirectory().clone();
       connFile.append("connection.json");
       if (!connFile.exists()) {
         return { path: connFile.path, data: null };
@@ -3845,23 +3861,6 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
       return { path: connFile.path, data: JSON.parse(text) };
     }
     // END CONNECTION INFO READER
-
-    /**
-     * Remove the connection info file during startup or shutdown cleanup.
-     */
-    function removeConnectionInfo() {
-      try {
-        const tmpDir = Services.dirsvc.get("TmpD", Ci.nsIFile);
-        tmpDir.append("thunderbird-mcp");
-        const connFile = tmpDir.clone();
-        connFile.append("connection.json");
-        if (connFile.exists()) {
-          connFile.remove(false);
-        }
-      } catch {
-        // Best-effort cleanup
-      }
-    }
 
     return {
       mcpServer: {
@@ -4292,11 +4291,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             /**
              * Write connection info (port + auth token) to a well-known file
              * so the bridge can discover how to connect.
-             * File: <TmpD>/thunderbird-mcp/connection.json
              */
             function writeConnectionInfo(port, token) {
-              const tmpDir = Services.dirsvc.get("TmpD", Ci.nsIFile);
-              tmpDir.append("thunderbird-mcp");
+              const tmpDir = getConnectionDirectory();
               if (!tmpDir.exists()) {
                 tmpDir.create(Ci.nsIFile.DIRECTORY_TYPE, 0o700);
               } else if (tmpDir.isSymlink()) {
@@ -16709,18 +16706,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
     // END SERVER SHUTDOWN
 
     // Always clean up the connection info file so stale tokens don't linger
-    // (Inlined because getAPI() helpers are not in scope in onShutdown().)
-    try {
-      const tmpDir = Services.dirsvc.get("TmpD", Ci.nsIFile);
-      tmpDir.append("thunderbird-mcp");
-      const connFile = tmpDir.clone();
-      connFile.append("connection.json");
-      if (connFile.exists()) {
-        connFile.remove(false);
-      }
-    } catch {
-      // Best-effort cleanup
-    }
+    removeConnectionInfo();
 
     // Always clean up temp attachment files (even on app shutdown) to avoid
     // leaving sensitive decoded attachments on disk.

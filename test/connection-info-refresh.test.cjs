@@ -49,7 +49,7 @@ describe("connection info refresh decision", () => {
       let closed = false;
       const file = { path: "/fixture/connection.json", append() {}, clone() { return this; }, exists: () => true };
       const helpers = loadConnectionInfoRefreshHelpers({
-        Services: { dirsvc: { get: () => file } },
+        Services: { appinfo: { OS: "Linux" }, dirsvc: { get: () => file } },
         Ci: {},
         Cc: {
           "@mozilla.org/network/file-input-stream;1": { createInstance: () => ({ init() {} }) },

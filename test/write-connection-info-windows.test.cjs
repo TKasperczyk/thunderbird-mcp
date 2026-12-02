@@ -124,7 +124,7 @@ function makeSandbox({ os, tmpDir, profileDirs = {} }) {
       Services: {
         dirsvc: {
           get(key) {
-            if (key === "TmpD") return tmpDir;
+            if (key === (os === "WINNT" ? "LocalAppData" : "TmpD")) return tmpDir;
             const dir = profileDirs[key];
             if (!dir) throw new Error("Directory unavailable");
             return makeProfileFile(dir.path, dir);
@@ -172,7 +172,7 @@ describe("writeConnectionInfo directory hardening", () => {
 
       const result = writeConnectionInfo(8765, "token");
 
-      assert.equal(result, "thunderbird-mcp/connection.json");
+      assert.equal(result, "Temp/thunderbird-mcp/connection.json");
       assert.equal(tmpDir.permissionReads, 0);
       assert.deepEqual(tmpDir.chmodCalls, []);
       assert.deepEqual(JSON.parse(written[0]), { port: 8765, token: "token", pid: 4242 });
@@ -224,12 +224,13 @@ describe("writeConnectionInfo directory hardening", () => {
   }
 
   for (const os of ["WINNT", "Linux", "Darwin"]) {
+    const connectionPath = os === "WINNT" ? "Temp/thunderbird-mcp/connection.json" : "thunderbird-mcp/connection.json";
     it(`creates a missing directory with 0700 on ${os}`, () => {
       const tmpDir = makeTmpDir({ exists: false });
       const { sandbox, written } = makeSandbox({ os, tmpDir });
       const writeConnectionInfo = loadWriteConnectionInfo(sandbox);
 
-      assert.equal(writeConnectionInfo(8765, "token"), "thunderbird-mcp/connection.json");
+      assert.equal(writeConnectionInfo(8765, "token"), connectionPath);
       assert.deepEqual(tmpDir.createCalls, [{ type: 1, permissions: 0o700 }]);
       assert.equal(tmpDir.exists(), true);
       assert.equal(tmpDir.permissionReads, 0);
@@ -258,14 +259,14 @@ describe("writeConnectionInfo directory hardening", () => {
 
         const result = writeConnectionInfo(8770, "new-token");
 
-        assert.equal(result, "thunderbird-mcp/connection.json");
+        assert.equal(result, connectionPath);
         assert.deepEqual(tmpDir.removeCalls, connectionFileExists ? [false] : []);
         assert.deepEqual(tmpDir.events, [
           ...(connectionFileExists ? ["remove"] : []),
           "open", "write", "close",
         ]);
         assert.deepEqual(opened, [{
-          path: "thunderbird-mcp/connection.json",
+          path: connectionPath,
           flags: 0x02 | 0x08 | 0x80,
           permissions: 0o600,
           behavior: 0,

@@ -318,12 +318,12 @@ The "Contact Writes" section controls **Allow contact writes**, which defaults t
 ### 1. Install the extension
 
 ```bash
-git clone https://github.com/TKasperczyk/thunderbird-mcp.git
+git clone --branch fix/windows-stat-dev-zero https://github.com/wombatfish/thunderbird-mcp.git
 ```
 
 Install `dist/thunderbird-mcp.xpi` in Thunderbird (Tools > Add-ons > Install from File), then restart. A pre-built XPI is included in the repo -- no build step needed.
 
-**Automatic updates:** From v0.7.3 on, the add-on auto-updates through Thunderbird's add-on update check. Thunderbird downloads updates in the background and applies them on the next restart; because this add-on uses an experiment API, updates are not live hot-swapped. v0.7.3 is the last build you need to install by hand because older builds have no `update_url` and cannot auto-discover it. Thunderbird ships with `xpinstall.signatures.required=false`, so unsigned auto-updates work out of the box; a profile hardened to require signatures blocks both manual and automatic installs. If updates do not arrive, check the Add-ons gear menu and make sure **Update Add-ons Automatically** is enabled.
+Install updates to this fork from its XPI file. The fork omits the upstream add-on update URL so Thunderbird does not replace the fork with an upstream build.
 
 ### 2. Configure your MCP client
 
@@ -359,7 +359,7 @@ claude mcp add --transport http thunderbird "http://127.0.0.1:<port>/" --header 
 The bridge re-discovers `connection.json` on every cache miss. It tries these locations in order:
 
 1. `THUNDERBIRD_MCP_CONNECTION_FILE`, if set
-2. Native temp dir: `<os.tmpdir()>/thunderbird-mcp/connection.json`
+2. Windows native path: `%LOCALAPPDATA%\Temp\thunderbird-mcp\connection.json`. The bridge uses `<os.tmpdir()>/thunderbird-mcp/connection.json` on other platforms or when `LOCALAPPDATA` is unavailable.
 3. macOS fallback: `/var/folders/*/*/T/thunderbird-mcp/connection.json` owned by the current user
 4. Linux Snap: Thunderbird's live `TMPDIR` from `/proc/<pid>/environ`, plus the official snap fallback under `~/Downloads/thunderbird.tmp`
 5. Linux Flatpak / Betterbird Flatpak: `$XDG_RUNTIME_DIR/app/<id>/thunderbird-mcp/connection.json` and `~/.var/app/<id>/cache/tmp/thunderbird-mcp/connection.json`
@@ -402,7 +402,7 @@ External attachment links, including attachments removed with Thunderbird's **De
 
 ## Security
 
-- **Auth tokens**: The HTTP server requires a session-scoped bearer token. Generated on startup, written to `<TmpD>/thunderbird-mcp/connection.json` with 0600 permissions. The bridge re-discovers that file automatically across native installs, Snap, Flatpak, Betterbird Flatpak, and macOS temp directories.
+- **Auth tokens**: The HTTP server requires a session-scoped bearer token. The add-on generates it on startup and writes it to `connection.json` in the native location above, with 0600 permissions on Unix. The bridge re-discovers the file automatically.
 - **Stable tokens**: Optional stable tokens persist across restarts. The stored token is cleared on uninstall only while the add-on is enabled (best effort). If you disable the add-on before uninstalling, regenerate the token before using it again.
 - **Dynamic port**: Tries ports 8765-8774, records the actual port in the connection file. No hardcoded port dependency.
 - **Account access control**: Restrict which email accounts are visible to MCP clients via the settings page. Changes take effect immediately. A corrupt stored setting is shown as blocked, and saving it unchanged does not lift the restriction.

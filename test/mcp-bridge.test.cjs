@@ -552,6 +552,7 @@ describe('Bridge attachment path policy', () => {
       const tmpDir = path.join(root, WINDOWS_TEMP_SUBDIR);
       const options = makeTestOptions(root, {
         platform: layout === 'windows-temp' ? 'win32' : 'linux',
+        env: { LOCALAPPDATA: path.join(root, 'different-localappdata') },
         osImpl: { tmpdir: () => tmpDir },
       });
       const exportRoot = layout === 'windows-temp' ? path.join(tmpDir, 'thunderbird-mcp')
@@ -1494,6 +1495,15 @@ describe('Bridge discovery', () => {
         assert.equal(discoverConnectionInfo(options).candidates.length, 1);
         assert.deepEqual(opened, [candidate]);
       }
+    });
+
+    it('discovers and confines the connection file under LocalAppData when TMP points elsewhere', () => {
+      const { options, opened } = makeWindowsDiscoveryOptions(expandShortNames, {
+        env: { LOCALAPPDATA: path.win32.dirname(shortTemp) },
+      });
+      options.osImpl.tmpdir = () => 'C:\\Windows\\Temp';
+      assert.equal(discoverConnectionInfo(options).candidates.length, 1);
+      assert.deepEqual(opened, [candidate]);
     });
 
     for (const outside of [
