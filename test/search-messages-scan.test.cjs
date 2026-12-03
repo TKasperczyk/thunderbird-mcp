@@ -133,6 +133,7 @@ function makeHarness({ roots = [makeFolder("INBOX", { count: 3 })], onYield, glo
   const accounts = roots.map(root => ({ key: root.account, incomingServer: { type: "imap", rootFolder: root } }));
   for (const folder of folders.values()) folder.server = accounts.find(account => account.key === folder.account).incomingServer;
   const allowedAccounts = new Set(accounts.map(account => account.key));
+  const disabledTools = new Set();
   const session = makeMailSession();
   const { headerParser, mimeConverter } = loadThunderbirdHeaderParser();
   let notifyingFolder = false;
@@ -160,7 +161,7 @@ function makeHarness({ roots = [makeFolder("INBOX", { count: 3 })], onYield, glo
       for (const folder of folders.values()) folder.invalidateDatabase();
     },
     globals: {
-      isToolEnabled: () => true,
+      isToolEnabled: name => !disabledTools.has(name),
       GlodaMsgSearcher,
       Services: {
         io: { offline },
@@ -220,12 +221,12 @@ function makeHarness({ roots = [makeFolder("INBOX", { count: 3 })], onYield, glo
     snippet("// BEGIN MESSAGE SEARCH", "// END MESSAGE SEARCH"),
     snippet("// BEGIN MESSAGE HEADER READ TOOLS", "// END MESSAGE HEADER READ TOOLS"),
     snippet("// BEGIN UNSUBSCRIBE HEADER PARSER", "// END UNSUBSCRIBE INFO TOOL"),
-    source.match(/^ +const MAILBOX_ADDRESS_PATTERN = .*;$/m)[0],
+    snippet("// BEGIN MAILBOX ADDRESS PATTERNS", "// END MAILBOX ADDRESS PATTERNS"),
     snippet("// BEGIN MCP TEXT SANITIZATION", "// END MCP TEXT SANITIZATION"),
     snippet("// BEGIN TOOL DISPATCH", "// END TOOL DISPATCH"),
   ].join("\n"), runtime);
   harness = {
-    folders, roots, allowedAccounts, timers, searchers, runtime, clock, ...session,
+    folders, roots, allowedAccounts, disabledTools, timers, searchers, runtime, clock, ...session,
     advance(milliseconds) { clock.elapse(milliseconds); },
     setAllowEncrypted(value) { allowEncrypted = value; },
     get yields() { return yields; },
@@ -1102,6 +1103,14 @@ describe("searchMessages cooperative count finalization", () => {
     assert.equal(folder.stats.snapshots, 0, "recheck only the collected candidate keys");
   });
 
+  it("refuses to publish a count when the tool is disabled during validation", async () => {
+    const folder = makeFolder("Inbox", { count: VALIDATION_CHUNK_SIZE + 1 });
+    const h = makeHarness({ roots: [folder], onYield: harness => harness.disabledTools.add("searchMessages") });
+    const result = await h.finishCount(collectedRows(folder));
+    assert.deepEqual(result, { error: "Tool 'searchMessages' is disabled in extension options" });
+    assert.equal(folder.stats.headerReads, VALIDATION_CHUNK_SIZE, "no more keys read after revocation");
+  });
+
   it("rejects deleted, expunged, reused and unreadable keys after a validation yield", async () => {
     const folder = makeFolder("Changing", { count: 751 });
     const h = makeHarness({ roots: [folder], onYield() {
@@ -1645,6 +1654,30 @@ describe("indexed Message-ID search", () => {
     assert.doesNotMatch(JSON.stringify(hit), /Secret subject/);
   });
 
+  it("refuses to return earlier hits after Tool Access is revoked between folders", async () => {
+    const first = makeFolder("First", { messages: [{ messageId: ID }] });
+    const other = makeFolder("Other", { account: "account2" });
+    const h = makeHarness({ roots: [first, other], onYield: harness => harness.disabledTools.add("searchMessages") });
+    const result = await h.search({ query: `mid:${ID}`, folderPath: undefined, offset: 0 });
+    assert.deepEqual(result, { error: "Tool 'searchMessages' is disabled in extension options" });
+    assert.equal(first.stats.contentReads, 0);
+  });
+
+  it("marks an index failure truncated and a clean miss complete", async () => {
+    const folder = makeFolder("Inbox");
+    const h = makeHarness({ roots: [folder] });
+    const args = { query: `mid:${ID}`, offset: 0 };
+    assert.equal((await h.search(args)).truncated, undefined);
+    folder.hooks.direct = () => { throw new Error("Index unreadable"); };
+    const result = await h.search(args);
+    assert.equal(result.truncated, true);
+    assert.deepEqual(result.messages, []);
+    assert.deepEqual(await h.search({ ...args, countOnly: true }), {
+      count: 0, truncated: true, message: result.message,
+    });
+    assert.equal(folder.stats.snapshots, 0);
+  });
+
   it("honors the search deadline between folders", async () => {
     const inbox = makeFolder("Inbox", { messages: [{ messageId: ID }] });
     const root = makeFolder("Root", { isServer: true, children: [inbox] });
@@ -1657,6 +1690,23 @@ describe("indexed Message-ID search", () => {
 });
 
 describe("exact parsed address search", () => {
+  it("matches a quoted local part and excludes the same text in a display name", async () => {
+    const mailbox = '"a b"@example.org';
+    const spoof = '=?UTF-8?Q?=22a_b=22=40example.org?= <someone@example.net>';
+    const folder = makeFolder("Inbox", { messages: [
+      { author: 'Owner <"A B"@example.org>' },
+      { author: spoof, mime2DecodedAuthor: `${mailbox} <someone@example.net>` },
+      { author: "a@example.org", mime2DecodedAuthor: "a@example.org" },
+    ] });
+    const h = makeHarness({ roots: [folder] });
+    for (const operand of [mailbox, `mailto:${mailbox}`]) {
+      const rows = await h.search({ query: `from:${operand}` });
+      assert.deepEqual(rows.map(row => row.id), ["m-0@example.com"]);
+    }
+    const redundantQuotes = await h.search({ query: 'from:"a"@example.org' });
+    assert.deepEqual(redundantQuotes.map(row => row.id), ["m-2@example.com"]);
+  });
+
   for (const [operator, field, decodedField] of [
     ["from", "author", "mime2DecodedAuthor"],
     ["to", "recipients", "mime2DecodedRecipients"],
@@ -1835,6 +1885,45 @@ describe("getUnsubscribeInfo stored outer headers", () => {
     folder.getLocalMsgStream = () => { throw new Error("offline copy missing"); };
     assert.match((await read()).error, TRUNCATED);
     assert.equal(calls.legacy, 1);
+  });
+
+  it("stops a legacy stream at the known stored size or an intervening mbox separator", async () => {
+    const incomplete = "Subject: short original\n";
+    assert.equal(incomplete.length, 24);
+    const next = `From - next record\n${LIST_HEADER}<${TARGET}>${BODY}`;
+    for (const size of [{ offlineMessageSize: incomplete.length, messageSize: 100 },
+      { offlineMessageSize: 0, messageSize: incomplete.length }, {}]) {
+      const { folder, calls, read } = storedFolder(incomplete + next);
+      delete folder.getLocalMsgStream;
+      Object.assign(folder.headers.get(1), size);
+      const result = await read();
+      assert.match(result.error, TRUNCATED);
+      assert.equal(result.https, undefined);
+      assert.equal(calls.legacy, 1);
+      assert.equal(calls.closed, 1);
+      if (size.messageSize) assert.equal(calls.bytes, incomplete.length);
+    }
+    const escaped = storedFolder(`>From - original record\n${incomplete}${next}`);
+    delete escaped.folder.getLocalMsgStream;
+    assert.match((await escaped.read()).error, TRUNCATED);
+  });
+
+  it("rejects recipient-changing mailto fields and rebuilds the URI from validated fields", async () => {
+    const address = "leave+list@example.org";
+    const fieldValue = "second@example.org";
+    for (const name of ["to", "cc", "bcc", "from", "reply-to", "%63C"]) {
+      const { read } = storedFolder(`${LIST_HEADER}<mailto:${address}?${name}=${fieldValue}>${BODY}`);
+      const result = await read();
+      assert.equal(result.mailto, null, name);
+      assert.equal(result.rejected[0].reason, "invalid-mailto-fields", name);
+    }
+    const { read } = storedFolder(`${LIST_HEADER}<mailto:${address}?ignored=discard&subject=Leave%20list&body=One%0ATwo>${BODY}`);
+    const result = await read();
+    assert.equal(result.mailto.address, address);
+    assert.equal(result.mailto.subject, "Leave list");
+    assert.equal(result.mailto.body, "One\nTwo");
+    assert.equal(result.mailto.uri, "mailto:leave%2Blist@example.org?subject=Leave%20list&body=One%0ATwo");
+    assert.deepEqual(Array.from(result.mailto.ignoredFields), ["ignored"]);
   });
 
   it("reports rejected URI entries and does not infer one-click from a duplicate POST header", async () => {

@@ -1463,6 +1463,14 @@ function getThunderbirdProfileRoots() {
 }
 // END THUNDERBIRD PROFILE ROOTS
 let _tempFileCounter = 0;
+// BEGIN MAILBOX ADDRESS PATTERNS
+const MAILBOX_DOMAIN = /[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*/.source;
+const MAILBOX_DOT_ATOM = /[a-z0-9!#$%&'*+/=^_`{|}~-]+/.source;
+const MAILBOX_ADDRESS_PATTERN = new RegExp(`^${MAILBOX_DOT_ATOM}(?:\\.${MAILBOX_DOT_ATOM})*@${MAILBOX_DOMAIN}$`, "i");
+const QUOTED_MAILBOX_LOCAL_PART = /"(?:[^"\\\u0000-\u001f\u007f-\u009f]|\\[\x20-\x7e])*"/.source;
+const QUOTED_MAILBOX_ADDRESS_PATTERN = new RegExp(`^${QUOTED_MAILBOX_LOCAL_PART}@${MAILBOX_DOMAIN}$`, "i");
+// END MAILBOX ADDRESS PATTERNS
+
 // BEGIN SEARCH RESULT LIMITS
 const DEFAULT_MAX_RESULTS = 50;
 const MAX_SEARCH_RESULTS_CAP = 200;
@@ -1604,8 +1612,12 @@ async function waitForRefresh(inFlight, key, timeoutMs, start, request = {}) {
     };
     const fail = error => entry.settle({ status: "error", error: String(error?.message || error) });
     try {
-      const abandonTimer = refreshTimer(REFRESH_ABANDON_MS, () => entry.settle(entry.unconfirmed()));
-      lifecycle.addCleanup(() => abandonTimer.cancel());
+      // Local FolderLoaded events identify only the folder URI. Keep its
+      // listener and ownership until native completion, even without waiters.
+      if (!entry.localOperation) {
+        const abandonTimer = refreshTimer(REFRESH_ABANDON_MS, () => entry.settle(entry.unconfirmed()));
+        lifecycle.addCleanup(() => abandonTimer.cancel());
+      }
       const pending = start(lifecycle);
       if (pending && typeof pending.then === "function") Promise.resolve(pending).catch(fail);
     } catch (error) {
@@ -2529,22 +2541,15 @@ function normalizeRfcMessageId(value) {
 }
 
 function normalizeHeaderMessageId(value) {
-  const normalized = normalizeRfcMessageId(value);
-  if (normalized.messageId) return normalized.messageId;
-  // Some stored IDs are not RFC mailboxes. Keep known-folder lookups for
-  // those IDs, including the angle-bracket shorthand of the header tools.
-  if (typeof value !== "string") return "";
-  const id = value.trim().replace(/^</, "").replace(/>$/, "");
-  return INVALID_MESSAGE_ID_TEXT.test(id) || /^(?:mailto|mid):/i.test(id) || id.includes("://") ? "" : id;
+  // Known-folder operations address stored IDs, which may contain a
+  // literal percent escape or mid: prefix.
+  const id = typeof value === "string" ? value.trim() : "";
+  return id.replace(/^</, "").replace(/>$/, "");
 }
 
 function lookupHeaderInDatabase(db, id) {
-  try {
-    const hdr = db?.getMsgHdrForMessageID?.(id);
-    return hdr && hdr.messageId === id && !(hdr.flags & Ci.nsMsgMessageFlags.Expunged) ? hdr : null;
-  } catch {
-    return null;
-  }
+  const hdr = db.getMsgHdrForMessageID(id);
+  return hdr && hdr.messageId === id && !(hdr.flags & Ci.nsMsgMessageFlags.Expunged) ? hdr : null;
 }
 // END MESSAGE ID LOOKUP HELPERS
 
@@ -4280,6 +4285,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             }
 
             async function finishSearchResults(results, offset, effectiveLimit, sortOrder, countOnly, dedupByMessageId, scan, fullRecipients) {
+              const disabled = { error: "Tool 'searchMessages' is disabled in extension options" };
+              if (!isToolEnabled("searchMessages")) return disabled;
               searchTimeExpired(scan);
               // Recheck after cooperative yields, before dedup can expose locations
               // or a count from an account whose access was revoked during the scan.
@@ -4353,6 +4360,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   index = validateCountChunk(index);
                   if (index < finalResults.length && !searchTimeExpired(scan)) {
                     await new Promise(resolve => Services.tm.dispatchToMainThread(resolve));
+                    if (!isToolEnabled("searchMessages")) return disabled;
                   }
                 }
                 // Apply current permission snapshots to primitive per-account
@@ -7173,10 +7181,20 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 	                if (opMatch) {
 	                  const opMap = { from: 'author', subject: 'subject', to: 'recipients', cc: 'ccList' };
 	                  fieldTarget = opMap[opMatch[1]];
-                  const operand = lowerQuery.slice(opMatch[0].length).trim();
+                  const operand = query.slice(opMatch[0].length).trim();
                   const mailbox = operand.replace(/^mailto:/i, "");
-                  if (fieldTarget !== "subject" && MAILBOX_ADDRESS_PATTERN.test(mailbox)) exactAddress = mailbox;
-	                  queryTokens = operand.split(/\s+/).filter(Boolean);
+                  if (fieldTarget !== "subject") {
+                    if (MAILBOX_ADDRESS_PATTERN.test(mailbox)) {
+                      exactAddress = mailbox.toLowerCase();
+                    } else if (QUOTED_MAILBOX_ADDRESS_PATTERN.test(mailbox)) {
+                      // Thunderbird canonicalizes quoted pairs and removes
+                      // redundant quotes. Compare that same mailbox spelling.
+                      const [address] = MailServices.headerParser.parseDecodedHeader(mailbox, false);
+                      if (!address?.email) return { error: "Could not parse the quoted mailbox address" };
+                      exactAddress = address.email.toLowerCase();
+                    }
+                  }
+	                  queryTokens = operand.toLowerCase().split(/\s+/).filter(Boolean);
 	                } else {
 	                  queryTokens = lowerQuery.split(/\s+/).filter(Boolean);
 	                }
@@ -7578,7 +7596,6 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             const MAX_EVENT_ATTENDEES = 100;
             const MAX_EVENT_OCCURRENCES = 501;
             const MAX_EVENT_EXPANSION = 5000;
-            const MAILBOX_ADDRESS_PATTERN = /^[a-z0-9!#$%&'*+/=^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=^_`{|}~-]+)*@[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/i;
 
             function listCalendars() {
               if (!cal) {
@@ -11012,10 +11029,13 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 const { Offline, Partial } = Ci.nsMsgMessageFlags;
                 if (folder.server?.type && !isLocalMessageStore(folder) &&
                     (!(flags & Offline) || (flags & Partial))) return null;
+                const { offlineMessageSize, messageSize } = msgHdr;
+                const storedSize = offlineMessageSize > 0 ? offlineMessageSize : messageSize;
+                const readLimit = storedSize > 0 ? Math.min(storedSize, OUTER_HEADER_MAX_BYTES) : OUTER_HEADER_MAX_BYTES;
                 stream = openStoredMessageStream(msgHdr);
                 let raw = "";
                 let split;
-                while (raw.length < OUTER_HEADER_MAX_BYTES && !split) {
+                while (raw.length < readLimit && !split) {
                   let available;
                   try {
                     available = stream.available();
@@ -11023,10 +11043,14 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     break; // Closed at end of stream.
                   }
                   if (available <= 0) break;
-                  const chunk = NetUtil.readInputStreamToString(stream, Math.min(available, OUTER_HEADER_MAX_BYTES - raw.length));
+                  const chunk = NetUtil.readInputStreamToString(stream, Math.min(available, readLimit - raw.length));
                   if (!chunk) break;
                   raw += chunk;
-                  split = findRawMimeHeaderBodySplit(raw.replace(MBOX_ENVELOPE_LINE_RE, ""));
+                  const message = raw.replace(MBOX_ENVELOPE_LINE_RE, "");
+                  split = findRawMimeHeaderBodySplit(message);
+                  // The legacy stream can extend into a later mbox record.
+                  const header = split?.header ?? message;
+                  if (/[\r\n]From /.test(header) || (message !== raw && header.startsWith("From "))) return null;
                 }
                 return split ? parseRawMimeHeaders(split.header) : null;
               } catch {
@@ -12939,8 +12963,10 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 if (opened.error) return opened;
                 const { folder, db } = opened;
                 for (const key of lookupKeys) {
-                  const msgHdr = lookupHeaderInDatabase(db, key);
-                  if (msgHdr) resolved.set(key, readHeader(msgHdr));
+                  try {
+                    const msgHdr = lookupHeaderInDatabase(db, key);
+                    if (msgHdr) resolved.set(key, readHeader(msgHdr));
+                  } catch { /* The folder scan will check IDs the index could not resolve. */ }
                 }
                 return { folder };
               }
@@ -13021,8 +13047,10 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 if (opened.error) return opened;
                 for (const id of missing) {
                   if (searchTimeExpired(scan)) break;
-                  const hdr = lookupHeaderInDatabase(opened.db, id);
-                  if (hdr) remember(hdr);
+                  try {
+                    const hdr = lookupHeaderInDatabase(opened.db, id);
+                    if (hdr) remember(hdr);
+                  } catch { /* The folder scan will check IDs the index could not resolve. */ }
                 }
                 return { folder: opened.folder };
               }
@@ -13279,6 +13307,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             // Decoded mailto fields: no control or bidirectional/invisible characters
             // (tab, CR and LF pass this check; CR and LF are rejected outside the body where the fields are decoded).
             const UNSUBSCRIBE_BAD_FIELD_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/;
+            const UNSUBSCRIBE_MAILTO_RECIPIENT_FIELDS = new Set(["to", "cc", "bcc", "from", "reply-to"]);
             const UNSUBSCRIBE_MAX_SUBJECT_CHARS = 200;
             const UNSUBSCRIBE_MAX_BODY_CHARS = 1000;
             // A hostname this tool is willing to contact: DNS labels ending in an
@@ -13385,14 +13414,15 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     result.rejected.push(describeRejectedUnsubscribeTarget(uri, "not-a-single-address"));
                     continue;
                   }
-                  const target = { uri, address, subject: null, body: null, ignoredFields: [] };
+                  const target = { address, subject: null, body: null, ignoredFields: [] };
                   let bad = UNSUBSCRIBE_BAD_FIELD_RE.test(address);
                   for (const pair of bad ? [] : (query === -1 ? "" : rest.slice(query + 1)).split("&")) {
                     if (!pair) continue;
                     const eq = pair.indexOf("=");
-                    const key = (eq === -1 ? pair : pair.slice(0, eq)).toLowerCase();
+                    const key = safeDecodeURIComponent(eq === -1 ? pair : pair.slice(0, eq))?.toLowerCase();
                     const value = safeDecodeURIComponent(eq === -1 ? "" : pair.slice(eq + 1));
-                    if (value === null || UNSUBSCRIBE_BAD_FIELD_RE.test(value) ||
+                    if (!key || UNSUBSCRIBE_MAILTO_RECIPIENT_FIELDS.has(key) ||
+                        value === null || UNSUBSCRIBE_BAD_FIELD_RE.test(value) ||
                         (key !== "body" && /[\r\n]/.test(value)) ||
                         (key === "subject" && value.length > UNSUBSCRIBE_MAX_SUBJECT_CHARS) ||
                         (key === "body" && value.length > UNSUBSCRIBE_MAX_BODY_CHARS)) { bad = true; break; }
@@ -13400,7 +13430,12 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     else if (/^[a-z0-9-]{1,20}$/.test(key) && target.ignoredFields.length < 5) target.ignoredFields.push(key);
                   }
                   if (bad) result.rejected.push(describeRejectedUnsubscribeTarget(uri, "invalid-mailto-fields"));
-                  else result.mailto = target;
+                  else {
+                    const fields = ["subject", "body"].filter(key => target[key] !== null)
+                      .map(key => `${key}=${encodeURIComponent(target[key])}`);
+                    target.uri = `mailto:${encodeURIComponent(address).replace("%40", "@")}${fields.length ? "?" + fields.join("&") : ""}`;
+                    result.mailto = target;
+                  }
                 } else if (name === "http") {
                   result.rejected.push(describeRejectedUnsubscribeTarget(uri, "insecure-scheme"));
                 } else {
@@ -13699,19 +13734,6 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
              */
             async function saveDraft(to, subject, body, cc, bcc, isHtml, from, attachments, inReplyTo, references, replaceMessageId, replaceFolderPath, includeSignature, sendAt) {
               try {
-                // Omitted or null sendAt keeps the plain draft behavior unchanged.
-                let scheduled = null;
-                if (sendAt !== undefined && sendAt !== null) {
-                  scheduled = resolveSendLaterSchedule(sendAt);
-                  if (scheduled.error) return { error: scheduled.error };
-                  // splitAddressHeader/extractAddressEmail do not flatten empty
-                  // groups. Reuse Thunderbird's parser without changing headers.
-                  if (![to, cc, bcc].some(value => typeof value === "string" && value.trim() &&
-                      MailServices.headerParser.parseDecodedHeader(value, false)
-                        .some(address => typeof address.email === "string" && address.email.trim()))) {
-                    return { error: "sendAt requires at least one recipient in To, Cc or Bcc. Omit sendAt to save a plain draft." };
-                  }
-                }
                 if (inReplyTo !== undefined && !isValidMessageIdList(inReplyTo, 1)) {
                   return { error: "inReplyTo must be one bracketed Message-ID (<id@example.com>), at most 998 characters, without whitespace or control characters" };
                 }
@@ -13721,28 +13743,6 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 if (replaceMessageId !== undefined && (typeof replaceMessageId !== "string" || !replaceMessageId.trim())) {
                   return { error: "replaceMessageId must be a non-empty message ID" };
                 }
-                const msgComposeParams = Cc["@mozilla.org/messengercompose/composeparams;1"]
-                  .createInstance(Ci.nsIMsgComposeParams);
-
-                const composeFields = Cc["@mozilla.org/messengercompose/composefields;1"]
-                  .createInstance(Ci.nsIMsgCompFields);
-
-                composeFields.to = to || "";
-                composeFields.cc = cc || "";
-                composeFields.bcc = bcc || "";
-                composeFields.subject = subject || "";
-
-                // Direct draft saves have no originalMsgURI to derive threading.
-                if (inReplyTo !== undefined) {
-                  composeFields.setHeader("In-Reply-To", inReplyTo);
-                  composeFields.references = inReplyTo;
-                }
-                if (references !== undefined) composeFields.references = references;
-                if (scheduled) {
-                  composeFields.setHeader("X-Send-Later-Uuid", scheduled.uuid);
-                  composeFields.setHeader("X-Send-Later-At", scheduled.header);
-                }
-
                 // Resolve the draft to replace BEFORE composing anything: an
                 // unresolvable id must fail the whole call, never silently fall
                 // back to appending a second draft -- that failure mode is
@@ -13773,6 +13773,43 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   }
                   msgToReplace = found.msgHdr;
                   replaceFolder = sourceFolder;
+                }
+
+                // The replacement lookup can yield to changes in Send Safety or Tool Access.
+                // Omitted or null sendAt keeps the plain draft behavior unchanged.
+                let scheduled = null;
+                if (sendAt !== undefined && sendAt !== null) {
+                  scheduled = resolveSendLaterSchedule(sendAt);
+                  if (scheduled.error) return { error: scheduled.error };
+                  // splitAddressHeader/extractAddressEmail do not flatten empty
+                  // groups. Reuse Thunderbird's parser without changing headers.
+                  if (![to, cc, bcc].some(value => typeof value === "string" && value.trim() &&
+                      MailServices.headerParser.parseDecodedHeader(value, false)
+                        .some(address => typeof address.email === "string" && address.email.trim()))) {
+                    return { error: "sendAt requires at least one recipient in To, Cc or Bcc. Omit sendAt to save a plain draft." };
+                  }
+                }
+
+                const msgComposeParams = Cc["@mozilla.org/messengercompose/composeparams;1"]
+                  .createInstance(Ci.nsIMsgComposeParams);
+
+                const composeFields = Cc["@mozilla.org/messengercompose/composefields;1"]
+                  .createInstance(Ci.nsIMsgCompFields);
+
+                composeFields.to = to || "";
+                composeFields.cc = cc || "";
+                composeFields.bcc = bcc || "";
+                composeFields.subject = subject || "";
+
+                // Direct draft saves have no originalMsgURI to derive threading.
+                if (inReplyTo !== undefined) {
+                  composeFields.setHeader("In-Reply-To", inReplyTo);
+                  composeFields.references = inReplyTo;
+                }
+                if (references !== undefined) composeFields.references = references;
+                if (scheduled) {
+                  composeFields.setHeader("X-Send-Later-Uuid", scheduled.uuid);
+                  composeFields.setHeader("X-Send-Later-At", scheduled.header);
                 }
 
                 msgComposeParams.type = replaceMessageId
@@ -15801,6 +15838,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               const started = Date.now();
               const before = refreshFolderCounts(folder);
               const outcome = await waitForFolderRefresh(folder, timeoutMs, { requireFreshUpdate: true, repair });
+              const toolName = repair ? "repairFolder" : "refreshFolder";
+              if (!isToolEnabled(toolName)) return { error: `Tool '${toolName}' is disabled in extension options` };
+              if (!isFolderAccessible(folder)) return { error: `Account not accessible for folder: ${uri}` };
               const after = refreshFolderCounts(folder);
               const result = {
                 success: outcome.status === "loaded",
@@ -16555,9 +16595,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 case "displayMessage":
                   return displayMessage(args.messageId, args.folderPath, args.displayMode);
                 case "deleteMessages":
-                  return deleteMessages(args.messageIds, args.folderPath);
+                  return await deleteMessages(args.messageIds, args.folderPath);
                 case "updateMessage":
-                  return updateMessage(args.messageId, args.messageIds, args.folderPath, args.read, args.flagged, args.addTags, args.removeTags, args.moveTo, args.trash, args.copyTo);
+                  return await updateMessage(args.messageId, args.messageIds, args.folderPath, args.read, args.flagged, args.addTags, args.removeTags, args.moveTo, args.trash, args.copyTo);
                 case "refreshFolder":
                   return await refreshFolder(args.folderPath, args.timeoutMs);
                 case "repairFolder":

@@ -94,6 +94,7 @@ async function main() {
       folderLookup: { getFolderForURL: uri => folders.get(uri) },
       accounts: { findAccountForServer: candidate => candidate === server ? account : null },
     },
+    isToolEnabled: () => true,
     isAccountAllowed: () => true,
     getAllowedAccountIds: () => [ACCOUNT_KEY],
   });

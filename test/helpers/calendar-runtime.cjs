@@ -524,6 +524,7 @@ function loadCalendarRuntime({
     "const ALL_TOOL_NAMES = buildTools().map(tool => tool.name);",
     snippet("// BEGIN TOOL ACCESS STATE", "// END TOOL ACCESS STATE"),
     snippet("// BEGIN TOOL SCHEMA VALIDATOR", "// END TOOL SCHEMA VALIDATOR"),
+    snippet("// BEGIN MAILBOX ADDRESS PATTERNS", "// END MAILBOX ADDRESS PATTERNS"),
     snippet("// BEGIN CALENDAR TOOLS", "// END CALENDAR TOOLS"),
     snippet("// BEGIN OUTBOUND MAIL TOOLS", "// END OUTBOUND MAIL TOOLS"),
     snippet("// BEGIN TOOL CALL DISPATCH", "// END TOOL CALL DISPATCH"),

@@ -92,6 +92,7 @@ function loadFolderTools({
     snippet("// BEGIN SEARCH RESULT HELPERS", "// END SEARCH RESULT HELPERS"),
     snippet("// BEGIN MESSAGE HEADER READ TOOLS", "// END MESSAGE HEADER READ TOOLS"),
     snippet("// BEGIN RAW MIME ATTACHMENT HELPERS", "// END RAW MIME ATTACHMENT HELPERS"),
+    snippet("function isTrashOrDescendant(", "// BEGIN UPDATE MESSAGE TOOL"),
     snippet("// BEGIN UPDATE MESSAGE TOOL", "// END UPDATE MESSAGE TOOL"),
     snippet("function createFolder(", "function deleteFolder("),
     snippet("function moveFolder(", "// BEGIN FILTER TOOL HANDLERS"),

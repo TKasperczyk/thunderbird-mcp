@@ -19,6 +19,7 @@ const FRESH_UPDATE = { requireFreshUpdate: true };
 // Keep the original count fixture on the shared IMAP event-order model.
 function loadRefresh({ type = "imap", offline = false, denied = false, delay = UPDATE_MS, exitCode = 0 } = {}) {
   let harness;
+  const access = { account: !denied, disabled: new Set() };
   const folder = {
     URI: FOLDER_URI, server: { type }, flags: 0, isServer: false,
     total: 10, unread: 2, arrivals: 2, countReads: 0,
@@ -40,11 +41,13 @@ function loadRefresh({ type = "imap", offline = false, denied = false, delay = U
       Services: { io: { offline } },
       Ci: { nsMsgFolderFlags: FLAGS, nsIFolderListener: { event: 0x80 }, nsIMsgImapMailFolder: "imap", nsIMsgMailNewsUrl: "mail-url" },
       MailServices: { mailSession },
-      getAccessibleFolder: uri => denied ? { error: "Account not accessible" }
+      isFolderAccessible: () => access.account,
+      isToolEnabled: name => !access.disabled.has(name),
+      getAccessibleFolder: uri => !access.account ? { error: "Account not accessible" }
         : uri === folder.URI ? { folder } : { error: "Folder not found" },
     },
   });
-  return { ...harness, folder, listeners, mailSession, refresh: timeout => harness.runtime.refreshFolder(folder.URI, timeout ?? WAIT_MS) };
+  return { ...harness, access, folder, listeners, mailSession, refresh: timeout => harness.runtime.refreshFolder(folder.URI, timeout ?? WAIT_MS) };
 }
 
 describe("refreshFolder IMAP completion", () => {
@@ -695,6 +698,45 @@ describe("local folder refresh and repair", () => {
     h.mailSession.fire(h.folder);
     await h.clock.flush();
     assert.equal((await refreshed).status, "loaded");
+  });
+
+  for (const operation of ["refresh", "repair"]) {
+    for (const permission of ["tool", "account"]) {
+      it(`withholds ${operation} counts after ${permission} access changes during the load`, async () => {
+        const h = localFolder();
+        const pending = h[operation]();
+        assert.equal(h.folder.countReads, 2, "only the initial counts were read");
+        if (permission === "tool") h.access.disabled.add(`${operation}Folder`);
+        else h.access.account = false;
+        await h.clock.advance(UPDATE_MS);
+        const result = await pending;
+        assert.match(result.error, permission === "tool" ? /disabled/ : /Account not accessible/);
+        assert.deepEqual(Object.keys(result), ["error"]);
+        assert.equal(h.folder.countReads, 2, "must check current access before reading final counts");
+      });
+    }
+  }
+
+  it("keeps a timed-out refresh's late load event away from a subsequent repair", async () => {
+    const h = localFolder();
+    const update = h.folder.updateFolder;
+    h.folder.updateFolder = () => {};
+    const initial = h.refresh();
+    await h.clock.advance(h.runtime.REFRESH_ABANDON_MS);
+    assert.equal((await initial).status, "timeout");
+    assert.equal(h.listeners.size, 1, "native refresh still owns the listener after the remote abandonment deadline");
+
+    assert.match((await h.repair()).error, /busy/);
+    assert.deepEqual(h.calls, [], "the conflicting repair has not started");
+    h.mailSession.fire(h.folder);
+    await h.clock.flush();
+    assert.equal(h.listeners.size, 0);
+
+    h.folder.updateFolder = update;
+    const repair = h.repair();
+    await h.clock.advance(UPDATE_MS);
+    assert.equal((await repair).indexRebuilt, true);
+    assert.equal(h.folder.updateCalls, 1);
   });
 
   it("refuses locked, server-root, virtual and remote folders without changing their summary", async () => {
