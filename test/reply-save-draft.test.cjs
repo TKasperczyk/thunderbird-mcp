@@ -76,8 +76,10 @@ function loadReply(options = {}) {
       } },
     },
     isToolEnabled(name) { return name === "saveDraft" ? access.saveDraft : access.reply; },
+    readLocatedMessage() { return access.original ? { msgHdr: { folder } } : { error: "Original account access denied" }; },
     isSkipReviewBlocked: () => blocked,
-    findMessage() { calls.finds++; return access.original ? { msgHdr: { folder }, folder } : { error: "Original account access denied" }; },
+    findMessage() { calls.finds++; return access.original ? { msgHdr: { folder }, folder, location: { folderPath: folder.URI, key: 0, id: "original@example.test" } }
+      : { error: "Original account access denied" }; },
     materializeAttachmentDescs: descs => descs,
     buildBodyWithSignature: body => body || "",
     filePathsToAttachDescs(attachments) {

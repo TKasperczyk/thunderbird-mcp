@@ -37,7 +37,7 @@ function loadPreflight(options = {}) {
   const attachments = makeDirectSendAttachments();
   const calls = {
     rawOpenAttempts: 0, rawOpens: 0, rawCloses: 0, rawReads: [], bytesRead: 0, imports: 0,
-    rawServices: [], rawFetches: [], fetchReads: [], fetchBytesRead: 0, fetchCancellations: [],
+    headers: new Map(), references: null, rawServices: [], rawFetches: [], fetchReads: [], fetchBytesRead: 0, fetchCancellations: [],
     mime: [], timers: [], sends: 0, reviews: 0, settlements: 0,
     created: { params: 0, fields: 0, compose: 0, sender: 0 },
   };
@@ -188,12 +188,12 @@ function loadPreflight(options = {}) {
       } },
       "@mozilla.org/messengercompose/composefields;1": { createInstance() {
         calls.created.fields++;
-        return { addAttachment() {}, setHeader() {} };
+        return { addAttachment() {}, setHeader(name, value) { calls.headers.set(name, value); } };
       } },
       "@mozilla.org/messengercompose/compose;1": { createInstance() {
         calls.created.compose++;
         return {
-          initialize(params) { this.params = params; },
+          initialize(params) { this.params = params; calls.references = params.composeFields.references; },
           addMsgSendListener(listener) { this.listener = listener; },
           removeMsgSendListener() {},
           RegisterStateListener() {},
@@ -210,7 +210,8 @@ function loadPreflight(options = {}) {
         throw new Error("Unexpected direct sender");
       } },
     },
-    findMessage: () => ({ msgHdr: hdr, folder }),
+    findMessage: () => ({ msgHdr: hdr, folder, location: { folderPath: "folder", key: hdr.messageKey, id: hdr.messageId } }),
+    readLocatedMessage: () => ({ msgHdr: hdr, folder }),
     setComposeIdentity(params) { params.identity = identity; },
     filePathsToAttachDescs: attachments.convert,
     materializeAttachmentDescs: attachments.materialize,
@@ -237,9 +238,9 @@ function loadPreflight(options = {}) {
   return {
     api: sandbox, calls, clock, attachments,
     limits: vm.runInContext("({ raw: RAW_MESSAGE_MAX_BYTES, html: MAX_HTML_PARSE_BYTES, time: DIRECT_SEND_PREFLIGHT_TIMEOUT_MS })", sandbox),
-    run(tool) {
+    run(tool, messageId = hdr.messageId) {
       const result = tool === "replyToMessage"
-        ? sandbox.replyToMessage(hdr.messageId, "folder", "Reply", false, false,
+        ? sandbox.replyToMessage(messageId, "folder", "Reply", false, false,
           undefined, undefined, undefined, undefined, attachments.entries, true)
         : sandbox.forwardMessage(hdr.messageId, "folder", "to@example.test", "Forward", false,
           undefined, undefined, undefined, attachments.entries, true);
@@ -251,6 +252,14 @@ function loadPreflight(options = {}) {
 // Searched for refusal checks with real attachments and timer cleanup -> found
 // assertNoAttachmentEffects, which is reused; existing suite-local checks cover
 // identity/MIME refusals but have no timer settlement or stream ownership checks.
+if (require.main === module) it("threads a direct reply with the stored Message-ID when the input is bracketed", async () => {
+  const h = loadPreflight();
+  const id = "<original@example.test>";
+  assert.equal((await h.run("replyToMessage", id)).success, true);
+  assert.equal(h.calls.headers.get("In-Reply-To"), id);
+  assert.equal(h.calls.references, id);
+});
+
 function assertPreflightRefused(harness, result) {
   assert.equal(result.success, undefined);
   assert.match(result.error, /skipReview: false/);
@@ -786,6 +795,7 @@ if (require.main === module) describe("direct-send preflight deadline and late c
         const h = loadPreflight({ deferMime: true });
         const pending = h.run(tool);
         await Promise.resolve();
+        await Promise.resolve();
         assert.equal(h.calls.mime.length, 1);
         h.clock.now += elapsed;
         h.calls.deliverMime({ contentType: "text/plain", body: "Original text" });
@@ -802,6 +812,7 @@ if (require.main === module) describe("direct-send preflight deadline and late c
     it(`${tool}: timeout settles once and ignores late callbacks without reading their MIME`, async () => {
       const h = loadPreflight({ deferMime: true });
       const pending = h.run(tool);
+      await Promise.resolve();
       await Promise.resolve();
       const timer = h.calls.timers[0];
       assert.equal(timer.delay, TIME_LIMIT);
@@ -824,6 +835,7 @@ if (require.main === module) describe("direct-send preflight deadline and late c
       const h = loadPreflight();
       const pending = h.run(tool);
       await Promise.resolve();
+      await Promise.resolve();
       assert.equal(h.calls.mime.length, 1);
       assert.equal(h.calls.timers[0].cancelled, true, "The callback completed before the tool resumed");
       h.clock.now += TIME_LIMIT;
@@ -832,6 +844,7 @@ if (require.main === module) describe("direct-send preflight deadline and late c
     it(`${tool}: repeated callbacks after success cannot compose or send again`, async () => {
       const h = loadPreflight({ deferMime: true });
       const pending = h.run(tool);
+      await Promise.resolve();
       await Promise.resolve();
       h.calls.deliverMime({ contentType: "text/plain", body: "Original text" });
       assert.equal((await pending).success, true);

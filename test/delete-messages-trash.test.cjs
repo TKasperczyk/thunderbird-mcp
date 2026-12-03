@@ -23,7 +23,7 @@ function loadDeleteMessages(dependencies) {
   const apiPath = path.resolve(__dirname, "../extension/mcp_server/api.js");
   const source = fs.readFileSync(apiPath, "utf8");
   const startMarker = "function isTrashOrDescendant(folder) {";
-  const endMarker = "function updateMessage(";
+  const endMarker = "// BEGIN UPDATE MESSAGE TOOL";
   const start = source.indexOf(startMarker);
   const end = source.indexOf(endMarker, start);
   assert.ok(start >= 0, "deleteMessages start marker missing");
@@ -31,7 +31,7 @@ function loadDeleteMessages(dependencies) {
 
   const snippet = source.slice(start, end);
   const sandbox = {
-    openFolder: dependencies.openFolder,
+    findMessagesForMutation: dependencies.findMessagesForMutation,
     findTrashFolder: dependencies.findTrashFolder,
     MailServices: dependencies.MailServices,
     Ci,
@@ -93,16 +93,8 @@ function makeHarness({
       deleteCalls.push(args);
     },
   };
-  const db = {
-    getMsgHdrForMessageID(messageId) {
-      return messageId === header.messageId ? header : null;
-    },
-    enumerateMessages() {
-      return [header];
-    },
-  };
   const deleteMessages = loadDeleteMessages({
-    openFolder: () => ({ folder, db }),
+    findMessagesForMutation: async () => ({ folder, headers: [header], notFound: [] }),
     findTrashFolder(sourceFolder) {
       trashLookups.push(sourceFolder);
       return trashFolder;
@@ -133,10 +125,10 @@ function toPlainObject(value) {
 }
 
 describe("deleteMessages trash lookup", () => {
-  it("fails without deleting when a non-Drafts folder has no reachable Trash", () => {
+  it("fails without deleting when a non-Drafts folder has no reachable Trash", async () => {
     const harness = makeHarness();
 
-    const result = harness.deleteMessages(
+    const result = await harness.deleteMessages(
       [harness.header.messageId],
       "imap://account/INBOX"
     );
@@ -149,11 +141,11 @@ describe("deleteMessages trash lookup", () => {
     assert.equal(harness.copyCalls.length, 0);
   });
 
-  it("keeps the regular move-style delete when Trash is reachable", () => {
+  it("keeps the regular move-style delete when Trash is reachable", async () => {
     const trashFolder = { URI: "imap://account/Trash" };
     const harness = makeHarness({ trashFolder });
 
-    const result = harness.deleteMessages(
+    const result = await harness.deleteMessages(
       [harness.header.messageId],
       "imap://account/INBOX"
     );
@@ -171,10 +163,10 @@ describe("deleteMessages trash lookup", () => {
     ["Trash", { isTrash: true }, "imap://account/Trash"],
     ["a Trash descendant", { isTrashDescendant: true }, "imap://account/Trash/Nested"],
   ]) {
-    it(`allows permanent deletion from ${location} without another Trash folder`, () => {
+    it(`allows permanent deletion from ${location} without another Trash folder`, async () => {
       const harness = makeHarness(options);
 
-      const result = harness.deleteMessages(
+      const result = await harness.deleteMessages(
         [harness.header.messageId],
         folderPath
       );
@@ -193,10 +185,10 @@ describe("deleteMessages trash lookup", () => {
     ["IMAPDelete", Ci.nsMsgImapDeleteModels.IMAPDelete],
     ["DeleteNoTrash", Ci.nsMsgImapDeleteModels.DeleteNoTrash],
   ]) {
-    it(`allows the IMAP ${modelName} model to delete without Trash`, () => {
+    it(`allows the IMAP ${modelName} model to delete without Trash`, async () => {
       const harness = makeHarness({ deleteModel });
 
-      const result = harness.deleteMessages(
+      const result = await harness.deleteMessages(
         [harness.header.messageId],
         "imap://account/INBOX"
       );
@@ -210,10 +202,10 @@ describe("deleteMessages trash lookup", () => {
     });
   }
 
-  it("keeps the Drafts fallback delete when Trash is unavailable", () => {
+  it("keeps the Drafts fallback delete when Trash is unavailable", async () => {
     const harness = makeHarness({ isDrafts: true });
 
-    const result = harness.deleteMessages(
+    const result = await harness.deleteMessages(
       [harness.header.messageId],
       "imap://account/Drafts"
     );
@@ -224,11 +216,11 @@ describe("deleteMessages trash lookup", () => {
     assert.equal(harness.copyCalls.length, 0);
   });
 
-  it("keeps the explicit Drafts move when Trash is reachable", () => {
+  it("keeps the explicit Drafts move when Trash is reachable", async () => {
     const trashFolder = { URI: "imap://account/Trash" };
     const harness = makeHarness({ isDrafts: true, trashFolder });
 
-    const result = harness.deleteMessages(
+    const result = await harness.deleteMessages(
       [harness.header.messageId],
       "imap://account/Drafts"
     );

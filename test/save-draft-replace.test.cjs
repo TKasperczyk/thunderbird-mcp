@@ -78,6 +78,7 @@ function loadDraftTools(options = {}) {
         },
       }) },
     },
+    getMessageReadAccessError: () => null,
     findMessage(messageId, folderPath) {
       calls.finds.push({ messageId, folderPath });
       if (options.findThrows) throw options.findThrows;

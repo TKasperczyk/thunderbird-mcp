@@ -35,7 +35,7 @@ function loadRefresh({ type = "imap", offline = false, denied = false, delay = U
   });
   harness = loadRefreshRuntime({
     blocks: ["REFRESH FOLDER TOOL"],
-    expose: ["refreshFolder", "waitForFolderRefresh"],
+    expose: ["refreshFolder", "repairFolder", "waitForFolderRefresh"],
     globals: {
       Services: { io: { offline } },
       Ci: { nsMsgFolderFlags: FLAGS, nsIFolderListener: { event: 0x80 }, nsIMsgImapMailFolder: "imap", nsIMsgMailNewsUrl: "mail-url" },
@@ -275,14 +275,12 @@ describe("refreshFolder lifecycle and access", () => {
     }
   });
 
-  it("skips unsupported individual local, POP, RSS and news folders", async () => {
-    for (const type of ["none", "pop3", "rss", "nntp"]) {
-      const h = loadRefresh({ type });
-      const result = await h.refresh();
-      assert.equal(result.success, true);
-      assert.match(result.skipped, /not supported/);
-      assert.equal(h.folder.updateCalls, 0);
-    }
+  it("skips news folders", async () => {
+    const h = loadRefresh({ type: "nntp" });
+    const result = await h.refresh();
+    assert.equal(result.success, true);
+    assert.match(result.skipped, /not supported/);
+    assert.equal(h.folder.updateCalls, 0);
   });
 });
 
@@ -606,5 +604,112 @@ describe("refreshFolder generic providers", () => {
     assert.equal((await pending).error, undefined);
     assert.doesNotMatch((await pending).warning, /Old provider/);
     assert.equal(h.listeners.size, 0);
+  });
+});
+
+describe("local folder refresh and repair", () => {
+  function localFolder(type = "none", { corrupt = false } = {}) {
+    const h = loadRefresh({ type, offline: true });
+    const calls = [];
+    const db = { set summaryValid(value) { calls.push(["summaryValid", value]); } };
+    Object.defineProperty(h.folder, "msgDatabase", {
+      get() {
+        if (corrupt) throw new Error("corrupt summary");
+        return db;
+      },
+    });
+    h.folder.closeAndBackupFolderDB = suffix => {
+      calls.push(["backup", suffix]);
+      if (corrupt) throw new Error("missing summary");
+    };
+    h.folder.ForceDBClosed = () => calls.push(["forceClose"]);
+    h.folder.msgStore = { ensureLocalStore: folder => calls.push(["ensureLocalStore", folder.URI]) };
+    h.runtime.MailServices.mfn = { notifyFolderReindexTriggered: folder => calls.push(["reindex", folder.URI]) };
+    const update = h.folder.updateFolder.bind(h.folder);
+    h.folder.updateFolder = () => { calls.push(["update"]); update(); };
+    return { ...h, calls, repair: () => h.runtime.repairFolder(h.folder.URI, WAIT_MS) };
+  }
+
+  for (const type of ["none", "pop3", "rss"]) {
+    it(`refreshes and repairs ${type} folders offline`, async () => {
+      const h = localFolder(type);
+      const refreshed = h.refresh();
+      await h.clock.advance(UPDATE_MS);
+      const refresh = await refreshed;
+      assert.equal(refresh.localStore, true);
+      assert.equal(refresh.status, "loaded");
+      assert.equal(refresh.indexRebuilt, undefined);
+      assert.deepEqual(h.calls.splice(0), [["update"]]);
+
+      const repaired = h.repair();
+      await h.clock.advance(UPDATE_MS);
+      const repair = await repaired;
+      assert.equal(repair.localStore, true);
+      assert.equal(repair.indexRebuilt, true);
+      assert.deepEqual(h.calls, [
+        ["reindex", FOLDER_URI], ["summaryValid", false], ["backup", ""],
+        ["ensureLocalStore", FOLDER_URI], ["update"],
+      ]);
+      assert.equal(h.listeners.size, 0);
+    });
+  }
+
+  it("rebuilds when the corrupt summary getter and backup throw", async () => {
+    const h = localFolder("none", { corrupt: true });
+    const pending = h.repair();
+    await h.clock.advance(UPDATE_MS);
+    assert.equal((await pending).indexRebuilt, true);
+    assert.deepEqual(h.calls, [
+      ["reindex", FOLDER_URI], ["backup", ""], ["forceClose"], ["ensureLocalStore", FOLDER_URI], ["update"],
+    ]);
+  });
+
+  for (const [first, second] of [["repair", "refresh"], ["refresh", "repair"]]) {
+    it(`refuses ${second} while ${first} owns the same folder's load event`, async () => {
+      const h = localFolder();
+      const pending = h[first]();
+      const joined = h[first]();
+      const refused = await h[second]();
+      assert.match(refused.error, /busy/);
+      assert.equal(refused.joinedInFlight, undefined);
+      assert.equal(h.folder.updateCalls, 1);
+      assert.equal(h.listeners.size, 1);
+      await h.clock.advance(UPDATE_MS);
+      assert.equal((await pending).success, true);
+      assert.equal((await joined).joinedInFlight, true);
+      assert.equal(h.listeners.size, 0);
+      assert.equal(h.calls.some(([name]) => name === "reindex"), first === "repair");
+    });
+  }
+
+  it("retains exclusive ownership past the individual caller's timeout", async () => {
+    const h = localFolder();
+    h.folder.updateFolder = () => {};
+    const pending = h.repair();
+    await h.clock.advance(WAIT_MS);
+    assert.equal((await pending).status, "timeout");
+    assert.match((await h.refresh()).error, /busy/);
+    h.mailSession.fire(h.folder);
+    await h.clock.flush();
+    const refreshed = h.refresh();
+    h.mailSession.fire(h.folder);
+    await h.clock.flush();
+    assert.equal((await refreshed).status, "loaded");
+  });
+
+  it("refuses locked, server-root, virtual and remote folders without changing their summary", async () => {
+    for (const [prop, value, error] of [
+      ["locked", true, /busy/], ["isServer", true, /Account roots/], ["flags", FLAGS.Virtual, /saved-search/i],
+    ]) {
+      const h = localFolder();
+      h.folder[prop] = value;
+      assert.match((await h.repair()).error, error);
+      assert.deepEqual(h.calls, []);
+    }
+    for (const type of ["imap", "ews", "graph", "owl", "nntp"]) {
+      const h = localFolder(type);
+      assert.match((await h.repair()).error, /only supports Local Folders, POP and RSS/);
+      assert.deepEqual(h.calls, []);
+    }
   });
 });

@@ -14,13 +14,15 @@ function makeHarness({ crossAccount = false, denied = [], copyError = false } = 
   const folderMoves = [];
   const server = { type: "imap" };
   const otherServer = { type: "imap" };
-  const headers = [{ messageId: "one" }, { messageId: "two" }];
+  const headers = [{ messageId: "one", messageKey: 0 }, { messageId: "two", messageKey: 1 }];
   const folder = {
     server, URI: "imap://one/Sent", hasSubFolders: false,
     updateFolder() {},
     msgDatabase: {
       getMsgHdrForMessageID: id => headers.find(header => header.messageId === id),
-      enumerateMessages: () => headers,
+      listAllKeys: () => headers.map(header => header.messageKey),
+      containsKey: key => key in headers,
+      getMsgHdrForKey: key => headers[key],
     },
     markMessagesRead: (hdrs, value) => mutations.push(["read", hdrs, value]),
     markMessagesFlagged: (hdrs, value) => mutations.push(["flagged", hdrs, value]),
