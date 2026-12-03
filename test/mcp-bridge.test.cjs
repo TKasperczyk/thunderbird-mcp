@@ -69,8 +69,9 @@ describe('inline-only attachments', () => {
   it('filters the real tools/list without adding titles or rewriting other fields', async () => {
     const runtime = loadPrivacyRuntime();
     const raw = await runtime.http('tools/list');
-    const response = await handleMessage(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
-      readBridgeConfig({ [flag]: 'true' }), async () => raw);
+    const listRequest = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    assert.equal(await handleMessage(listRequest, undefined, async () => raw), raw);
+    const response = await handleMessage(listRequest, readBridgeConfig({ [flag]: 'true' }), async () => raw);
     const titleCount = value => (JSON.stringify(value).match(/"title":/g) ?? []).length;
     assert.equal(titleCount(response), titleCount(raw));
     assert.deepEqual(response.result.tools.map(tool => tool.name), raw.result.tools.map(tool => tool.name));
@@ -95,8 +96,10 @@ describe('inline-only attachments', () => {
         }
       }
     }
-    const unexpected = { name: 'sendMail', inputSchema: { properties: { attachments: { type: 'string' } } } };
-    const unfamiliar = await handleMessage(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+    const inlineImages = structuredClone(raw.result.tools.find(tool => tool.name === 'sendMail').inputSchema.properties.inlineImages);
+    inlineImages.items.additionalProperties = true;
+    const unexpected = { name: 'sendMail', inputSchema: { properties: { attachments: { type: 'string' }, inlineImages } } };
+    const unfamiliar = await handleMessage(listRequest,
       readBridgeConfig({ [flag]: '1' }), async () => ({ result: { tools: [unexpected] } }));
     assert.deepEqual(unfamiliar.result.tools, [unexpected]);
   });

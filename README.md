@@ -438,9 +438,11 @@ Keep any HTTP adapter in front of the bridge inaccessible to untrusted callers. 
 
 ### Save a message on the bridge
 
-To enable `saveMessage`, create a private directory dedicated to exports, separate from your home directory and code checkouts. Set `THUNDERBIRD_MCP_SAVE_ROOT` to its absolute path in the environment of `node /absolute/path/to/mcp-bridge.cjs`. Pass a `destDir` inside that root. The bridge creates missing subdirectories after the message passes its checks and reports skipped attachments and any partial result. Without an explicit `overwrite: true`, an existing `.eml` is preserved and attachment name collisions receive suffixes.
+To enable `saveMessage`, create a private directory dedicated to exports, separate from your home directory and code checkouts. Set `THUNDERBIRD_MCP_SAVE_ROOT` to its absolute path in the environment of `node /absolute/path/to/mcp-bridge.cjs`. Pass an absolute local `destDir` inside that root. The bridge creates missing subdirectories after the message passes its checks and reports skipped attachments and any partial result. Without an explicit `overwrite: true`, an existing `.eml` is preserved and attachment name collisions receive suffixes.
 
-The bridge saves an `.eml` by default. It checks the outer multipart boundary and reads the saved file back. Single-part messages report `emlCompleteness: "unverifiable"`. Add `saveAttachments: true` to save loose attachments too. This requires a filesystem shared with Thunderbird at its attachment export paths.
+The bridge saves an `.eml` by default. It checks the outer multipart boundary and reads the saved file back. Single-part messages report `emlCompleteness: "unverifiable"`. `saveMessage` follows Thunderbird's **Allow MCP clients to read encrypted messages** setting and refuses any message Thunderbird reports as withheld.
+
+Add `saveAttachments: true` to save loose attachments too. This requires a filesystem shared with Thunderbird at its attachment export paths. The bridge recognizes its own `<tmpdir>/thunderbird-mcp` and the supported Snap and Flatpak Thunderbird export roots. `THUNDERBIRD_MCP_CONNECTION_FILE` only pins connection discovery.
 
 `saveMessage` is available through the stdio bridge. Direct HTTP clients and the Options page tool list do not include it. Disabling `getMessage` in Thunderbird also blocks `saveMessage`.
 

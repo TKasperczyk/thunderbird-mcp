@@ -132,10 +132,37 @@ describe('Configured Thunderbird host', () => {
     assert.equal(requests[0].authorization, `Bearer ${token}`);
     assert.equal(requests[0].host, `${host}:${port}`);
     status = 400;
-    assert.match((await sendToBridge(message, options)).error.message, /Host header.*HTTP 400.*THUNDERBIRD_MCP_HOST/);
+    assert.match((await sendToBridge(message, options)).error.message, /rejected the request \(HTTP 400\).*THUNDERBIRD_MCP_HOST/);
     await new Promise(resolve => server.close(resolve));
-    assert.match((await sendToBridge(message, options)).error.message, /ECONNREFUSED.*\n.*Listen on all interfaces/);
+    const refusal = (await sendToBridge(message, options)).error.message;
+    assert.match(refusal, /ECONNREFUSED/);
+    assert.doesNotMatch(refusal, /Listen on all interfaces/);
   });
+});
+
+it('bypasses environment HTTP proxies for authenticated requests to loopback', async (t) => {
+  const token = 'a'.repeat(64);
+  const message = { jsonrpc: '2.0', id: 1, method: 'tools/list' };
+  const expected = { jsonrpc: message.jsonrpc, id: message.id, result: { tools: [] } };
+  const received = [];
+  const server = http.createServer((req, res) => {
+    received.push(req.headers.authorization);
+    req.resume();
+    res.end(JSON.stringify(expected));
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  writeTestConnectionInfo(server.address().port, token);
+  const proxy = 'http://127.0.0.1:1';
+  const env = {
+    ...BRIDGE_ENV, THUNDERBIRD_MCP_HOST: '',
+    NODE_USE_ENV_PROXY: '1', HTTP_PROXY: proxy, http_proxy: proxy, NO_PROXY: '', no_proxy: '',
+  };
+  assert.deepEqual(await sendToBridge(message, { env }), expected);
+  assert.deepEqual(received, [`Bearer ${token}`]);
 });
 
 it('dispatches saveMessage locally and only sends getMessage to the pinned endpoint', async (t) => {

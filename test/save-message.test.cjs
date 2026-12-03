@@ -104,16 +104,37 @@ it('rejects invalid roots, network destinations, and lexical escapes with zero f
         args: { ...baseArgs, destDir: root }, saveRoot, pathImpl, fsImpl,
       }), /THUNDERBIRD_MCP_SAVE_ROOT must be an absolute local path/);
     }
-    for (const destDir of networkPaths) {
+    const invalidDestinations = ['relative', `${root}/archive `, ...networkPaths, ...networkPaths.map(value => `  ${value}`)];
+    if (pathImpl === path.win32) invalidDestinations.push('C:sub', '\\saves');
+    for (const destDir of invalidDestinations) {
       await assert.rejects(saveMessageToDisk({
         args: { ...baseArgs, destDir }, saveRoot: root, pathImpl, fsImpl,
-      }), /destDir must be a local path/);
+      }), /destDir must be a trimmed absolute local path/);
     }
     await assert.rejects(saveMessageToDisk({
       args: { ...baseArgs, destDir: outside }, saveRoot: root, pathImpl, fsImpl,
     }), /destDir is outside THUNDERBIRD_MCP_SAVE_ROOT/);
   }
   assert.deepEqual(calls, []);
+});
+
+it('checks canonical Windows path segments case-sensitively and ignores drive-letter case', async () => {
+  const saveRoot = 'C:\\Exports';
+  const args = { messageId: 'm', folderPath: 'f', destDir: 'c:\\exports\\archive' };
+  let canonicalDest = 'C:\\exports\\archive';
+  const fsImpl = {
+    realpathSync: requested => requested === saveRoot ? saveRoot : canonicalDest,
+    statSync: () => ({ isDirectory: () => true }),
+  };
+  const options = { args, saveRoot, pathImpl: path.win32, fsImpl };
+  await assert.rejects(saveMessageToDisk({
+    ...options, fetchMessage: () => assert.fail('Unexpected getMessage for a sibling directory'),
+  }), /destDir resolves outside THUNDERBIRD_MCP_SAVE_ROOT/);
+
+  canonicalDest = 'c:\\Exports\\archive';
+  await assert.rejects(saveMessageToDisk({
+    ...options, fetchMessage: async () => toolResponse({ error: 'Accepted the canonical destination' }),
+  }), /Accepted the canonical destination/);
 });
 
 it('rejects credential files, credential directories, project instructions, and profiles', async (t) => {
@@ -244,7 +265,7 @@ it('does not create destDir on extension errors, withheld content, or incomplete
     [request => disabled.http(request.method, request.params), /Tool is disabled: getMessage/],
     [async () => toolResponse({ error: 'Offline download failed' }), /Offline download failed/],
     [async () => toolResponse({ encryptedContentWithheld: true }), /Encrypted message content was withheld/],
-    [messageReader({ rawSource: 'Content-Type: multipart/encrypted\r\n\r\nciphertext' }), /Encrypted or opaque/],
+    [messageReader({ rawSource: '' }), /getMessage returned no rawSource/],
     [messageReader({ rawSource: MULTIPART.slice(0, MULTIPART.lastIndexOf(`--${BOUNDARY}--`)) }), /missing closing MIME boundary/],
     [messageReader({ rawSource: MULTIPART.trimEnd() + '\rtruncated' }), /missing closing MIME boundary/],
     [messageReader({ rawSource: MULTIPART + `--${BOUNDARY}\r\n` }), /misplaced closing MIME boundary/],
@@ -260,6 +281,32 @@ it('does not create destDir on extension errors, withheld content, or incomplete
     fetchMessage: request => request.params.arguments.rawSource
       ? messageReader()(request) : toolResponse({ encryptedContentWithheld: true }),
   }), /withheld/);
+  assert.ok(!fs.existsSync(destDir));
+});
+
+it('saves a message returned by Thunderbird even when its source contains encryption markers', async (t) => {
+  const { args, options } = fixture(t);
+  const sources = [
+    'Subject: Example in documentation\r\n\r\nAn example starts with:\r\n-----BEGIN PGP MESSAGE-----\r\n',
+    'Content-Type: application/pkcs7-mime; smime-type=enveloped-data\r\n\r\nCiphertext',
+  ];
+  for (const [index, rawSource] of sources.entries()) {
+    const saved = await saveMessageToDisk({
+      ...options, args: { ...args, emlFilename: `source-${index}` }, fetchMessage: messageReader({ rawSource }),
+    });
+    assert.equal(fs.readFileSync(saved.emlPath, 'latin1'), rawSource);
+  }
+});
+
+it('surfaces Thunderbird attachment extraction diagnostics before creating destDir', async (t) => {
+  const { args, destDir, options } = fixture(t);
+  const bodyNote = 'attachments could not be parsed from the signed message';
+  const readSource = messageReader();
+  await assert.rejects(saveMessageToDisk({
+    ...options, args: { ...args, saveAttachments: true },
+    fetchMessage: request => request.params.arguments.rawSource
+      ? readSource(request) : toolResponse({ bodyNote, attachments: [] }),
+  }), { message: `Thunderbird could not extract attachments: ${bodyNote}` });
   assert.ok(!fs.existsSync(destDir));
 });
 
