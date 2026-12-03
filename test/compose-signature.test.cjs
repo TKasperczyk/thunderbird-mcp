@@ -97,6 +97,7 @@ function loadSignatureHelpers(options = {}) {
   vm.createContext(sandbox);
   vm.runInContext([
     source.slice(escapeStart, escapeEnd),
+    snippet("OUTBOUND INLINE IMAGE HELPERS"), snippet("MIME CONTENT TYPE HELPER"), snippet("OUTBOUND ATTACHMENT LIMITS"),
     snippet("RAW MIME ATTACHMENT HELPERS"),
     snippet("COMPOSE SIGNATURE HELPERS"),
   ].join("\n"), sandbox);

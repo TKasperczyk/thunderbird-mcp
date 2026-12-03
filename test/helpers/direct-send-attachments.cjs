@@ -13,6 +13,7 @@ const attachmentSnippets = [
   "THUNDERBIRD PROFILE ROOTS",
   "NATIVE ATTACHMENT CONVERSION",
   "OUTBOUND ATTACHMENT CONVERSION",
+  "RAW MIME ATTACHMENT HELPERS",
 ].map(name => {
   const start = source.indexOf(`// BEGIN ${name}`);
   const end = source.indexOf(`// END ${name}`, start);
@@ -24,7 +25,7 @@ const attachmentSnippets = [
 // validation.test.cjs makeOutboundMailRuntime and makeMockLocalFile, both
 // local to that suite. Reuse their in-memory XPCOM pattern in a small shared
 // fixture with real conversion, path policy, base64, and native descriptors.
-function makeDirectSendAttachments() {
+function makeDirectSendAttachments({ fileSizes = {}, fileContents = {}, recheckedFileType } = {}) {
   const calls = {
     fileAccesses: [],
     directoryAccesses: [],
@@ -34,6 +35,8 @@ function makeDirectSendAttachments() {
     removals: [],
     nativeCreates: 0,
     openStreams: 0,
+    imageReads: [],
+    imageStreamCloses: 0,
     tempFiles: new Map(),
   };
   const entries = [
@@ -44,7 +47,7 @@ function makeDirectSendAttachments() {
   // Searched for instrumented nsIFile doubles -> found validation's
   // makeMockLocalFile and tempFile. Its options are broader than this fixture;
   // retain their methods and count every simulated filesystem operation.
-  function file(filePath, directory = false) {
+  function file(filePath, directory = false, reopened = false) {
     return {
       path: filePath,
       get leafName() { return this.path.split("/").pop(); },
@@ -57,15 +60,15 @@ function makeDirectSendAttachments() {
       },
       isSymlink() {
         calls.fileAccesses.push(["isSymlink", this.path]);
-        return false;
+        return reopened && recheckedFileType === "symlink";
       },
       isFile() {
         calls.fileAccesses.push(["isFile", this.path]);
-        return !directory;
+        return !directory && !(reopened && recheckedFileType === "directory");
       },
       get fileSize() {
         calls.fileAccesses.push(["fileSize", this.path]);
-        return calls.tempFiles.get(this.path)?.length ?? 6;
+        return calls.tempFiles.get(this.path)?.length ?? fileSizes[this.path] ?? fileContents[this.path]?.length ?? 6;
       },
       create(type) {
         assert.equal(type, 1);
@@ -98,13 +101,31 @@ function makeDirectSendAttachments() {
         if (key === "DefProfRt") return file("/fixture/mail-profile", true);
         throw new Error(`Unexpected directory: ${key}`);
       } },
-      io: { newFileURI: value => ({ spec: "file://" + value.path }) },
+      io: {
+        newFileURI: value => ({ spec: "file://" + value.path }),
+        newURI: url => ({ QueryInterface: () => ({ file: file(url.slice("file://".length), false, true) }) }),
+      },
     },
+    NetUtil: { readInputStreamToString: (stream, count) => stream.read(count) },
     Ci: { nsIFile: { DIRECTORY_TYPE: 1 } },
     Cc: {
       "@mozilla.org/messengercompose/attachment;1": { createInstance() {
         calls.nativeCreates++;
         return {};
+      } },
+      "@mozilla.org/network/file-input-stream;1": { createInstance() {
+        let contents;
+        let offset = 0;
+        return {
+          init(value) { calls.imageReads.push(value.path); contents = fileContents[value.path]; },
+          available() { return contents.length - offset; },
+          read(count) {
+            const result = contents.slice(offset, offset + count);
+            offset += result.length;
+            return result;
+          },
+          close() { calls.imageStreamCloses++; },
+        };
       } },
       "@mozilla.org/network/file-output-stream;1": { createInstance: () => ({
         init(value, flags) {
@@ -135,6 +156,7 @@ function makeDirectSendAttachments() {
     convert: sandbox.filePathsToAttachDescs,
     toNative: sandbox.descsToMsgAttachments,
     materialize: sandbox.materializeAttachmentDescs,
+    readInlineImageFile: sandbox.readInlineImageFile,
   };
 }
 

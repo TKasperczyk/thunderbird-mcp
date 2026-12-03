@@ -86,7 +86,6 @@ function loadMessageTools({ mime = { contentType: "text/plain", body: "visible" 
     isToolEnabled: () => true,
     filePathsToAttachDescs: attachments.convert,
     materializeAttachmentDescs: attachments.materialize,
-    buildBodyWithSignature: body => body || "",
     MailServices: { accounts: { accounts: [{ key: "account", identities: [{ key: "sender" }] }] } },
     descsToMsgAttachments: attachments.toNative,
     Cc: {
@@ -158,6 +157,7 @@ function loadMessageTools({ mime = { contentType: "text/plain", body: "visible" 
   vm.createContext(sandbox);
   vm.runInContext([
     source.match(/^const PREF_\w+ = .+;$/gm).join("\n"),
+    snippet("OUTBOUND INLINE IMAGE HELPERS"), snippet("CUSTOM HEADER HELPERS"), snippet("MIME CONTENT TYPE HELPER"), snippet("COMPOSE SIGNATURE HELPERS"), snippet("OUTBOUND ATTACHMENT LIMITS"),
     snippet("PRIVACY PREFERENCE HELPERS"), snippet("MCP TEXT SANITIZATION"),
     snippet("MESSAGE TEXT CONVERSION"), snippet("RAW MIME PARSING HELPERS"),
     snippet("RAW MIME ATTACHMENT HELPERS"), snippet("INLINE IMAGE CONTENT HELPERS"),

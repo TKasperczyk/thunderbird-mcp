@@ -228,6 +228,7 @@ function loadPreflight(options = {}) {
   };
   vm.createContext(sandbox);
   vm.runInContext([
+    snippet("OUTBOUND INLINE IMAGE HELPERS"), snippet("CUSTOM HEADER HELPERS"), snippet("MIME CONTENT TYPE HELPER"), snippet("OUTBOUND ATTACHMENT LIMITS"),
     snippet("MCP TEXT SANITIZATION"), snippet("MESSAGE TEXT CONVERSION"),
     snippet("INLINE ATTACHMENT BASE64 HELPERS"), snippet("INLINE IMAGE CONTENT HELPERS"),
     snippet("RAW MIME PARSING HELPERS"), snippet("RAW MIME ATTACHMENT HELPERS"),
@@ -861,39 +862,25 @@ if (require.main === module) describe("direct-send preflight deadline and late c
 
 module.exports = { loadPreflight, assertPreflightRefused };
 
-if (require.main === module) describe("reply/forward size assessment uses the complete raw snapshot", () => {
+if (require.main === module) describe("reply/forward size assessment uses the prepared quote", () => {
   for (const tool of tools) {
     for (const uncached of [false, true]) {
-      it(`${tool}: ${uncached ? "downloaded" : "local"} raw bytes dominate a short MIME quote before caller attachments are materialized`, async () => {
+      it(`${tool}: a large ${uncached ? "downloaded" : "local"} raw original does not dominate a short MIME quote`, async () => {
         const raw = RAW_HEADER + "x".repeat(200000);
         const h = loadPreflight({ raw, uncached, prefs: { [SIZE_WARNING_PREF]: SMALL_SIZE_WARNING_BYTES } });
         const plans = [];
         const assess = h.api.assessComposeSize;
         h.api.assessComposeSize = plan => { plans.push(plan); return assess(plan); };
         const result = await h.run(tool);
-        assert.match(result.error, /encoded size estimate.*exceeds/);
-        assert.equal(plans[0].inheritedRawBytes, raw.length);
-        assert.ok(plans[0].body.length < 100);
+        assert.equal(result.success, true, result.error);
+        assert.equal(plans.length, 2);
+        assert.ok(plans.every(plan => plan.inheritedRawBytes === undefined && plan.body.includes("Original text")));
+        assert.equal(plans[0].body, plans[1].body);
         assert.equal(h.calls.rawOpens + h.calls.rawFetches.length, 1);
         assert.equal(h.calls.mime.length, 1);
-        assert.equal(h.calls.sends, 0);
-        assert.deepEqual(h.calls.created, { params: 0, fields: 0, compose: 0, sender: 0 });
-        assert.equal(h.attachments.calls.tempCreates.length + h.attachments.calls.writes.length + h.attachments.calls.nativeCreates + h.attachments.calls.removals.length, 0);
+        assert.equal(h.calls.sends, 1);
       });
     }
-    it(`${tool}: both pre-materialization and final-body checks use the same estimator with the original-byte floor`, async () => {
-      const h = loadPreflight({ prefs: { [SIZE_WARNING_PREF]: DEFAULT_SIZE_WARNING_BYTES } });
-      const plans = [];
-      const assess = h.api.assessComposeSize;
-      h.api.assessComposeSize = plan => { plans.push(plan); return assess(plan); };
-      const result = await h.run(tool);
-      assert.equal(result.success, true, result.error);
-      assert.equal(plans.length, 2);
-      assert.equal(plans[0].inheritedRawBytes, RAW_HEADER.length + "Original text".length);
-      assert.equal(plans[1].inheritedRawBytes, plans[0].inheritedRawBytes);
-      assert.ok(plans[1].body.length > plans[0].body.length);
-      assert.equal(h.calls.sends, 1);
-    });
     it(`${tool}: unreadable thresholds refuse before native compose and attachment writes`, async () => {
       const h = loadPreflight({ prefs: { [SIZE_WARNING_PREF]: undefined } });
       const result = await h.run(tool);
@@ -944,33 +931,91 @@ if (require.main === module) describe("final reply/forward size boundaries befor
     { contentType: "text/plain", body: "intro" }, { contentType: originalAttachment.contentType },
   ], allUserAttachments: [originalAttachment] };
 
-  it("includes original forward attachments in the raw snapshot even when the MIME body is tiny", async () => {
-    const h = loadPreflight({ raw: rawWithAttachment, mime: originalMime,
-      prefs: { [SIZE_WARNING_PREF]: SMALL_SIZE_WARNING_BYTES } });
-    const result = await h.run('forwardMessage');
-    assert.match(result.error, /encoded size estimate.*exceeds/);
-    assert.equal(h.calls.bytesRead, rawWithAttachment.length);
-    assert.equal(h.calls.sends + h.calls.created.compose, 0);
-    assert.equal(h.attachments.calls.writes.length + h.attachments.calls.nativeCreates, 0);
+  it("uses decoded attachment descriptors in both forward checks and omits inherited bytes on replies", async () => {
+    for (const tool of tools) {
+      const h = loadPreflight({ raw: rawWithAttachment, mime: originalMime,
+        prefs: { [SIZE_WARNING_PREF]: SMALL_SIZE_WARNING_BYTES } });
+      const plans = [];
+      const assess = h.api.assessComposeSize;
+      h.api.assessComposeSize = plan => { plans.push(plan); return assess(plan); };
+      const result = await h.run(tool);
+      assert.equal(result.success, true, result.error);
+      assert.equal(plans.length, 2);
+      for (const plan of plans) {
+        assert.equal(plan.inheritedRawBytes, undefined);
+        const inherited = plan.attachments.find(att => att.name === originalAttachment.name);
+        if (tool === "forwardMessage") {
+          const { name, size, contentType, url } = inherited;
+          assert.deepEqual({ name, size, contentType, url }, originalAttachment);
+        }
+        else assert.equal(inherited, undefined);
+      }
+    }
   });
 
-  for (const tool of tools) {
-    it(`${tool}: an ordinary original with a 150 KB attachment fits the default threshold`, async () => {
-      const h = loadPreflight({ raw: rawWithAttachment, mime: originalMime,
-        prefs: { [SIZE_WARNING_PREF]: DEFAULT_SIZE_WARNING_BYTES } });
-      const estimates = [];
-      const assess = h.api.assessComposeSize;
-      h.api.assessComposeSize = plan => {
-        const result = assess(plan);
-        estimates.push(result.estimatedEncodedBytes);
-        return result;
-      };
-      assert.equal((await h.run(tool)).success, true);
-      assert.equal(h.calls.sends, 1);
-      assert.equal(estimates.length, 2);
-      assert.ok(estimates.every(bytes => bytes > rawWithAttachment.length && bytes < 2 * 1024 * 1024));
+  const encodingCases = [
+    ["video/mp4", true], ["APPLICATION/PDF", true],
+    [" application/pdf", false], ["application/pdf ", false], ["application/pdf; name=notes.pdf", false],
+    ["application/postscript", false], ["image/svg+xml", false], ["image/x-xpixmap", false],
+    ["application/example+xml", false], ["application/example+json", false], ["font/woff2", false],
+  ];
+  for (const [contentType, usesBase64] of encodingCases) {
+    it(`forward estimates ${JSON.stringify(contentType)} with a ${usesBase64 ? "base64" : "QP"} bound`, async () => {
+      const mime = { ...originalMime, allUserAttachments: [{ ...originalAttachment, contentType, size: 10 * 1024 * 1024 }] };
+      const h = loadPreflight({ mime, prefs: { [SIZE_WARNING_PREF]: DEFAULT_SIZE_WARNING_BYTES } });
+      const result = await h.run("forwardMessage");
+      if (usesBase64) assert.equal(result.success, true, result.error);
+      else {
+        assert.match(result.error, /encoded size estimate.*exceeds/);
+        assert.equal(h.calls.sends + h.attachments.calls.writes.length, 0);
+      }
     });
   }
+
+  it("uses the complete raw snapshot for embedded messages in both size checks", async () => {
+    const contentType = "message/rfc822";
+    const name = "original.eml";
+    const embeddedBody = "Short enclosed message";
+    const embeddedHeaders = Array.from({ length: 300 }, (_, i) => `X-Transport-${i}: ${"a".repeat(600)}`);
+    const raw = [
+      "Content-Type: multipart/mixed; boundary=parts", "",
+      "--parts", "Content-Type: text/plain", "", "Intro",
+      "--parts", `Content-Type: ${contentType}`, `Content-Disposition: attachment; filename="${name}"`, "",
+      ...embeddedHeaders, "Content-Type: text/plain", "", embeddedBody, "--parts--", "",
+    ].join("\r\n");
+    let sizeReads = 0;
+    const mime = { ...originalMime, allUserAttachments: [{
+      ...originalAttachment, name, contentType,
+      get size() { sizeReads++; return embeddedBody.length; },
+    }] };
+    const h = loadPreflight({ raw, mime });
+    const plans = [];
+    const assess = h.api.assessComposeSize;
+    h.api.assessComposeSize = plan => { plans.push(plan); return assess(plan); };
+    const result = await h.run("forwardMessage");
+    assert.equal(result.success, true, result.error);
+    assert.equal(plans.length, 2);
+    for (const plan of plans) {
+      assert.equal(plan.inheritedRawBytes, raw.length);
+      assert.equal(plan.attachments.find(att => att.name === name).size, undefined);
+    }
+    assert.equal(sizeReads, 0);
+
+    const blocked = loadPreflight({ raw, mime, prefs: { [SIZE_WARNING_PREF]: SMALL_SIZE_WARNING_BYTES } });
+    assert.match((await blocked.run("forwardMessage")).error, /encoded size estimate.*exceeds/);
+    assert.equal(blocked.calls.sends + blocked.attachments.calls.writes.length, 0);
+  });
+
+  it("falls back to the raw snapshot for an unreadable original attachment size", async () => {
+    const mime = { ...originalMime, allUserAttachments: [{ ...originalAttachment, get size() { throw Error("unavailable"); } }] };
+    const h = loadPreflight({ raw: rawWithAttachment, mime, prefs: { [SIZE_WARNING_PREF]: SMALL_SIZE_WARNING_BYTES } });
+    const plans = [];
+    const assess = h.api.assessComposeSize;
+    h.api.assessComposeSize = plan => { plans.push(plan); return assess(plan); };
+    assert.match((await h.run("forwardMessage")).error, /encoded size estimate.*exceeds/);
+    assert.equal(plans[0].inheritedRawBytes, rawWithAttachment.length);
+    assert.equal(h.calls.sends + h.attachments.calls.writes.length, 0);
+  });
 
   it("bounds new headers from inherited attachments before materializing caller attachments", async () => {
     for (const metadata of [
@@ -982,7 +1027,7 @@ if (require.main === module) describe("final reply/forward size boundaries befor
         prefs: { [SIZE_WARNING_PREF]: 1000000 } });
       const result = await h.run("forwardMessage");
       assert.match(result.error, /encoded size estimate.*exceeds/);
-      assert.equal(h.calls.created.fields, 1, "the assembled-quote check includes inherited part metadata");
+      assert.equal(h.calls.created.fields, 0, "preflight counts inherited part metadata");
       assert.equal(h.calls.created.compose + h.calls.sends, 0);
       assert.equal(h.attachments.calls.writes.length + h.attachments.calls.nativeCreates, 0);
     }

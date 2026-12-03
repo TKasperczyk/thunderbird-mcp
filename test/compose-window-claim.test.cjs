@@ -139,7 +139,8 @@ function makeHarness(options = {}) {
         // Native forwarding creates its own compose fields, so it cannot use
         // the exact object passed to openComposeWindowWithCustomizations.
         assert.equal(uri, ORIGINAL_URI, "native forwarding keeps the original URI");
-        const opening = { label: identity.email.split("@")[0], type, fields: {}, header };
+        const fields = { setHeader(name, value) { this[name] = value; } };
+        const opening = { label: identity.email.split("@")[0], type, fields, header };
         openings.push(opening);
         if (nativeFailures > 0 && options.nativeThrowsBeforeWindow) {
           nativeFailures--;
@@ -163,6 +164,7 @@ function makeHarness(options = {}) {
     snippet("COMPOSE WINDOW CLAIM STATE"),
     snippet("COMPOSE OPEN DISPATCH"),
     snippet("COMPOSE WINDOW OPEN HELPER"),
+    snippet("CUSTOM HEADER HELPERS"),
   ].join("\n"), sandbox);
 
   function start(label, type = REPLY) {
@@ -180,7 +182,9 @@ function makeHarness(options = {}) {
     };
     call.promise = sandbox.openComposeWindowWithCustomizations(
       params, ORIGINAL_URI, type, identity, call.body, call.isHtml,
-      call.to, call.cc, call.bcc, call.attachments, undefined, options.checkAccess
+      call.to, call.cc, call.bcc, call.attachments, {
+        checkAccess: options.checkAccess, customHeaders: options.headers, checkWarning: options.checkWarning,
+      }
     );
     return call;
   }
@@ -206,6 +210,36 @@ function assertClean(harness) {
 }
 
 describe("compose window ownership", () => {
+  it("captures the native body warning before inserting caller content", async () => {
+    const warning = "Native quote missing";
+    const h = makeHarness({
+      checkWarning(win) {
+        assert.equal(win.bodies.length, 0);
+        return warning;
+      },
+    });
+    const call = h.start("B");
+    const win = h.openings[0].win;
+    win.fireInit();
+    win.bodyReady();
+    assert.equal((await call.promise).warning, warning);
+    assertCustomized(win, call);
+  });
+
+  it("applies custom headers to the native inline-forward fields at body ready", async () => {
+    const header = { name: "X-AI-Assisted", value: "yes" };
+    const h = makeHarness({ headers: [header] });
+    const call = h.start("A", FORWARD);
+    const win = h.openings[0].win;
+    assert.notEqual(win.gMsgCompose.compFields, call.params.composeFields);
+    win.fireInit();
+    assert.equal(win.gMsgCompose.compFields[header.name], undefined);
+    win.bodyReady();
+    assert.equal((await call.promise).success, true);
+    assert.equal(win.gMsgCompose.compFields[header.name], header.value);
+    assert.equal(call.params.composeFields[header.name], undefined);
+  });
+
   for (const initOrder of ["AB", "BA"]) {
     for (const bodyOrder of ["AB", "BA"]) {
       it(`keeps concurrent replies with their callers: init ${initOrder}, body ${bodyOrder}`, async () => {
