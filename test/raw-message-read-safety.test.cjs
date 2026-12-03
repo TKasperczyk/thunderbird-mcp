@@ -5,6 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { JAPANESE_PDF_NAME, JAPANESE_PDF_NAME_WORD, japanesePdfMessage } = require("./helpers/japanese-pdf-message.cjs");
 
 // Searched test/{raw-mime-body,raw-mime-attachments,privacy-messages,
 // direct-send-preflight}.test.cjs and test/helpers for VM loaders and MIME
@@ -82,7 +83,7 @@ describe("raw message read safety: strict classification is authoritative", () =
     // SendGrid-style ("?:") and base64-derived ones ("/").
     ...[
       "----sinikael-?=_1-17921379240460.35633616077122277", "PBPdHT12M9bc=_?:",
-      "=-p0R/2+5WwzTrhcFfiTYprg==", "_----D6UXZgYpxMB+JLLpXo/OVg===_F3/A5-28119-65C97DA6", "a:b/c?d",
+      "=-p0R/2+5WwzTrhcFfiTYprg==", "_----D6UXZgYpxMB+JLLpXo/OVg===_F3/A5-28119-65C97DA6", "a:b/c?d", "plain=?boundary",
     ].map(boundary => [`an RFC 2046 boundary ${JSON.stringify(boundary)}`, multipart([plain], { boundary, padding: "" }), "clear"]),
   ]) {
     it(`retains strict ${expected} for ${name} without scanning tier 2`, () => {
@@ -292,10 +293,8 @@ describe("raw message read safety: uninterpretable routing metadata withholds", 
   const cases = [
     ["RFC 2047 Q name", 'Content-Disposition: attachment; filename="=?utf-8?Q?payload=2Ep7m?="'],
     ["RFC 2047 B name", 'Content-Type: application/octet-stream; name="=?utf-8?B?cGF5bG9hZC5wN20=?="'],
-    ["RFC 2047 ordinary name", 'Content-Disposition: attachment; filename="=?utf-8?Q?report.pdf?="'],
     ["RFC 2047 media type", "Content-Type: =?utf-8?Q?application/pkcs7-mime?="],
-    ["RFC 2047 legacy name", "Content-Name: =?utf-8?Q?report.pdf?="],
-    ["RFC 2047 Sun name", "X-Sun-Data-Name: =?utf-8?Q?report.pdf?="],
+    ["RFC 2047 in a comment", 'Content-Disposition: attachment; filename="report.pdf" (=?utf-8?Q?payload.p7m?=)'],
     ["malformed encoded word", 'Content-Disposition: attachment; filename="=?bad"'],
     ["spaced encoded word", 'Content-Disposition: attachment; filename="= ?utf-8?Q?report.pdf?="'],
     ["comment-split encoded word", 'Content-Type: application/pdf; name==(note)?utf-8?Q?report.pdf?='],
@@ -353,6 +352,62 @@ describe("raw message read safety: uninterpretable routing metadata withholds", 
   for (const raw of [undefined, null, {}, [], 42, "", "Content-Type: text/plain", "Subject: plain\n", "Content-Type: text/plain (comment)\r\n", "invalid header\r\n\r\ntext"]) {
     it(`withholds an unreadable or incomplete snapshot: ${JSON.stringify(raw)}`, () => {
       assert.equal(api.classifyRawMessageReadSafety(raw), "unknown");
+    });
+  }
+});
+
+describe("raw message read safety: RFC 2047 attachment names", () => {
+  it("collects and decodes the ISO-2022-JP name in both MIME parameters", () => {
+    const raw = japanesePdfMessage();
+    const { names, undecodable } = api.getRawMimeNames({
+      "content-type": [`application/pdf; name="${JAPANESE_PDF_NAME_WORD}"`],
+      "content-disposition": [`attachment; filename="${JAPANESE_PDF_NAME_WORD}"`],
+    });
+    assert.equal(undecodable, false);
+    assert.deepEqual(Array.from(names), [JAPANESE_PDF_NAME, JAPANESE_PDF_NAME]);
+    assert.equal(api.classifyRawMessageEncryption(raw, 0, { signedRaw: true }), "clear");
+    assert.equal(api.classifyRawMessageReadSafety(raw), "clear");
+    assertFallback(japanesePdfMessage({ fallback: true }), "clear");
+  });
+
+  it("reads safe encoded names via every field route in tier 2", () => {
+    for (const header of [
+      `Content-Type: application/pdf (comment); name="${JAPANESE_PDF_NAME_WORD}"`,
+      `Content-Disposition: attachment; filename="${JAPANESE_PDF_NAME_WORD}"`,
+      `Content-Name: ${JAPANESE_PDF_NAME_WORD}`,
+      `X-Sun-Data-Name: "${JAPANESE_PDF_NAME_WORD}"`,
+    ]) {
+      assertFallback(multipart([entity([header])]), "clear", header);
+    }
+  });
+
+  for (const filename of [
+    "=?utf-8?Q?payload.p7m?=", "=?utf-8?Q?payload.asc?=", "=?utf-8?Q?payload.pgp?=",
+    "=?utf-8?Q?payload.eml?=", "=?utf-8?Q?payload.p7s?=", "=?utf-8?Q?payload.p7?= =?utf-8?Q?m?=",
+    "=?utf-8?Q?report=00.pdf?=", "=?utf-8?Q?report=09.pdf?=", "=?utf-8?Q?report=0D.pdf?=",
+    "=?utf-8?Q?report=C2=85.pdf?=", "=?utf-8?Q?report=25_2Ep7m?=",
+    "=?utf-8?B?YXBwbGljYXRpb24vcGtjczctbWltZQ==?=",
+    "=?utf-8?B?YQ=?=", "=?utf-8?Q?report=XX.pdf?=", "=?utf-8?Q??=",
+    "=?not-a-charset?Q?report.pdf?=", "=?iso-2022-jp?B?GyQ=?=", "=?utf-8?Q?report.pdf",
+    `${JAPANESE_PDF_NAME_WORD} = ?utf-8?Q?payload.p7m?=`,
+  ]) {
+    it(`withholds unsafe encoded name ${filename}`, () => {
+      for (const header of [
+        `Content-Type: application/pdf; name="${filename}"`,
+        `Content-Disposition: attachment; filename="${filename}"`,
+        `Content-Name: ${filename}`,
+        `X-Sun-Data-Name: ${filename}`,
+      ]) {
+        assertFallback(multipart([entity([header])]), "unknown", header);
+      }
+    });
+  }
+
+  for (const key of ["protocol", "charset", "boundary", "format"]) {
+    it(`withholds an encoded word in the ${key} parameter even on strict MIME`, () => {
+      const part = entity([`Content-Type: text/plain; ${key}="=?utf-8?Q?utf-8?="`]);
+      assert.equal(api.isStrictlyWellFormedRawMime(part), false);
+      assertFallback(multipart([part]), "unknown");
     });
   }
 });

@@ -9094,10 +9094,11 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               return true;
             }
 
+            const RAW_MIME_ENCODED_WORD_MARKER = "=?";
             // RFC 2047 encoded words. Returns null when an encoded word, or
             // something that looks like one, cannot be decoded with certainty.
-            function decodeRawMimeEncodedWords(value) {
-              if (!value.includes("=?")) return value;
+            function decodeRawMimeEncodedWords(value, { strict = false } = {}) {
+              if (!value.includes(RAW_MIME_ENCODED_WORD_MARKER)) return value;
               const wordRe = /=\?([^?\s]+)\?([BbQq])\?([^?\s]*)\?=/g;
               let failed = false;
               const decoded = value
@@ -9106,7 +9107,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   const charset = charsetSpec.split("*")[0];
                   let bytes = [];
                   if (encoding.toUpperCase() === "B") {
-                    const padded = text + "=".repeat((4 - (text.length % 4)) % 4);
+                    const padded = strict ? text : text + "=".repeat((4 - (text.length % 4)) % 4);
                     if (text.length % 4 === 1 || !isValidBase64(padded)) {
                       failed = true;
                       return "";
@@ -9129,11 +9130,12 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                       }
                     }
                   }
+                  if (strict && !bytes.length) failed = true;
                   const result = decodeRawMimeNameBytes(bytes, charset);
                   if (result === null) failed = true;
                   return result ?? "";
                 });
-              return failed || decoded.includes("=?") ? null : decoded;
+              return failed || decoded.includes(RAW_MIME_ENCODED_WORD_MARKER) ? null : decoded;
             }
 
             // Name values of one parameter (RFC 2231 continuation or extended
@@ -9396,6 +9398,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             // name, which can make it an embedded message or opaque S/MIME data.
             const RAW_MIME_NAME_TYPED_CONTENT_TYPES = new Set(["", "application/octet-stream", "application/x-unknown-content-type"]);
             const RAW_MIME_PROTECTED_NAME_RE = /\.(?:eml|mail|art|nws|mht|mhtml|msg|p7m|p7c|p7z|pgp|gpg|asc)\s*$/i;
+            const RAW_MIME_CRYPTO_NAME_RE = /\.(?:p7[a-z0-9]*|p10|p12|pfx|pem|pkcs7|pgp|gpg|asc|sig)$/i;
+            const RAW_MIME_CRYPTO_TYPE_RE = /\/[^/;=]*(?:pkcs|s-?mime|pgp)|multipart\/encrypted/i;
+            const RAW_MIME_PERCENT_ESCAPE_RE = /%[0-9a-f]{2}/i;
             // A message part is already rendered as a message, so only names of
             // encrypted or signed data matter on it (fwd.eml is the normal case).
             const RAW_MIME_PROTECTED_DATA_NAME_RE = /\.(?:p7m|p7c|p7z|pgp|gpg|asc)\s*$/i;
@@ -10124,6 +10129,17 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               return isRawMimeNameParameter(key) || value.startsWith("\"") || STRICT_MIME_TOKEN_RE.test(value);
             }
 
+            function isSafeRawMimeEncodedName(value) {
+              if (!value.includes(RAW_MIME_ENCODED_WORD_MARKER) ||
+                  /[^\x09\x20-\x7E]/.test(value) || RAW_MIME_PERCENT_ESCAPE_RE.test(value)) return false;
+              const decoded = decodeRawMimeEncodedWords(value, { strict: true });
+              if (!decoded || /[\x00-\x1F\x7F-\x9F]/.test(decoded)) return false;
+              const compact = decoded.trim().replace(/[ \t"]/g, "");
+              return !!compact && !compact.includes(RAW_MIME_ENCODED_WORD_MARKER) &&
+                !RAW_MIME_PERCENT_ESCAPE_RE.test(compact) && !RAW_MIME_CRYPTO_TYPE_RE.test(compact) &&
+                !RAW_MIME_CRYPTO_NAME_RE.test(compact) && !RAW_MIME_PROTECTED_NAME_RE.test(compact);
+            }
+
             function isStrictRawMimeStructuredValue(value, headRe) {
               const head = headRe.exec(value);
               if (!head) return false;
@@ -10136,6 +10152,10 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 const key = match[1].toLowerCase();
                 if (seen.has(key) || (key.includes("*") && !STRICT_MIME_RFC2231_KEY_RE.test(key))) return false;
                 if (!isStrictRawMimeParameterValue(key, match[2])) return false;
+                if (match[2].includes(RAW_MIME_ENCODED_WORD_MARKER) && !isRawMimeNameParameter(key)) {
+                  // A literal "=?" can also be part of a strict boundary.
+                  if (key !== "boundary" || /=\?[^?]*\?[bq]\?/i.test(match[2])) return false;
+                }
                 seen.add(key);
                 index = STRICT_MIME_PARAMETER_RE.lastIndex;
               }
@@ -10146,7 +10166,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               for (const base of ["name", "filename"]) {
                 const out = { names: [], undecodable: false };
                 collectRawMimeParameterNames(value, base, out);
-                if (out.undecodable || new Set(out.names).size > 1) return false;
+                if (out.undecodable || new Set(out.names).size > 1 ||
+                    out.names.some(name => name.includes(RAW_MIME_ENCODED_WORD_MARKER) && !isSafeRawMimeEncodedName(name))) return false;
               }
               return true;
             }
@@ -10211,7 +10232,12 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               if (dispositionValue !== undefined &&
                   !isStrictRawMimeStructuredValue(dispositionValue, STRICT_MIME_DISPOSITION_HEAD_RE)) return false;
               if (!/^(?:7bit|8bit|binary|base64|quoted-printable)$/.test(encoding)) return false;
-              if (["content-name", "x-sun-data-name"].some(name => /[\\"\0]/.test(value(name) ?? ""))) return false;
+              for (const header of ["content-name", "x-sun-data-name"]) {
+                const name = value(header) ?? "";
+                if (/[\\"\0]/.test(name) ||
+                    (name.includes(RAW_MIME_ENCODED_WORD_MARKER) && !isSafeRawMimeEncodedName(name))) return false;
+              }
+              if (value("x-sun-charset")?.includes(RAW_MIME_ENCODED_WORD_MARKER)) return false;
 
               const contentType = parseRawMimeHeaderValue(contentTypeValue ?? defaultType);
               const body = raw.slice(bodyStart);
@@ -10397,15 +10423,17 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             // comments. mimehdrs.cpp: MimeHeaders_get_name tries disposition's
             // filename, type's name, Content-Name, then X-Sun-Data-Name; it strips
             // continuations, unescapes and decodes encoded words. Its parameter
-            // service also handles RFC 2231. Do not guess those interpretations
-            // here: encodings, escapes, non-ASCII and broken quoting withhold.
+            // service also handles RFC 2231. Leave encoded words in place for
+            // the field-specific checks below, and reject ones hidden in comments.
             function normalizeRawReadMimeValue(value) {
-              if (/[^\x09\x20-\x7E]|\\|=\?|%[0-9a-f]{2}/i.test(value)) return null;
+              if (/[^\x09\x20-\x7E]|\\/.test(value) || RAW_MIME_PERCENT_ESCAPE_RE.test(value)) return null;
               let normalized = "";
               let commentDepth = 0;
               let quoted = false;
-              for (const char of value) {
+              for (let i = 0; i < value.length; i++) {
+                const char = value[i];
                 if (commentDepth) {
+                  if (value.startsWith(RAW_MIME_ENCODED_WORD_MARKER, i)) return null;
                   if (char === "(") commentDepth++;
                   else if (char === ")") commentDepth--;
                 } else if (char === '"') {
@@ -10588,8 +10616,6 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               const seenHeaders = new Set();
               const typeHead = new RegExp(`^${STRICT_MIME_TOKEN}[ \\t]*/[ \\t]*${STRICT_MIME_TOKEN}[ \\t]*`);
               const dispositionHead = new RegExp(`^${STRICT_MIME_TOKEN}[ \\t]*`);
-              const protectedName = /\.(?:p7[a-z0-9]*|p10|p12|pfx|pem|pkcs7|pgp|gpg|asc|sig)$/i;
-              const cryptoType = /\/[^/;=]*(?:pkcs|s-?mime|pgp)|multipart\/encrypted/i;
               for (const line of lines) {
                 // This is a flat scan of header-looking text ANYWHERE, not a
                 // walk of MIME parts. A different boundary interpretation must
@@ -10609,7 +10635,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 const name = field ? field[1].toLowerCase() : "content-name";
                 if (field && (/[ \t]/.test(name) || seenHeaders.has(name))) return true;
                 if (field) seenHeaders.add(name);
-                const value = normalizeRawReadMimeValue(field ? field[2] : encodedName);
+                const original = field ? field[2] : encodedName;
+                const value = normalizeRawReadMimeValue(original);
                 if (value === null || !value) return true;
                 // Also check the unquoted reading of protocol/name values. A
                 // quoted literal may itself contain comment-looking text; that
@@ -10617,12 +10644,13 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 // still uses the original value for lexical validation below.
                 const unquoted = normalizeRawReadMimeValue(value.replace(/"/g, ""));
                 const compact = (unquoted ?? value).replace(/[ \t"]/g, "").toLowerCase();
-                if (/=\?|%[0-9a-f]{2}/i.test(compact)) return true;
+                if (RAW_MIME_PERCENT_ESCAPE_RE.test(compact)) return true;
                 // mime_find_class and external PGP handlers use case-insensitive
                 // types/protocols. Erase quotes/CFWS before looking for *any*
                 // S/MIME or PGP spelling, including signature/keys and x- aliases.
-                if (cryptoType.test(compact) || cryptoType.test(value.replace(/[ \t"]/g, ""))) return true;
+                if (RAW_MIME_CRYPTO_TYPE_RE.test(compact) || RAW_MIME_CRYPTO_TYPE_RE.test(value.replace(/[ \t"]/g, ""))) return true;
                 if (name === "x-sun-charset") {
+                  if (compact.includes(RAW_MIME_ENCODED_WORD_MARKER)) return true;
                   charsets.add(value.replace(/"/g, ""));
                   continue;
                 }
@@ -10635,7 +10663,11 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   continue;
                 }
                 if (name === "content-name" || name === "x-sun-data-name") {
-                  if (protectedName.test(compact)) return true;
+                  if (compact.includes(RAW_MIME_ENCODED_WORD_MARKER)) {
+                    if (!field || value !== original.trim() || isAmbiguousRawMimeNameHeader(value, false) ||
+                        !isSafeRawMimeEncodedName(unquoteRawMimeParameter(value))) return true;
+                  }
+                  if (RAW_MIME_CRYPTO_NAME_RE.test(compact)) return true;
                   if (RAW_MIME_PROTECTED_NAME_RE.test(compact)) embedded = true;
                   continue;
                 }
@@ -10656,18 +10688,21 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   if (key.includes("*") || key === "smime-type" || seenParams.has(key) ||
                       !isStrictRawMimeParameterValue(key, param[2])) return true;
                   seenParams.add(key);
-                  const literal = param[2].replace(/"/g, "");
+                  const literal = unquoteRawMimeParameter(param[2]);
                   const normalized = normalizeRawReadMimeValue(literal);
                   const parameter = (normalized ?? literal).replace(/[ \t]/g, "");
                   // Inspect each parameter independently: literal punctuation
                   // in a boundary must not suppress normalization of protocol.
-                  if (/=\?|%[0-9a-f]{2}/i.test(parameter) || cryptoType.test(parameter)) return true;
+                  if (RAW_MIME_PERCENT_ESCAPE_RE.test(parameter) || RAW_MIME_CRYPTO_TYPE_RE.test(parameter)) return true;
+                  const isName = isRawMimeNameParameter(key);
+                  if ((literal.includes(RAW_MIME_ENCODED_WORD_MARKER) || parameter.includes(RAW_MIME_ENCODED_WORD_MARKER)) &&
+                      (!isName || !isSafeRawMimeEncodedName(literal))) return true;
                   if (key === "protocol" && normalized === null) return true;
                   if (key === "charset") charsets.add(literal);
                   // file_type_fn is platform-dependent. Inspect every name, even
                   // if another name/type would normally take precedence.
-                  if (isRawMimeNameParameter(key)) {
-                    if (protectedName.test(parameter)) return true;
+                  if (isName) {
+                    if (RAW_MIME_CRYPTO_NAME_RE.test(parameter)) return true;
                     if (RAW_MIME_PROTECTED_NAME_RE.test(parameter)) embedded = true;
                   }
                   index = STRICT_MIME_PARAMETER_RE.lastIndex;

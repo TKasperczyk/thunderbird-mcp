@@ -7,6 +7,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { makeDirectSendPrefs, prefTypes } = require("./helpers/direct-send-prefs.cjs");
 const { makeDirectSendAttachments, assertNoAttachmentEffects } = require("./helpers/direct-send-attachments.cjs");
+const { JAPANESE_PDF_NAME, JAPANESE_PDF_BODY, japanesePdfMessage } = require("./helpers/japanese-pdf-message.cjs");
 const NS_ERROR_NOT_IMPLEMENTED = 0x80004001;
 
 const source = fs.readFileSync(path.resolve(__dirname, "../extension/mcp_server/api.js"), "utf8");
@@ -2656,6 +2657,52 @@ describe("Attachment and forward handling of external attachment links", () => {
       assert.equal(calls.sends[0].attachments.length, MAIL_STORE_URLS.length + 2);
     });
   });
+});
+
+describe("getMessage with RFC 2047 attachment names and encrypted-message access off", () => {
+  for (const [fallback, path] of [[false, "strict"], [true, "tier 2"]]) {
+    it(`returns the Japanese PDF message and raw source via the ${path} gate`, async () => {
+      const raw = japanesePdfMessage({ fallback });
+      const mime = {
+        contentType: "multipart/mixed",
+        parts: [
+          { contentType: "text/plain", body: JAPANESE_PDF_BODY },
+          { contentType: "application/pdf", partName: "1.2" },
+        ],
+        allUserAttachments: [{ name: JAPANESE_PDF_NAME, contentType: "application/pdf", partName: "1.2" }],
+      };
+      const { api, calls } = loadMessageTools({ raw, mime });
+      assert.equal(api.classifyRawMessageEncryption(raw, 0, { signedRaw: true }), fallback ? "unknown" : "clear");
+      const result = await api.getMessage("message-1", "folder", false, "text");
+      assert.equal(result.error, undefined);
+      assert.equal(result.encryptedContentWithheld, undefined);
+      assert.equal(result.body, JAPANESE_PDF_BODY);
+      assert.equal(result.attachments[0].name, JAPANESE_PDF_NAME);
+      assert.equal(calls.options[0].examineEncryptedParts, false);
+      assert.equal((await api.getMessage("message-1", "folder", false, "text", true)).rawSource, raw);
+      assert.equal(calls.imports, 1, "raw source does not invoke Gloda");
+    });
+
+    for (const [label, options] of [
+      ...["p7m", "asc", "pgp", "eml"].map(ext => [`a .${ext} name`, { filename: `=?utf-8?B?${Buffer.from(`payload.${ext}`).toString("base64")}?=` }]),
+      ["a malformed name", { filename: "=?iso-2022-jp?B?invalid!!?=" }],
+      ["an encoded protocol", { textParameter: '; protocol="=?utf-8?Q?checksum?="' }],
+      ["an encoded charset", { textParameter: '; charset="=?utf-8?Q?utf-8?="' }],
+    ]) {
+      it(`withholds ${label} with the ${path} message shape`, async () => {
+        const raw = japanesePdfMessage({ fallback, ...options });
+        const { api, calls } = loadMessageTools({ raw });
+        for (const rawSource of [false, true]) {
+          const result = await api.getMessage("message-1", "folder", false, "text", rawSource);
+          assert.equal(result.encryptedContentWithheld, true);
+          assert.equal(result.rawSource, undefined);
+          assert.equal(result.attachments.length, 0);
+          assert.doesNotMatch(result.body, /attached PDF/);
+        }
+        assert.equal(calls.imports, 0);
+      });
+    }
+  }
 });
 
 describe("getMessage rawSource reads the complete message", () => {
