@@ -145,7 +145,7 @@ function loadEncryptionTools(options = {}) {
     isPrivacyOptInEnabled: () => false,
     async openComposeWindowWithCustomizations(...args) {
       calls.reviews++;
-      return args[10] ? args[10]({}) : { success: true };
+      return args[10]?.afterInsert?.({}) ?? { success: true };
     },
     async saveComposeWindowAsDraft() {
       calls.draftSaves++;

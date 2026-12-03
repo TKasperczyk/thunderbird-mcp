@@ -953,19 +953,58 @@ if (require.main === module) describe("final reply/forward size boundaries befor
     }
   });
 
-  for (const contentType of ["video/mp4", "application/postscript", "image/svg+xml", "image/x-xpixmap",
-    "message/rfc822", "application/example+xml", "application/example+json", "font/woff2"]) {
-    it(`forward estimates ${contentType} according to the MIME encoding bound`, async () => {
+  const encodingCases = [
+    ["video/mp4", true], ["APPLICATION/PDF", true],
+    [" application/pdf", false], ["application/pdf ", false], ["application/pdf; name=notes.pdf", false],
+    ["application/postscript", false], ["image/svg+xml", false], ["image/x-xpixmap", false],
+    ["application/example+xml", false], ["application/example+json", false], ["font/woff2", false],
+  ];
+  for (const [contentType, usesBase64] of encodingCases) {
+    it(`forward estimates ${JSON.stringify(contentType)} with a ${usesBase64 ? "base64" : "QP"} bound`, async () => {
       const mime = { ...originalMime, allUserAttachments: [{ ...originalAttachment, contentType, size: 10 * 1024 * 1024 }] };
       const h = loadPreflight({ mime, prefs: { [SIZE_WARNING_PREF]: DEFAULT_SIZE_WARNING_BYTES } });
       const result = await h.run("forwardMessage");
-      if (contentType === "video/mp4") assert.equal(result.success, true, result.error);
+      if (usesBase64) assert.equal(result.success, true, result.error);
       else {
         assert.match(result.error, /encoded size estimate.*exceeds/);
         assert.equal(h.calls.sends + h.attachments.calls.writes.length, 0);
       }
     });
   }
+
+  it("uses the complete raw snapshot for embedded messages in both size checks", async () => {
+    const contentType = "message/rfc822";
+    const name = "original.eml";
+    const embeddedBody = "Short enclosed message";
+    const embeddedHeaders = Array.from({ length: 300 }, (_, i) => `X-Transport-${i}: ${"a".repeat(600)}`);
+    const raw = [
+      "Content-Type: multipart/mixed; boundary=parts", "",
+      "--parts", "Content-Type: text/plain", "", "Intro",
+      "--parts", `Content-Type: ${contentType}`, `Content-Disposition: attachment; filename="${name}"`, "",
+      ...embeddedHeaders, "Content-Type: text/plain", "", embeddedBody, "--parts--", "",
+    ].join("\r\n");
+    let sizeReads = 0;
+    const mime = { ...originalMime, allUserAttachments: [{
+      ...originalAttachment, name, contentType,
+      get size() { sizeReads++; return embeddedBody.length; },
+    }] };
+    const h = loadPreflight({ raw, mime });
+    const plans = [];
+    const assess = h.api.assessComposeSize;
+    h.api.assessComposeSize = plan => { plans.push(plan); return assess(plan); };
+    const result = await h.run("forwardMessage");
+    assert.equal(result.success, true, result.error);
+    assert.equal(plans.length, 2);
+    for (const plan of plans) {
+      assert.equal(plan.inheritedRawBytes, raw.length);
+      assert.equal(plan.attachments.find(att => att.name === name).size, undefined);
+    }
+    assert.equal(sizeReads, 0);
+
+    const blocked = loadPreflight({ raw, mime, prefs: { [SIZE_WARNING_PREF]: SMALL_SIZE_WARNING_BYTES } });
+    assert.match((await blocked.run("forwardMessage")).error, /encoded size estimate.*exceeds/);
+    assert.equal(blocked.calls.sends + blocked.attachments.calls.writes.length, 0);
+  });
 
   it("falls back to the raw snapshot for an unreadable original attachment size", async () => {
     const mime = { ...originalMime, allUserAttachments: [{ ...originalAttachment, get size() { throw Error("unavailable"); } }] };

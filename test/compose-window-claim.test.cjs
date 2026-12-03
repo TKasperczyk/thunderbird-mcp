@@ -182,7 +182,9 @@ function makeHarness(options = {}) {
     };
     call.promise = sandbox.openComposeWindowWithCustomizations(
       params, ORIGINAL_URI, type, identity, call.body, call.isHtml,
-      call.to, call.cc, call.bcc, call.attachments, undefined, options.checkAccess, options.headers
+      call.to, call.cc, call.bcc, call.attachments, {
+        checkAccess: options.checkAccess, customHeaders: options.headers, checkWarning: options.checkWarning,
+      }
     );
     return call;
   }
@@ -208,6 +210,22 @@ function assertClean(harness) {
 }
 
 describe("compose window ownership", () => {
+  it("captures the native body warning before inserting caller content", async () => {
+    const warning = "Native quote missing";
+    const h = makeHarness({
+      checkWarning(win) {
+        assert.equal(win.bodies.length, 0);
+        return warning;
+      },
+    });
+    const call = h.start("B");
+    const win = h.openings[0].win;
+    win.fireInit();
+    win.bodyReady();
+    assert.equal((await call.promise).warning, warning);
+    assertCustomized(win, call);
+  });
+
   it("applies custom headers to the native inline-forward fields at body ready", async () => {
     const header = { name: "X-AI-Assisted", value: "yes" };
     const h = makeHarness({ headers: [header] });

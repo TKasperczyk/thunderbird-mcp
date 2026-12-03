@@ -109,6 +109,10 @@ function loadDraftTools(options = {}) {
       "@mozilla.org/messengercompose/composefields;1": { createInstance: () => ({
         headers: new Map(), attachments: [],
         setHeader(name, value) { this.headers.set(name, value); },
+        getRawHeader(name) {
+          const value = this.headers.get(name);
+          return options.normalizeHeader ? options.normalizeHeader(value) : value;
+        },
         addAttachment(value) { this.attachments.push(value); },
       }) },
       "@mozilla.org/timer;1": { createInstance: () => ({
@@ -677,6 +681,54 @@ const PDF_PART = [
 const DRAFT_INFO = "X-Mozilla-Draft-Info: internal/draft; vcard=0; receipt=0; DSN=0; deliveryformat=";
 
 describe("updateDraft", () => {
+  it("round-trips outer custom headers with their original case", async () => {
+    const headerName = "X-ProJect";
+    const value = "Atlas: version 2";
+    const reserved = "X-Mozilla-Status";
+    const raw = makeRawDraft("Stored body\r\nX-Body-Only: ignore", undefined, [
+      `${headerName}: ${value}`, `${reserved}: 0000`, "X-Tracking:123",
+    ]);
+    const h = loadDraftTools({ raw });
+    const result = await h.update({ subject: "Change" });
+    assert.equal(result.replaceVerified, true, result.error || result.warning);
+    const headers = h.calls.sends[0][3].headers;
+    assert.equal(headers.get(headerName), value);
+    assert.equal(headers.get("X-Tracking"), "123");
+    assert.equal(headers.has(reserved), false);
+    assert.equal(headers.has("X-Body-Only"), false);
+  });
+
+  for (const [label, headers, error] of [
+    ["duplicates", ["X-Project: Atlas", "x-project: Vega"], /more than once/],
+    ["excess headers", Array.from({ length: 11 }, (_, i) => `X-Project-${i}: Atlas`), /at most 10/],
+    ["non-ASCII", ["X-Project: Café"], /printable ASCII/],
+    ["control characters", ["X-Project: Atlas\tVega"], /printable ASCII/],
+    ["folded values", [`X-Project: Atlas${CRLF} Vega`], /multiple lines/],
+    ["invalid names", ["X-Project_Name: Atlas"], /letters, digits or hyphens/],
+    ["overlong values", [`X-Project: ${"A".repeat(998)}`], /998-character/],
+  ]) {
+    it(`keeps the predecessor when custom headers contain ${label}`, async () => {
+      const h = loadDraftTools({ raw: makeRawDraft(undefined, undefined, headers) });
+      const result = await h.update({ subject: "Change" });
+      assert.match(result.error, /custom X- headers that updateDraft cannot preserve/);
+      assert.match(result.error, error);
+      assertNoComposeSideEffects(h.calls);
+      assert.equal(h.calls.deletes.length, 0);
+      assert.equal(h.rows.get(h.hdr.messageKey), h.hdr);
+    });
+  }
+
+  it("keeps the predecessor when Thunderbird would rewrite a valid ASCII custom header value", async () => {
+    const h = loadDraftTools({
+      raw: makeRawDraft(undefined, undefined, ["X-Project: Atlas  Vega"]),
+      normalizeHeader: value => value.replace(/ +/g, " "),
+    });
+    const result = await h.update({ subject: "Change" });
+    assert.match(result.error, /could not round-trip X-Project/);
+    assert.equal(h.calls.sends.length + h.calls.bodies.length + h.calls.deletes.length, 0);
+    assert.equal(h.rows.get(h.hdr.messageKey), h.hdr);
+  });
+
   it("updates the subject while preserving body, identity, recipients, threading and attachment bytes", async () => {
     const html = "<pre>First line\nSecond line</pre>";
     const attachment = { name: "notes.txt", contentType: "text/plain", base64: "bm90ZXM=" };

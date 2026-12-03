@@ -90,7 +90,7 @@ function loadReply(options = {}) {
     sendMessageDirectly() { calls.sends++; return Promise.resolve({ success: true }); },
     async openComposeWindowWithCustomizations(...args) {
       calls.opens.push(args);
-      const afterInsert = args[10];
+      const { afterInsert } = args[10];
       if (!afterInsert) return { success: true };
       let listener;
       const win = {
@@ -263,7 +263,7 @@ describe("replyToMessage saveAsDraft", () => {
     const result = await reply({ saveAsDraft: undefined });
     assert.equal(result.message, "Reply window opened");
     assert.equal(calls.opens.length, 1);
-    assert.equal(typeof calls.opens[0][10], "function");
+    assert.equal(typeof calls.opens[0][10].checkWarning, "function");
     assert.equal(calls.saves, 0);
     assert.equal(calls.mime.length, 0);
     assert.equal(calls.lookups.length, 0);

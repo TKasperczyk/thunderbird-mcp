@@ -18,7 +18,10 @@ const signature = "Sender signature";
 const MIB = 1024 * 1024;
 const cid = "Logo@example.test";
 const cidHtml = `<img src="cid:${cid}">`;
-const imagePath = "/fixture/Documents/no-extension";
+const imagePath = "/fixture/Documents/image.lnk";
+const shortcutName = "logo.lnk";
+const imageType = "image/gif";
+const imageBytes = "GIF89a";
 const inlineImage = { cid, name: "logo.png", base64: "QQ==" };
 const customHeaders = [{ name: "X-AI-Assisted", value: "yes" }];
 const composeArgs = { to: "recipient@example.test", subject: "Subject", messageId: hdrId, folderPath: "folder" };
@@ -34,7 +37,9 @@ function snippet(name) {
 }
 
 function loadComposeFormat(composeHtml, options = {}) {
-  const attachmentFixture = makeDirectSendAttachments({ fileSizes: options.fileSizes });
+  const attachmentFixture = makeDirectSendAttachments({
+    fileSizes: options.fileSizes, fileContents: { [imagePath]: imageBytes }, recheckedFileType: options.recheckedFileType,
+  });
   const calls = { sends: [], draftSends: [], reviews: [], sizePlans: [], draftSaves: 0 };
   const identity = { key: "sender", email: "sender@example.test", composeHtml, htmlSigText: signature, ...options.identity };
   const folder = { server: {}, getUriForMsg: () => "message-uri" };
@@ -124,22 +129,39 @@ function loadComposeFormat(composeHtml, options = {}) {
     materializeAttachmentDescs: attachmentFixture.materialize,
     filePathsToAttachDescs: attachmentFixture.convert,
     descsToMsgAttachments: attachmentFixture.toNative,
+    readInlineImageFile: attachmentFixture.readInlineImageFile,
+    btoa,
     findMessage: () => ({ msgHdr: hdr, folder }),
     PREF_ALLOW_ENCRYPTED_MESSAGES: "encrypted",
     isPrivacyOptInEnabled: () => false,
     getDirectQuoteContent: () => ({ body: "Original <text>\nSecond line" }),
     getReplyAllCcRecipients: () => "",
     rawMessageHasForwardableParts: () => false,
-    async openComposeWindowWithCustomizations(params, _uri, _type, _identity, intro, isHtml, _to, _cc, _bcc, _descs, afterInsert, _checkAccess, headers, bodyFragment) {
+    async openComposeWindowWithCustomizations(params, _uri, _type, _identity, intro, isHtml, _to, _cc, _bcc, _descs, {
+      afterInsert, customHeaders: headers, bodyFragment, checkWarning,
+    }) {
+      let inserted = false;
+      const quoteSelector = 'blockquote[type="cite"]';
+      const doc = { querySelector(selector) {
+        if (options.selectors?.includes(selector)) return {};
+        return inserted && selector === quoteSelector && intro.includes('<blockquote type="cite">') ? {} : null;
+      } };
+      const win = { getBrowser: () => ({ contentDocument: doc }) };
+      const warning = checkWarning?.(win);
       calls.reviews.push({ format: params.format, body: bodyFragment ?? sandbox.formatBodyFragmentHtml(intro, isHtml), headers });
-      const doc = { querySelector: selector => options.selectors?.includes(selector) ? {} : null };
-      return afterInsert ? afterInsert({ getBrowser: () => ({ contentDocument: doc }) }) : { success: true };
+      inserted = true;
+      if (afterInsert) return afterInsert(win);
+      return warning ? { success: true, warning } : { success: true };
     },
     saveComposeWindowAsDraft() {
       calls.draftSaves++;
       return Promise.resolve({ success: true });
     },
   };
+  if (options.convertSignatureHtml) {
+    sandbox.Cc["@mozilla.org/parserutils;1"] = { getService: () => ({ convertToPlainText: options.convertSignatureHtml }) };
+    sandbox.Ci.nsIDocumentEncoder = { OutputFormatted: 1, OutputLFLineBreak: 2 };
+  }
   const escapeStart = source.indexOf("function escapeHtml(s) {");
   const escapeEnd = source.indexOf("// BEGIN MESSAGE TEXT CONVERSION", escapeStart);
   assert.ok(escapeStart >= 0 && escapeEnd > escapeStart, "escapeHtml boundaries missing");
@@ -319,6 +341,35 @@ describe("direct reply and forward signatures", () => {
     }
   }
 
+  it("normalizes line breaks before an above-quote HTML signature", async () => {
+    const { api, calls } = loadComposeFormat(true, {
+      identity: { sigOnForward: true, replyOnTop: 1, sigBottom: false },
+    });
+    const result = await api.dispatchTool("forwardMessage", { ...composeArgs, body: `${body}<br><br>`, isHtml: true, skipReview: true });
+    assert.equal(result.success, true, result.error);
+    assert.doesNotMatch(calls.sends[0].body, /<br><br><br>/);
+    assert.match(calls.sends[0].body, /<br><div class="moz-signature">/);
+  });
+
+  for (const delimiter of ["--&#32;", "--&nbsp;", "--&#xA0;", "<b>--</b>&nbsp;"]) {
+    it(`removes the rendered ${delimiter} delimiter above a quote`, async () => {
+      const convertSignatureHtml = (html, flags) => {
+        const rendered = flags & 1 ? html.replace(/<b>([^<>]+)<\/b>/gi, "*$1*") : html;
+        return rendered.replace(/<br>/gi, "\n").replace(/<[^>]*>/g, "").replace(/&#32;|&nbsp;|&#xA0;/gi, " ");
+      };
+      const { api, calls } = loadComposeFormat(true, {
+        identity: { replyOnTop: 1, sigBottom: false, htmlSigText: `${delimiter}<br><b>${signature}</b>`, htmlSigFormat: true },
+        convertSignatureHtml,
+      });
+      const result = await api.dispatchTool("replyToMessage", { ...composeArgs, body, isHtml: true, skipReview: true });
+      assert.equal(result.success, true, result.error);
+      const html = calls.sends[0].body;
+      assert.doesNotMatch(html, /--/);
+      assert.ok(html.indexOf(signature) < html.indexOf(" wrote:"));
+      if (!delimiter.includes("<b>")) assert.ok(html.includes(`<b>${signature}</b>`));
+    });
+  }
+
   it("puts the signature at the end when the identity replies below the quote", async () => {
     const { api, calls } = loadComposeFormat(false, { identity: { replyOnTop: 0, sigBottom: false } });
     const result = await api.dispatchTool("replyToMessage", { ...composeArgs, body, skipReview: true });
@@ -351,7 +402,9 @@ describe("direct reply and forward signatures", () => {
     for (const quoted of [false, true]) {
       const selectors = ["div.moz-cite-prefix", ...(quoted ? ['blockquote[type="cite"]'] : [])];
       const { api } = loadComposeFormat(true, { selectors });
-      const result = await api.dispatchTool("replyToMessage", { ...composeArgs, body, isHtml: true });
+      const result = await api.dispatchTool("replyToMessage", {
+        ...composeArgs, body: '<blockquote type="cite">Caller-provided citation</blockquote>', isHtml: true,
+      });
       assert.equal(result.success, true, result.error);
       if (quoted) assert.equal(result.warning, undefined);
       else assert.match(result.warning, /omitted the original message quote.*before sending/);
@@ -379,8 +432,9 @@ describe("outbound custom headers", () => {
 
   it("reports invalid custom headers as read-only preflight blockers", async () => {
     const { api, calls } = loadComposeFormat(false);
-    const reserved = ["X-Mozilla-Status", "X-Send-Later", "X-Send-Later-At", "X-Enigmail-Draft-Status",
-      "x-openpgp-test", "X-Identity-Key", "X-Account-Key", "X-Draft-Info"];
+    const reserved = ["X-Mozilla-Status", "X-Send-Later", "X-Send-Later-At", "X-Send-LaterAt",
+      "X-Enigmail-Draft-Status", "X-EnigmailDraftStatus", "x-openpgp-test", "x-openpgpDraft",
+      "X-Identity-Key", "X-Account-Key", "X-Draft-Info"];
     const cases = reserved.map(name => ({ headers: [{ name, value: "yes" }], error: /reserved/ }));
     cases.push(
       { headers: [{ name: "Subject", value: "x" }], error: /start with X-/ },
@@ -427,18 +481,60 @@ describe("outbound inline images", () => {
     assert.equal(calls.draftSends.length, 0, "native reply drafts must never use the windowless sender");
   });
 
-  it("puts the caller's path filename, content type and cid in the windowless draft hook", async () => {
-    const { api, calls } = loadComposeFormat(true);
-    const image = { cid, name: "logo.gif", contentType: "image/gif", path: imagePath };
-    const result = await api.dispatchTool("saveDraft", { ...composeArgs, body: cidHtml, isHtml: true, inlineImages: [image] });
-    assert.equal(result.success, true, result.error);
-    const saved = calls.draftSends[0];
-    assert.match(saved.body, /cid:Logo@example\.test/);
-    assert.equal(saved.msgToReplace, null);
-    assert.deepEqual({ ...saved.embedded.embeddedAttachments[0] }, {
-      url: "file://" + imagePath, name: image.name, contentType: image.contentType, contentId: cid, size: 6,
+  for (const [label, source] of [
+    ["path", { path: imagePath }], ["base64", { base64: Buffer.from(imageBytes).toString("base64") }],
+  ]) {
+    it(`stages a ${label} inline image under a neutral filename while preserving MIME metadata`, async () => {
+      const { api, calls, attachmentCalls } = loadComposeFormat(true);
+      const image = { cid, name: shortcutName, contentType: imageType, ...source };
+      const result = await api.dispatchTool("saveDraft", { ...composeArgs, body: cidHtml, isHtml: true, inlineImages: [image] });
+      assert.equal(result.success, true, result.error);
+      const saved = calls.draftSends[0];
+      assert.match(saved.body, /cid:Logo@example\.test/);
+      assert.equal(saved.msgToReplace, null);
+      const [staged] = attachmentCalls.tempCreates;
+      assert.match(staged, /\/\d+_\d+\.bin$/);
+      assert.equal(Buffer.from(attachmentCalls.tempFiles.get(staged)).toString(), imageBytes);
+      assert.deepEqual({ ...saved.embedded.embeddedAttachments[0] }, {
+        url: "file://" + staged, name: image.name, contentType: image.contentType, contentId: cid, size: imageBytes.length,
+      });
+      assert.deepEqual(attachmentCalls.imageReads, source.path ? [imagePath] : []);
+      assert.equal(attachmentCalls.imageStreamCloses, source.path ? 1 : 0);
     });
+  }
+
+  it("reads path inline images into the review body without staging a file", async () => {
+    const { api, calls, attachmentCalls } = loadComposeFormat(true);
+    const result = await api.dispatchTool("sendMail", {
+      ...composeArgs, body: cidHtml, isHtml: true,
+      inlineImages: [{ cid, path: imagePath, name: shortcutName, contentType: imageType }],
+    });
+    assert.equal(result.success, true, result.error);
+    assert.ok(calls.reviews[0].body.includes(`data:${imageType};filename=${shortcutName};base64,${btoa(imageBytes)}`));
+    assert.deepEqual(attachmentCalls.imageReads, [imagePath]);
+    assert.equal(attachmentCalls.imageStreamCloses, 1);
+    assert.equal(attachmentCalls.tempCreates.length, 0);
   });
+
+  for (const tool of ["saveDraft", "sendMail"]) {
+    it(`${tool} rejects a path image that changes type or size after inspection`, async () => {
+      for (const [options, expected, reads] of [
+        [{ recheckedFileType: "symlink" }, /regular non-symlink file/, []],
+        [{ recheckedFileType: "directory" }, /regular non-symlink file/, []],
+        [{ fileSizes: { [imagePath]: imageBytes.length + 1 } }, /image size changed/, [imagePath]],
+        [{ fileSizes: { [imagePath]: imageBytes.length - 1 } }, /message too large/, [imagePath]],
+      ]) {
+        const { api, calls, attachmentCalls } = loadComposeFormat(true, options);
+        const result = await api.dispatchTool(tool, {
+          ...composeArgs, body: cidHtml, isHtml: true, inlineImages: [{ cid, path: imagePath, contentType: imageType }],
+        });
+        assert.match(result.error, expected);
+        assert.deepEqual(attachmentCalls.imageReads, reads);
+        assert.equal(attachmentCalls.imageStreamCloses, 1);
+        assert.equal(attachmentCalls.tempCreates.length + calls.reviews.length + calls.draftSends.length, 0);
+      }
+    });
+  }
 
   it("refuses success when Thunderbird never invokes the draft image hook", async () => {
     const { api } = loadComposeFormat(true, { ignoreEmbeddedHook: true });

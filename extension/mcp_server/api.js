@@ -5241,6 +5241,22 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               return { descs, failed };
             }
 
+            function readInlineImageFile(image) {
+              const file = Services.io.newURI(image.url).QueryInterface(Ci.nsIFileURL).file;
+              const stream = Cc["@mozilla.org/network/file-input-stream;1"].createInstance(Ci.nsIFileInputStream);
+              try {
+                if (file.isSymlink() || !file.isFile()) throw new Error("image path is no longer a regular non-symlink file");
+                stream.init(file, -1, 0, 0);
+                const bytes = readMessageStreamFully(stream, image.size);
+                if (bytes.length !== image.size) throw new Error("image size changed after preflight");
+                return bytes;
+              } catch (error) {
+                throw new Error(`Could not read inlineImages cid:${image.cid}: ${error.message || error}`, { cause: error });
+              } finally {
+                try { stream.close(); } catch { /* The stream may not have opened. */ }
+              }
+            }
+
             // Inspection is shared by both entry paths. Only execution calls this
             // materializer; keep the converter wrapper for draft/reply/forward.
             function materializeAttachmentDescs(descs) {
@@ -5248,19 +5264,20 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               const materialized = [];
               try {
                 for (const entry of descs) {
-                  if (!entry.inlineBase64) {
+                  if (!entry.inlineBase64 && !entry.cid) {
                     materialized.push(entry);
                     continue;
                   }
                   const b64Data = entry.inlineBase64;
-                  // Decode base64 to binary bytes
                   let bytes;
                   try {
-                    // Use the global atob when available, otherwise fall back
-                    const raw = typeof atob === "function" ? atob(b64Data) : ChromeUtils.base64Decode(b64Data);
+                    const raw = b64Data
+                      ? (typeof atob === "function" ? atob(b64Data) : ChromeUtils.base64Decode(b64Data))
+                      : readInlineImageFile(entry);
                     bytes = new Uint8Array(raw.length);
                     for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-                  } catch {
+                  } catch (error) {
+                    if (!b64Data) throw error;
                     // Fallback: manual base64 decode (atob may not be available in XPCOM context)
                     try {
                       const lookup = new Uint8Array(256);
@@ -5294,9 +5311,15 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     tmpDir.create(Ci.nsIFile.DIRECTORY_TYPE, 0o700);
                   }
                   const tmpFile = tmpDir.clone();
-                  let safeName = (entry.name || entry.filename || "attachment").replace(/[^a-zA-Z0-9._-]/g, "_");
-                  if (!safeName || safeName === "." || safeName === "..") safeName = "attachment";
-                  tmpFile.append(`${Date.now()}_${++_tempFileCounter}_${safeName}`);
+                  // Older file channels can resolve shortcut extensions. Keep
+                  // inline image names on the MIME part only.
+                  let suffix = ".bin";
+                  if (!entry.cid) {
+                    let safeName = (entry.name || entry.filename || "attachment").replace(/[^a-zA-Z0-9._-]/g, "_");
+                    if (!safeName || safeName === "." || safeName === "..") safeName = "attachment";
+                    suffix = `_${safeName}`;
+                  }
+                  tmpFile.append(`${Date.now()}_${++_tempFileCounter}${suffix}`);
                   // Write via XPCOM binary stream
                   const ostream = Cc["@mozilla.org/network/file-output-stream;1"]
                     .createInstance(Ci.nsIFileOutputStream);
@@ -5442,21 +5465,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               if (!images.length) return body;
               const urls = new Map();
               for (const image of images) {
-                let base64 = image.inlineBase64;
-                if (!base64) {
-                  const file = Services.io.newURI(image.url).QueryInterface(Ci.nsIFileURL).file;
-                  const stream = Cc["@mozilla.org/network/file-input-stream;1"].createInstance(Ci.nsIFileInputStream);
-                  try {
-                    stream.init(file, -1, 0, 0);
-                    const bytes = readMessageStreamFully(stream, image.size);
-                    if (bytes.length !== image.size) throw new Error("image size changed after preflight");
-                    base64 = encodeByteStringToBase64(bytes);
-                  } catch (error) {
-                    throw new Error(`Could not read inlineImages cid:${image.cid}: ${error.message || error}`, { cause: error });
-                  } finally {
-                    try { stream.close(); } catch { /* The stream may not have opened. */ }
-                  }
-                }
+                const base64 = image.inlineBase64 ?? encodeByteStringToBase64(readInlineImageFile(image));
                 urls.set(image.cid, image.dataPrefix + base64);
               }
               return mapInlineImageReferences(body, cid => urls.get(cid));
@@ -5862,7 +5871,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               return header;
             }
 
-            async function openComposeWindowWithCustomizations(msgComposeParams, originalMsgURI, compType, identity, body, isHtml, to, cc, bcc, attachDescs, afterInsert, checkAccess, customHeaders = [], bodyFragment) {
+            async function openComposeWindowWithCustomizations(msgComposeParams, originalMsgURI, compType, identity, body, isHtml, to, cc, bcc, attachDescs, {
+              afterInsert, checkAccess, customHeaders = [], bodyFragment, checkWarning,
+            } = {}) {
               const nativeOpen = shouldUseDirectComposeOpen(compType);
               let releaseOpen = null;
               let nativeOpenStarted = false;
@@ -6003,6 +6014,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
                           try {
                             checkAccess?.();
+                            const warning = checkWarning?.(composeWin);
                             // Native forward windows create their own compose fields.
                             if (customHeaders.length) applyCustomHeaders(composeWin.gMsgCompose.compFields, customHeaders);
                             applyComposeRecipientOverrides(composeWin, identity, to, cc, bcc);
@@ -6016,7 +6028,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                                 .then(finish)
                                 .catch((e) => finish({ error: e.toString() }));
                             } else {
-                              finish({ success: true });
+                              finish(warning ? { success: true, warning } : { success: true });
                             }
                           } catch (e) {
                             finish({ error: e.toString() });
@@ -6427,7 +6439,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             // MimeEncoder also treats these image formats as potentially textual.
             const TEXTUAL_IMAGE_TYPE = /^image\/(?:svg\+xml|(?:x-)?xbm|x-(?:bitmap|p[bgp]m|portable-[a-z]+|xbitmap|xpixmap|xpm))$/;
             function usesBase64Attachment(contentType) {
-              const type = normalizeAttachmentContentType(contentType);
+              // MimeEncoder lowercases the type without removing whitespace or parameters.
+              if (typeof contentType !== "string" || /[\s;]/.test(contentType)) return false;
+              const type = contentType.toLowerCase();
               return /^(?:audio|video)\//.test(type) ||
                 (type.startsWith("image/") && !TEXTUAL_IMAGE_TYPE.test(type)) ||
                 BASE64_APPLICATION_TYPES.has(type);
@@ -7082,14 +7096,12 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 .replace(/<\/?(?:html|body)\b[^>]*>/gi, "");
             }
 
-            function htmlSignatureToPlainText(html) {
+            function htmlSignatureToPlainText(html, formatted = true) {
               try {
                 const parserUtils = Cc["@mozilla.org/parserutils;1"].getService(Ci.nsIParserUtils);
-                return parserUtils.convertToPlainText(
-                  html,
-                  Ci.nsIDocumentEncoder.OutputFormatted | Ci.nsIDocumentEncoder.OutputLFLineBreak,
-                  0
-                ).replace(/\s+$/, "");
+                const { OutputFormatted, OutputLFLineBreak } = Ci.nsIDocumentEncoder;
+                const flags = formatted ? OutputFormatted | OutputLFLineBreak : OutputLFLineBreak;
+                return parserUtils.convertToPlainText(html, flags, 0).trimEnd();
               } catch (error) {
                 console.warn("thunderbird-mcp: parserUtils unavailable, stripping tags", error);
                 return html.replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]*>/g, "").trim();
@@ -7111,8 +7123,10 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 reviewSignature.excluded = true;
               }
 
-              let asText = sig.isHtmlSig ? htmlSignatureToPlainText(sig.content) : sig.content;
-              if (aboveQuote) asText = asText.replace(/^[ \t]*--[ \t]*(?:\r?\n|$)/gm, "");
+              // Formatted plain text adds markers such as *bold*. Use the
+              // unformatted rendition to find delimiters in HTML signatures.
+              const plainSignature = sig.isHtmlSig ? htmlSignatureToPlainText(sig.content, !aboveQuote || !useHtml) : sig.content;
+              const asText = aboveQuote ? plainSignature.replace(/^[^\S\r\n]*--[^\S\r\n]*(?:\r?\n|$)/gm, "") : plainSignature;
               // Honor the identity's suppress_signature_separator preference.
               // Check every rendered-text line with our existing whitespace
               // leniency; Thunderbird checks raw source for HTML signatures.
@@ -7122,8 +7136,13 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 let sigHtml = sig.isHtmlSig
                   ? formatBodyHtml(unwrapHtmlDocument(sig.content), true)
                   : formatBodyHtml(asText, false);
-                if (aboveQuote && sig.isHtmlSig) {
-                  sigHtml = sigHtml.replace(/(^|>)[ \t]*--[ \t]*(?:<br\s*\/?\s*>|(?=<\/|$))/gi, "$1");
+                if (sig.isHtmlSig && asText !== plainSignature) {
+                  const cleaned = sigHtml.replace(/(^|>)([^<>]+)(?:<br\s*\/?\s*>|(?=<\/|$))/gi, (match, start, text) =>
+                    (text.includes("&") ? htmlSignatureToPlainText(text, false) : text).trim() === "--" ? start : match);
+                  // A delimiter can span nested tags. Keep the markup when
+                  // removing a text-only line preserves the rendered content.
+                  sigHtml = htmlSignatureToPlainText(cleaned, false).trim() === asText.trim()
+                    ? cleaned : formatBodyHtml(asText, false);
                 }
                 const separator = omitSeparator ? "" : "-- <br>";
                 return `${hasBody ? "<br>" : ""}<div class="moz-signature">${separator}${sigHtml}</div>`;
@@ -7197,10 +7216,20 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 const attribution = `On ${date}, ${quoteAuthor} wrote:`;
                 quote = attribution + (cite ? `<blockquote type="cite">${quotedText}</blockquote>` : lineBreak + quotedText);
               }
+              let signatureIntro = intro;
+              if (useHtml && aboveQuote) {
+                let end = intro.length;
+                for (let start = intro.lastIndexOf("<"); start >= 0; start = intro.lastIndexOf("<", end - 1)) {
+                  if (!/^<br\s*\/?>[ \t\r]*$/i.test(intro.slice(start, end))) break;
+                  end = start;
+                  if (!end) break;
+                }
+                signatureIntro = intro.slice(0, end);
+              }
               const sig = sign ? buildSignatureFragment(identity, useHtml, {
-                aboveQuote, hasBody: !aboveQuote || Boolean(intro),
+                aboveQuote, hasBody: !aboveQuote || Boolean(signatureIntro),
               }) : "";
-              const lead = intro + (aboveQuote ? sig : "");
+              const lead = aboveQuote && sig ? signatureIntro + sig : intro;
               const leadBeforeQuote = useHtml ? lead.replace(/(?:<br\s*\/?>){1,2}$/i, "") : lead;
               const prepared = (leadBeforeQuote ? leadBeforeQuote + lineBreak.repeat(2) : "") + quote + (aboveQuote ? "" : sig);
               return useHtml ? `<html><head><meta charset="UTF-8"></head><body>${prepared}</body></html>` : prepared;
@@ -13854,8 +13883,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
              */
             // BEGIN OUTBOUND MAIL TOOLS
             // BEGIN CUSTOM HEADER HELPERS
-            const RESERVED_CUSTOM_HEADER = /^X-(?:Mozilla-|Send-Later(?:-|$)|Enigmail(?:-|$)|OpenPGP(?:-|$)|Identity-Key$|Account-Key$|Draft-Info$)/i;
+            const RESERVED_CUSTOM_HEADER = /^X-(?:Mozilla-|Send-Later|Enigmail|OpenPGP|Identity-Key$|Account-Key$|Draft-Info$)/i;
             const MAX_CUSTOM_HEADER_LINE_LENGTH = 998;
+            const UPDATE_DRAFT_CUSTOM_HEADER_ERROR = "The draft has custom X- headers that updateDraft cannot preserve. Edit it in Thunderbird.";
 
             function resolveCustomHeaders(headers) {
               if (headers == null) return [];
@@ -14384,6 +14414,16 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 }
                 if (references !== undefined) composeFields.references = references;
                 applyCustomHeaders(composeFields, customHeaders);
+                if (storedDraft) {
+                  for (const { name, value } of customHeaders) {
+                    // Thunderbird can normalize valid ASCII values, including
+                    // repeated spaces. Keep the old draft if a value would change.
+                    try {
+                      if (composeFields.getRawHeader(name) === value) continue;
+                    } catch { /* Treat an unreadable round-trip value as unpreservable. */ }
+                    return { error: `${UPDATE_DRAFT_CUSTOM_HEADER_ERROR} Thunderbird could not round-trip ${name}.` };
+                  }
+                }
                 if (scheduled) {
                   composeFields.setHeader("X-Send-Later-Uuid", scheduled.uuid);
                   composeFields.setHeader("X-Send-Later-At", scheduled.header);
@@ -14605,6 +14645,30 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               }
             }
 
+            function readUpdatableDraftCustomHeaders(raw) {
+              const { header } = findRawMimeHeaderBodySplit(raw);
+              const customHeaders = [];
+              let previousCustomHeader;
+              // Work from physical lines: the normalized MIME header map loses
+              // spelling, whitespace and whether a value was folded.
+              for (const line of header.split(/\r\n|\r|\n/)) {
+                if (/^[ \t]/.test(line)) {
+                  if (previousCustomHeader) throw new Error(`Header ${previousCustomHeader} spans multiple lines`);
+                  continue;
+                }
+                previousCustomHeader = undefined;
+                if (!/^X-/i.test(line)) continue;
+                const colon = line.indexOf(":");
+                const name = colon < 0 ? line : line.slice(0, colon);
+                if (RESERVED_CUSTOM_HEADER.test(name.trim())) continue;
+                if (colon < 0) throw new Error("A custom X- header is missing its colon");
+                previousCustomHeader = name;
+                const value = line.slice(colon + 1).replace(/^ /, "");
+                customHeaders.push({ name, value });
+              }
+              return resolveCustomHeaders(customHeaders);
+            }
+
             function updateDraft(messageId, folderPath, fields = {}) {
               return enqueueDraftWrite(async deadline => {
                 if (typeof messageId !== "string" || !messageId.trim()) return { error: "messageId must be a non-empty message ID" };
@@ -14653,6 +14717,13 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   (headers["x-mozilla-draft-info"]?.some(hasUnsupportedDraftInfo) && "X-Mozilla-Draft-Info");
                 if (unpreservable) {
                   return { error: `The draft has ${unpreservable} settings that updateDraft cannot preserve. Edit it in Thunderbird.` };
+                }
+
+                let customHeaders;
+                try {
+                  customHeaders = readUpdatableDraftCustomHeaders(raw);
+                } catch (error) {
+                  return { error: `${UPDATE_DRAFT_CUSTOM_HEADER_ERROR} ${error.message}` };
                 }
 
                 const { body, isHtml, from } = fields;
@@ -14734,7 +14805,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 const result = await saveDraftInternal({
                   ...next, body: newBody, isHtml: useHtml, from: from ?? oldIdentity.key,
                   attachments: [...kept, ...addAttachments], inReplyTo: ids("in-reply-to"), references: ids("references"),
-                  replaceMessageId: messageId, replaceFolderPath: folderPath, includeSignature: false,
+                  replaceMessageId: messageId, replaceFolderPath: folderPath, includeSignature: false, headers: customHeaders,
                   // Keep preformatted HTML and the signature already in it.
                   keepHtmlBody: body == null && oldBody.isHtml && useHtml,
                 }, { deadline, storedDraft: draft, toolName: UPDATE_DRAFT_TOOL });
@@ -14932,22 +15003,20 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 	                      reviewCc,
 	                      bcc,
 	                      fileDescs,
-                          (composeWin) => {
-                            if (saveAsDraft) {
+                          {
+                            afterInsert: saveAsDraft ? (composeWin) => {
                               try { checkOriginalAccess(); } catch (error) { return { error: error.message }; }
                               return saveComposeWindowAsDraft(composeWin, checkOriginalAccess);
-                            }
-                            const doc = composeWin.getBrowser?.()?.contentDocument;
-                            if (doc?.querySelector?.("div.moz-cite-prefix") && !doc.querySelector('blockquote[type="cite"]')) {
-                              return {
-                                success: true,
-                                warning: "Thunderbird added a reply attribution but omitted the original message quote. Check the reply in Thunderbird before sending.",
-                              };
-                            }
-                            return { success: true };
-                          },
-                          saveAsDraft ? checkOriginalAccess : undefined,
-                          customHeaders, bodyFragment
+                            } : undefined,
+                            checkAccess: saveAsDraft ? checkOriginalAccess : undefined,
+                            customHeaders, bodyFragment,
+                            checkWarning: saveAsDraft ? undefined : (composeWin) => {
+                              const doc = composeWin.getBrowser?.()?.contentDocument;
+                              if (doc?.querySelector?.("div.moz-cite-prefix") && !doc.querySelector('blockquote[type="cite"]')) {
+                                return "Thunderbird added a reply attribution but omitted the original message quote. Check the reply in Thunderbird before sending.";
+                              }
+                            },
+                          }
 	                    ).then(result => {
 	                      if (saveAsDraft) {
                             try { checkOriginalAccess(); } catch (error) {
@@ -15011,7 +15080,10 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 }
                 const desc = { url, name: att.name, contentType: att.contentType };
                 let size;
-                try { size = att.size; } catch { /* Use the raw snapshot for unreadable sizes. */ }
+                // Gloda counts embedded message children without their headers or boundaries.
+                if (!normalizeAttachmentContentType(desc.contentType).startsWith("message/")) {
+                  try { size = att.size; } catch { /* Use the raw snapshot for unreadable sizes. */ }
+                }
                 if (Number.isSafeInteger(size) && size >= 0) desc.size = size;
                 else inheritedRawBytes = rawBytes;
                 descs.push(desc);
@@ -15157,7 +15229,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     to,
                     cc,
                     bcc,
-                    fileDescs, undefined, undefined, customHeaders
+                    fileDescs, { customHeaders }
                   ).then(result => {
                     if (result.success) {
                       let msg = "Forward window opened";
