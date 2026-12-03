@@ -10,7 +10,7 @@ const {
   buildConnectionDiscoveryErrorMessage,
   compactToolResultJsonText,
   clearConnectionCache,
-  ATTACHMENT_TOOLS,
+  ATTACHMENT_TOOL_FIELDS,
   discoverConnectionInfo,
   inlineAttachmentPaths,
   isSensitiveFilePath,
@@ -209,16 +209,13 @@ describe('Tool result serialization', () => {
 });
 
 describe('Bridge attachment tool routing', () => {
-  it('routes dryRunCompose through the same attachment handling as sendMail', () => {
-    for (const name of ['sendMail', 'saveDraft', 'replyToMessage', 'forwardMessage', 'dryRunCompose']) {
-      assert.ok(ATTACHMENT_TOOLS.has(name), `${name} must be inlined by the bridge`);
+  it('routes each production attachment argument through bridge inlining', () => {
+    const fields = ['attachments', 'addAttachments'];
+    for (const tool of loadToolSchema().buildTools()) {
+      const attachmentFields = fields.filter(field => tool.inputSchema.properties[field]);
+      assert.deepEqual(ATTACHMENT_TOOL_FIELDS.get(tool.name) || [], attachmentFields, tool.name);
     }
-  });
-
-  it('lists every production tool that accepts attachments', () => {
-    const names = new Set(loadToolSchema().buildTools().filter(tool => tool.inputSchema.properties.attachments).map(tool => tool.name));
-    assert.ok(names.has('sendMail') && names.has('dryRunCompose'));
-    for (const name of names) assert.ok(ATTACHMENT_TOOLS.has(name), `${name} accepts attachments but is not in ATTACHMENT_TOOLS`);
+    assert.deepEqual(ATTACHMENT_TOOL_FIELDS.get('updateDraft'), ['addAttachments']);
   });
 });
 

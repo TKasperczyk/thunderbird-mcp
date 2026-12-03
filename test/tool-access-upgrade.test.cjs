@@ -9,7 +9,7 @@ const { prefNames } = reference;
 const currentState = JSON.parse(reference.values.get(prefNames.PREF_TOOL_ACCESS_STATE));
 const CURRENT_RELEASE = "0.11.0";
 const introduced = Object.keys(reference.policy.introducedIn);
-const introducedInSprint4 = introduced.filter(name => reference.policy.introducedIn[name] === CURRENT_RELEASE);
+const introducedInCurrentRelease = introduced.filter(name => reference.policy.introducedIn[name] === CURRENT_RELEASE);
 const required = ["getAccountAccess", "listAccounts", "listFolders"];
 
 // Searched setToolAccess tests: no shared save helper. Exercise the real
@@ -115,11 +115,11 @@ describe("production Tool Access upgrade migration", () => {
   });
 
   it("blocks every 0.11.0 tool on the first list and calls after a customized 0.10.0 profile upgrade", async () => {
-    assert.deepEqual(introducedInSprint4.sort(), ["getUnsubscribeInfo", "repairFolder", "searchByThread"]);
+    assert.deepEqual(introducedInCurrentRelease.sort(), ["getUnsubscribeInfo", "repairFolder", "searchByThread", "updateDraft"]);
     const previous = loadPrivacyRuntime({
       legacy: true,
       schemaTransform: source => source.replace("return definitions;",
-        `return definitions.filter(tool => !${JSON.stringify(introducedInSprint4)}.includes(tool.name));`),
+        `return definitions.filter(tool => !${JSON.stringify(introducedInCurrentRelease)}.includes(tool.name));`),
     });
     assert.equal((await saveSelection(previous, ["deleteMessages"])).success, true);
     const previousState = JSON.parse(previous.values.get(prefNames.PREF_TOOL_ACCESS_STATE));
@@ -130,12 +130,27 @@ describe("production Tool Access upgrade migration", () => {
     const upgrade = loadPrivacyRuntime({ legacy: true, values: previous.values });
     const firstList = (await upgrade.http("tools/list")).result.tools.map(tool => tool.name);
     assert.deepEqual(firstList.sort(), Array.from(previous.tools, tool => tool.name).filter(name => name !== "deleteMessages").sort());
-    for (const name of introducedInSprint4) {
+    for (const name of introducedInCurrentRelease) {
       const firstCall = await upgrade.http("tools/call", { name, arguments: {} });
       assert.match(firstCall.error.message, /Tool is disabled/);
     }
     assert.equal(upgrade.calls.length, 0);
     assert.equal(JSON.parse(upgrade.values.get(prefNames.PREF_TOOL_ACCESS_STATE)).consideredRelease, CURRENT_RELEASE);
+  });
+
+  it("adds a denial for updateDraft when a customized profile already considered release 0.11.0", async () => {
+    const previous = loadPrivacyRuntime({
+      schemaTransform: source => source.replace("return definitions;",
+        'return definitions.filter(tool => tool.name !== "updateDraft");'),
+    });
+    await saveSelection(previous, ["deleteMessages"]);
+    const state = JSON.parse(previous.values.get(prefNames.PREF_TOOL_ACCESS_STATE));
+    assert.equal(state.consideredRelease, CURRENT_RELEASE);
+    assert.ok(!state.consideredTools.includes("updateDraft"));
+
+    const upgrade = loadPrivacyRuntime({ values: previous.values });
+    const options = await upgrade.options.getToolAccessConfig();
+    assert.deepEqual(Array.from(options.disabledTools).sort(), ["deleteMessages", "updateDraft"]);
   });
 
   for (const raw of [undefined, "", "[]"]) {

@@ -130,7 +130,7 @@ function loadProductionContactTools() {
   const constantsEnd = source.indexOf('const CONTACT_ADDRESS_FIELDS =', constantsStart);
   const buildToolsStart = source.indexOf('function buildTools()');
   const fieldsStart = source.indexOf('const contactFieldProperties =', buildToolsStart);
-  const fieldsEnd = source.indexOf('\n      const definitions = [', fieldsStart);
+  const fieldsEnd = source.indexOf('\n      };', fieldsStart) + '\n      };'.length;
   const getContactName = source.indexOf('name: "getContact"', fieldsEnd);
   const contactToolsStart = source.lastIndexOf('      {', getContactName);
   const deleteContactName = source.indexOf('name: "deleteContact"', getContactName);

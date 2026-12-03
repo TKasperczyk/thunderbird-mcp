@@ -55,10 +55,14 @@ function loadFolderTools({
       "@mozilla.org/msgDatabase/msgDBService;1": { getService: () => ({ openFolderDB, openDBs, cachedDBForFolder, cachedDBForFilePath }) },
     },
     ChromeUtils: { importESModule: () => ({ VirtualFolderHelper: virtualFolderHelper }) },
-    Services: { tm: { dispatchToMainThread: setImmediate }, prefs: {
-      getCharPref: (_name, fallback) => fallback,
-      getBoolPref: (_name, fallback) => fallback,
-    } },
+    Services: {
+      tm: { dispatchToMainThread: setImmediate },
+      wm: { getEnumerator: () => [] },
+      prefs: {
+        getCharPref: (_name, fallback) => fallback,
+        getBoolPref: (_name, fallback) => fallback,
+      },
+    },
     isAccountAllowed,
     isToolEnabled: () => true,
     isAddressBookAccessRestricted,
@@ -92,6 +96,7 @@ function loadFolderTools({
     snippet("// BEGIN SEARCH RESULT HELPERS", "// END SEARCH RESULT HELPERS"),
     snippet("// BEGIN MESSAGE HEADER READ TOOLS", "// END MESSAGE HEADER READ TOOLS"),
     snippet("// BEGIN RAW MIME ATTACHMENT HELPERS", "// END RAW MIME ATTACHMENT HELPERS"),
+    snippet("// BEGIN MESSAGE VIEW HELPERS", "// END MESSAGE VIEW HELPERS"),
     snippet("function isTrashOrDescendant(", "// BEGIN UPDATE MESSAGE TOOL"),
     snippet("// BEGIN UPDATE MESSAGE TOOL", "// END UPDATE MESSAGE TOOL"),
     snippet("function createFolder(", "function deleteFolder("),

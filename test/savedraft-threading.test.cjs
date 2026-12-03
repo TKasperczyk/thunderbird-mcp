@@ -54,6 +54,8 @@ function loadSaveDraft(options = {}) {
 
   const sandbox = {
     Ci,
+    refreshTimer: () => ({ cancel() {} }),
+    getMessageReadAccessError: () => null,
     Services: { prefs: makeDirectSendPrefs(options.prefs) },
     MailServices: { headerParser: options.headerParser || SEND_LATER_HEADER_PARSER },
     Date: clock.Date,
@@ -89,6 +91,7 @@ function loadSaveDraft(options = {}) {
   vm.runInContext([
     snippet("TWO DIGIT PADDING"),
     snippet("DIRECT SEND ENCRYPTION GUARD"),
+    snippet("MESSAGE ID LOOKUP HELPERS"),
     snippet("DRAFT HELPERS"),
     snippet("SAVE DRAFT TOOL"),
     snippet("TOOL CALL DISPATCH"),

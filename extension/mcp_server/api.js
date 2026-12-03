@@ -1552,8 +1552,11 @@ async function waitForRefresh(inFlight, key, timeoutMs, start, request = {}) {
   let resolveCompletion;
   const completion = new Promise(resolve => { resolveCompletion = resolve; });
   const waiter = { request, deadline: started + timeoutMs, resolve: resolveCompletion };
+  // A retry can retire an unanswered remote attempt after its last waiter
+  // leaves. Local folder events and active waiters keep their original owner.
   let entry = inFlight.get(key);
-  if (entry && !entry.localOperation && started - entry.startedAt >= REFRESH_MAX_TIMEOUT_MS) {
+  if (entry && !entry.localOperation &&
+      (started - entry.startedAt >= REFRESH_MAX_TIMEOUT_MS || (request.retryIdleRemote && !entry.waiters.size))) {
     entry.settle(entry.unconfirmed());
     entry = null;
   }
@@ -2723,6 +2726,31 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
         note: { type: "string", description: "Contact note; may contain multiple lines" },
         birthday: { type: "string", description: "Birthday as YYYY-MM-DD, or --MM-DD when the year is unknown. Some CardDAV servers drop a year-less birthday on sync, which leaves the contact with no birthday." },
       };
+      const draftAttachmentsSchema = {
+        type: "array",
+        maxItems: MAX_ATTACHMENTS_PER_MESSAGE,
+        description: "Attachments: file paths (strings) or inline objects ({name, contentType, base64})",
+        items: {
+          oneOf: [
+            { type: "string", description: "Absolute file path to attach" },
+            {
+              type: "object",
+              properties: {
+                name: { type: "string", minLength: 1, description: "Attachment filename" },
+                contentType: { type: "string", description: "MIME type, e.g. application/pdf" },
+                base64: { type: "string", minLength: 1, contentEncoding: "base64", description: "Base64-encoded file content" },
+                content: { type: "string", minLength: 1, contentEncoding: "base64", description: "Alias for base64 (accepted for backwards compatibility); base64 takes precedence when both are set" },
+              },
+              required: ["name"],
+              anyOf: [
+                { type: "object", required: ["base64"] },
+                { type: "object", required: ["content"] },
+              ],
+              additionalProperties: false,
+            },
+          ],
+        },
+      };
       const definitions = [
       {
         name: "listAccounts",
@@ -2951,11 +2979,11 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
         name: "saveDraft",
         group: "messages", crud: "create",
         title: "Save Draft",
-        description: "Save a composed message to the identity's Drafts folder without sending or opening a compose window. With sendAt, the draft is scheduled for delayed delivery by the Send Later add-on. Returns folderPath when the destination is accessible under account restrictions. Supports threading headers and replacing an existing draft in the selected identity's accessible Drafts folder. Includes the identity signature by default for new drafts, but not replacements.",
+        description: "Save a composed message to the identity's Drafts folder without sending or opening a compose window. With sendAt, the draft is scheduled for delayed delivery by the Send Later add-on. Returns messageId when provided by Thunderbird and folderPath when the destination is accessible. Replacements return replaceVerified: true only after verifying the new draft in the intended folder and the removal of its predecessor. New scheduled drafts return saveVerified after checking the intended folder. New drafts include the identity signature by default. Replacements default to preserving the supplied body.",
         inputSchema: {
           type: "object",
           properties: {
-            replaceMessageId: { type: "string", minLength: 1, description: "Message ID of an existing draft to REPLACE (from searchMessages). The new draft carries the full content given here -- nothing is merged from the old one, so pass every field you want kept. Omit to create a new draft." },
+            replaceMessageId: { type: "string", minLength: 1, description: "Message ID of an existing draft to replace, from searchMessages or saveDraft. Supply all content for the new draft. Omit to create a new draft." },
             replaceFolderPath: { type: "string", minLength: 1, description: "Folder URI holding the draft named by replaceMessageId (from searchMessages). Required with replaceMessageId. Must be accessible under account restrictions, carry the Drafts flag, and match the selected identity's configured drafts folder; other folders are rejected." },
             to: { type: "string", description: "Recipient email address(es), comma-separated. Optional -- a draft can have no recipient." },
             subject: { type: "string", description: "Email subject line (optional)" },
@@ -2967,34 +2995,41 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             includeSignature: { type: "boolean", description: "Append the identity signature. Defaults to true for a new draft and false when replacing a draft, whose body may already include it. Set false for a body with its own signature, or true to append one explicitly." },
             inReplyTo: { type: "string", minLength: 5, maxLength: 998, description: "One bracketed Message-ID, e.g. <id@example.com>, at most 998 characters, without whitespace or control characters. Invalid input is rejected, never repaired. Sets In-Reply-To and defaults References to this ID. Subject and quoted text remain the caller's responsibility." },
             references: { type: "string", minLength: 5, maxLength: 16384, description: "Up to 100 bracketed Message-IDs separated by single ASCII spaces, oldest first; at most 998 characters per ID and 16384 total. No whitespace within IDs or control characters. Invalid input is rejected. Defaults to inReplyTo when omitted; may also be supplied independently." },
-            sendAt: { type: "string", minLength: 10, maxLength: 64, description: "Schedule unreviewed delivery through Send Later: ISO 8601 date-time (local time without an offset; Z or +02:00 accepted). Requires sendMail enabled, Block skipReview off, a To/Cc/Bcc recipient, an identity permitted by the unreviewed-send encryption checks, and recent Send Later readiness with draft and unsent-message sending enabled. Thunderbird and Send Later must be running for delivery. Calendar-invalid dates are refused; at most 366 days ahead, with a one-minute past-time tolerance. The returned UTC time matches the saved header's second precision. Replacing a scheduled draft without sendAt unschedules it. Re-enabling Block skipReview does not cancel existing schedules." },
-            attachments: {
-              type: "array",
-              maxItems: MAX_ATTACHMENTS_PER_MESSAGE,
-              description: "Attachments: file paths (strings) or inline objects ({name, contentType, base64})",
-              items: {
-                oneOf: [
-                  { type: "string", description: "Absolute file path to attach" },
-                  {
-                    type: "object",
-                    properties: {
-                      name: { type: "string", minLength: 1, description: "Attachment filename" },
-                      contentType: { type: "string", description: "MIME type, e.g. application/pdf" },
-                      base64: { type: "string", minLength: 1, contentEncoding: "base64", description: "Base64-encoded file content" },
-                      content: { type: "string", minLength: 1, contentEncoding: "base64", description: "Alias for base64 (accepted for backwards compatibility); base64 takes precedence when both are set" },
-                    },
-                    required: ["name"],
-                    anyOf: [
-                      { type: "object", required: ["base64"] },
-                      { type: "object", required: ["content"] },
-                    ],
-                    additionalProperties: false,
-                  },
-                ],
-              },
-            },
+            sendAt: { type: "string", minLength: 10, maxLength: 64, description: "Schedule unreviewed delivery through Send Later: ISO 8601 date-time (local time without an offset; Z or +02:00 accepted). Requires sendMail enabled, Block skipReview off, a To/Cc/Bcc recipient, an identity permitted by the unreviewed-send encryption checks, and recent Send Later readiness with draft and unsent-message sending enabled. Thunderbird and Send Later must be running for delivery. Calendar-invalid dates are refused; at most 366 days ahead, with a one-minute past-time tolerance. The returned UTC time matches the saved header's second precision. A verified replacement without sendAt removes the previous schedule. Re-enabling Block skipReview does not cancel existing schedules." },
+            attachments: draftAttachmentsSchema,
           },
           required: [],
+        },
+      },
+      {
+        name: "updateDraft",
+        group: "messages", crud: "update", introducedIn: "0.11.0",
+        title: "Update Draft",
+        description: "Change selected fields of a saved draft without opening a compose window. Preserves omitted recipients, subject, sender, body, attachments and threading headers. Requires saveDraft to be enabled. Returns the new messageId, changed fields, final attachment names, and replaceVerified. Refuses protected or unsupported drafts, drafts scheduled by Send Later, drafts with inline CID images, and drafts open in a Thunderbird compose window.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            messageId: { type: "string", minLength: 1, description: "Message ID of the draft to edit, as returned by searchMessages or saveDraft" },
+            folderPath: { type: "string", minLength: 1, description: "Folder URI holding the draft. Must be accessible, carry the Drafts flag, and match the sender identity's configured Drafts folder." },
+            to: { type: "string", description: "New To recipients, comma-separated. Use an empty string to clear." },
+            cc: { type: "string", description: "New Cc recipients, comma-separated. Use an empty string to clear." },
+            bcc: { type: "string", description: "New Bcc recipients, comma-separated. Use an empty string to clear." },
+            subject: { type: "string", description: "New subject. Use an empty string to clear." },
+            body: { type: "string", description: "New body, replacing the whole stored body. Use an empty string to clear." },
+            isHtml: { type: "boolean", description: "Body format. With no body argument, converts the stored body to this format." },
+            from: { type: "string", minLength: 1, description: "New sender identity, by email or identity ID from listAccounts" },
+            addAttachments: {
+              ...draftAttachmentsSchema,
+              description: "Attachments to add as file paths or inline objects. A new attachment replaces existing attachments with the same name.",
+            },
+            removeAttachments: {
+              type: "array",
+              maxItems: MAX_ATTACHMENTS_PER_MESSAGE,
+              description: "Names of attachments to remove. Every named attachment must exist.",
+              items: { type: "string", minLength: 1 },
+            },
+          },
+          required: ["messageId", "folderPath"],
         },
       },
       {
@@ -3351,7 +3386,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
         name: "displayMessage",
         group: "messages", crud: "read",
         title: "Display Message",
-        description: "Open or navigate to a message in the Thunderbird GUI. Use '3pane' (default) to select the message in the mail view, 'tab' to open in a new tab, or 'window' to open in a standalone window. Encrypted messages are refused unless encrypted message access is enabled in the extension options.",
+        description: "Open or navigate to a message in the Thunderbird GUI. Use '3pane' (default) to select the message in the mail view, 'tab' to open in a new tab, or 'window' to open in a standalone window. Returns displayedMessageId after confirming the view selected the requested header. Message body rendering can complete separately. Encrypted messages are refused unless encrypted message access is enabled in the extension options.",
         inputSchema: {
           type: "object",
           properties: {
@@ -5893,9 +5928,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
              * Saves a message directly via nsIMsgSend without opening a compose window.
              * Used by saveDraft. Sending goes through sendThroughCompose instead.
              *
-             * Drafts stay on nsIMsgSend because replacing a draft needs msgToReplace,
-             * which nsMsgCompose::SendMsgToServer always passes as null (the compose
-             * window deletes the old draft itself after saving).
+             * Always pass null for msgToReplace, as Thunderbird's compose window
+             * does. Local folders can copy the old draft's metadata onto the new
+             * index row when given the old header, and leave the old row in place.
              *
              * Handles two createAndSendMessage signatures:
              * - TB 102-127 (C++): 18 args, includes aAttachments + aPreloadedAttachments
@@ -5905,17 +5940,21 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
              * NS_ERROR_XPC_NOT_ENOUGH_ARGS, fall back to the legacy 18-arg call.
              */
             // BEGIN DIRECT SEND HELPER
-            function sendMessageDirectly(composeFields, identity, attachDescs, originalMsgURI, compType, deliverMode, bodyType, msgToReplace) {
+            function sendMessageDirectly(composeFields, identity, attachDescs, originalMsgURI, compType, deliverMode, bodyType, deadline = Infinity) {
               if (!identity) {
                 return Promise.resolve({ error: "No identity available for direct send" });
               }
 
               const mode = deliverMode ?? Ci.nsIMsgCompDeliverMode.Now;
               const bodyMimeType = bodyType || "text/html";
-              const SEND_TIMEOUT_MS = 120000; // 2 min safety timeout
+              const timeoutMs = Math.min(120000, deadline - Date.now());
+              if (timeoutMs <= 0) return Promise.resolve({ error: "The draft write deadline expired before saving" });
+              const isDraft = mode === Ci.nsIMsgCompDeliverMode.SaveAsDraft;
 
               return new Promise((resolve) => {
                 let settled = false;
+                let creationFulfilled = false;
+                let copiedKey;
                 const settle = (result) => {
                   if (!settled) {
                     settled = true;
@@ -5923,15 +5962,26 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   }
                 };
 
+                const copySuccess = result => settle(copiedKey === undefined ? result : { ...result, copiedKey });
+
                 // Safety timeout -- if neither listener callback nor error fires
                 const timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
                 timer.initWithCallback({
                   notify() {
+                    if (isDraft) {
+                      settle({
+                        error: creationFulfilled
+                          ? "Save timed out waiting for folder copy confirmation; the outcome is uncertain. Check Drafts before retrying."
+                          : `Save timed out after ${timeoutMs / 1000}s. The outcome is uncertain; check Drafts before retrying.`,
+                        saveOutcome: "uncertain",
+                      });
+                      return;
+                    }
                     settle({ error: mode === Ci.nsIMsgCompDeliverMode.Now
                       ? "Send timed out after 120s. The outcome is unknown; check Sent and the Outbox before retrying."
                       : "Save timed out after 120s. The outcome is unknown; check Drafts and the Outbox before retrying." });
                   }
-                }, SEND_TIMEOUT_MS, Ci.nsITimer.TYPE_ONE_SHOT);
+                }, timeoutMs, Ci.nsITimer.TYPE_ONE_SHOT);
 
                 try {
                   const msgSend = Cc["@mozilla.org/messengercompose/send;1"]
@@ -5972,8 +6022,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
                   // SaveAsDraft mode routes through _mimeDoFcc() which does not
                   // call onStopSending. Completion is signaled via the copy
-                  // service's onStopCopy after the message lands in the Drafts
-                  // folder, so the listener also QIs nsIMsgCopyServiceListener.
+                  // service's onStopCopy, so the listener also QIs
+                  // nsIMsgCopyServiceListener. Replacement additionally checks
+                  // the intended folder because _doFcc2 can mask copy failure.
                   const listener = {
                     QueryInterface: ChromeUtils.generateQI(["nsIMsgSendListener", "nsIMsgCopyServiceListener"]),
                     // nsIMsgSendListener -- fires for SMTP send paths
@@ -5982,8 +6033,10 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     onSendProgress() {},
                     onStatus() {},
                     onStopSending(msgID, status) {
+                      const success = Components.isSuccessCode(status);
+                      if (isDraft && success) return;
                       timer.cancel();
-                      if (Components.isSuccessCode(status)) {
+                      if (success) {
                         settle({ success: true, message: "Message sent" });
                       } else {
                         settle({ error: `Send failed (status: 0x${status.toString(16)})` });
@@ -6000,14 +6053,16 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     },
                     // nsIMsgCopyServiceListener -- fires for SaveAsDraft / Sent-folder copy
                     onStartCopy() {},
-                    setMessageKey() {},
+                    setMessageKey(key) {
+                      if (Number.isInteger(key) && key > 0 && key < NSMSGKEY_NONE) copiedKey = key;
+                    },
                     onStopCopy(status) {
                       // A Sent-folder copy says nothing about SMTP delivery and
                       // must not cancel the delivery timeout, even on failure.
                       if (mode === Ci.nsIMsgCompDeliverMode.Now) return;
                       timer.cancel();
                       if (Components.isSuccessCode(status)) {
-                        settle({ success: true, message: "Saved" });
+                        copySuccess({ success: true, message: "Saved" });
                       } else {
                         settle({ error: `Save failed (status: 0x${status.toString(16)})` });
                       }
@@ -6023,7 +6078,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     false,                          // isDigest
                     false,                          // dontDeliver
                     mode,                           // deliver mode
-                    msgToReplace || null,           // msgToReplace
+                    null,                           // msgToReplace
                     bodyMimeType,                   // body type
                     body,                           // body
                   ];
@@ -6057,14 +6112,15 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   }
                   // Modern TB (128+) returns a Promise from createAndSendMessage.
                   // For immediate sends this fulfills when delivery starts, so
-                  // only onStopSending may report success. Saves/queued mail
-                  // still support promise completion as well as onStopCopy.
+                  // only onStopSending may report success. Saves wait for
+                  // onStopCopy. Send Later retains the Promise fallback.
                   if (sendResult && typeof sendResult.then === "function") {
                     sendResult.then(
                       () => {
-                        if (mode !== Ci.nsIMsgCompDeliverMode.Now) {
+                        creationFulfilled = true;
+                        if (mode === Ci.nsIMsgCompDeliverMode.Later) {
                           timer.cancel();
-                          settle({ success: true });
+                          copySuccess({ success: true });
                         }
                       },
                       e => {
@@ -9526,8 +9582,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             // Optional allocation bound for callers doing a work preflight. Null
             // means the bound was exceeded; existing unbounded callers retain
             // their historical array result and damaged-message recovery.
-            function splitRawMimeMultipartBody(body, boundary, maxParts = Infinity) {
-              if (!boundary) return [];
+            function splitRawMimeMultipartBody(body, boundary, maxParts = Infinity, requireComplete = false) {
+              if (!boundary) return requireComplete ? null : [];
               const markerRe = new RegExp(
                 "(^|\\r\\n|\\n|\\r)--" + escapeRawMimeRegExp(boundary) +
                   "(--)?[ \\t]*(?:\\r\\n|\\n|\\r|$)",
@@ -9539,15 +9595,19 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               while ((match = markerRe.exec(body)) !== null) {
                 if (partStart !== null) {
                   if (parts.length >= maxParts) return null;
-                  parts.push(body.slice(partStart, match.index));
+                  let part = body.slice(partStart, match.index);
+                  // The delimiter's leading newline can be the second half
+                  // of the header separator when the part has no body bytes.
+                  if (requireComplete && !findRawMimeHeaderBodySplit(part)) part += match[1];
+                  parts.push(part);
                 }
                 if (match[2]) {
-                  partStart = null;
-                  break;
+                  return parts;
                 }
                 partStart = markerRe.lastIndex;
                 if (match[0].length === 0) markerRe.lastIndex++;
               }
+              if (requireComplete) return null;
               // A missing terminal boundary is common in damaged/imported mbox
               // messages. Preserve the final open part instead of rejecting it.
               if (partStart !== null && partStart < body.length) {
@@ -9585,12 +9645,15 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               const maxDepth = Number.isInteger(options.maxDepth) && options.maxDepth >= 0
                 ? options.maxDepth
                 : 32;
+              const requireComplete = options.requireComplete === true;
               const raw = rawMimeToByteString(rawBytes);
 
               function parseEntity(partRaw, depth, partName, defaultType = "text/plain") {
                 const split = findRawMimeHeaderBodySplit(partRaw);
                 if (!split) return null;
                 const headers = parseRawMimeHeaders(split.header);
+                if (requireComplete && ["content-type", "content-disposition", "content-transfer-encoding"]
+                  .some(name => headers[name]?.length > 1)) return null;
                 const contentType = parseRawMimeHeaderValue(
                   getRawMimeHeader(headers, "content-type") || defaultType
                 );
@@ -9615,8 +9678,11 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   }
                   const children = splitRawMimeMultipartBody(
                     split.body,
-                    contentType.params.boundary || ""
+                    contentType.params.boundary || "",
+                    Infinity,
+                    requireComplete
                   );
+                  if (!children) return null;
                   for (let index = 0; index < children.length; index++) {
                     const child = parseEntity(
                       children[index],
@@ -9625,6 +9691,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                       getRawMimeDefaultChildType(contentType.value)
                     );
                     if (child) entity.parts.push(child);
+                    else if (requireComplete) return null;
                   }
                 }
                 return entity;
@@ -9633,7 +9700,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               return parseEntity(raw, 0, "1");
             }
 
-            function decodeRawMimeTextPart(entity) {
+            function decodeRawMimeTextPart(entity, { fatal = false } = {}) {
               const contentType = entity?.contentType?.value || "text/plain";
               if (contentType !== "text/plain" && contentType !== "text/html") return null;
               const transferEncoding = getRawMimeHeader(entity.headers, "content-transfer-encoding");
@@ -9653,13 +9720,13 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               ).trim();
               try {
                 return {
-                  text: new TextDecoder(charset, { fatal: false }).decode(bodyBytes),
+                  text: new TextDecoder(charset, { fatal }).decode(bodyBytes),
                   isHtml: contentType === "text/html",
                   charset,
                   charsetFallback: false,
                 };
               } catch (e) {
-                if (!(e instanceof RangeError) && e?.name !== "RangeError") throw e;
+                if (fatal || (!(e instanceof RangeError) && e?.name !== "RangeError")) throw e;
                 return {
                   text: new TextDecoder("utf-8", { fatal: false }).decode(bodyBytes),
                   isHtml: contentType === "text/html",
@@ -10073,7 +10140,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               const includeRelatedImages = options.includeRelatedImages === true;
               // Keep the attachment walk's historical depth allowance. Body
               // extraction uses the stricter main-thread cap in its own consumer.
-              const top = parseRawMimeEntity(rawBytes, { maxDepth: 33 });
+              const top = options.root || parseRawMimeEntity(rawBytes, { maxDepth: 33 });
               if (!top || !top.contentType.value.startsWith("multipart/")) return [];
 
               const results = [];
@@ -10112,7 +10179,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 try {
                   bytes = decodeRawMimeTransferBody(
                     entity.body,
-                    getRawMimeHeader(entity.headers, "content-transfer-encoding")
+                    getRawMimeHeader(entity.headers, "content-transfer-encoding"),
+                    { strictBase64: options.strictBase64 === true }
                   );
                 } catch {
                   bytes = null;
@@ -13619,9 +13687,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             }
 
             // BEGIN DRAFT HELPERS
-            function getIdentityDraftFolderURI(identity) {
-              // ESR 128 uses draftFolder; newer Thunderbird uses draftsFolderURI.
-              for (const prop of ["draftsFolderURI", "draftFolder"]) {
+            function getIdentityFolderURI(identity, ...properties) {
+              for (const prop of properties) {
                 try {
                   const value = identity?.[prop];
                   const uri = typeof value === "string" ? value : value?.URI;
@@ -13633,12 +13700,59 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               return null;
             }
 
+            function getIdentityDraftFolderURI(identity) {
+              return getIdentityFolderURI(identity, "draftsFolderURI", "draftFolder");
+            }
+
             function isValidMessageIdList(value, maxCount) {
               // Reject rather than trim, bracket, or unfold caller-supplied headers.
               if (typeof value !== "string" || !value || value.length > 16384 || /[\x00-\x1f\x7f-\x9f]/.test(value)) return false;
               const ids = value.split(" ");
               return ids.length <= maxCount && ids.every(id => id.length <= 998 && /^<[^<>\s@]+@[^<>\s@]+>$/.test(id));
             }
+            function isLiveDraftHeader(hdr, folder) {
+              return hdr?.folder?.URI === folder.URI &&
+                !(hdr.flags & (Ci.nsMsgMessageFlags.Expunged | Ci.nsMsgMessageFlags.IMAPDeleted));
+            }
+
+            async function findStoredDraft(messageId, folderPath, deadline) {
+              const found = await findMessage(messageId, folderPath, { deadline });
+              if (found.error) return found;
+              if (!isLiveDraftHeader(found.msgHdr, found.folder)) {
+                return { error: "The draft is no longer live in the requested Drafts folder" };
+              }
+              let isDrafts = false;
+              try { isDrafts = found.msgHdr.folder.getFlag(Ci.nsMsgFolderFlags.Drafts); } catch { /* Fail closed. */ }
+              return isDrafts ? found : { error: "The draft must be in an accessible folder with the Drafts flag" };
+            }
+
+            function isDraftOpenInCompose(msgHdr) {
+              const getDraftId = (source, fields) => fields?.draftId ||
+                (source?.type === Ci.nsIMsgCompType.Draft && source.originalMsgURI);
+              for (const win of Services.wm.getEnumerator("msgcompose")) {
+                if (win.closed) continue;
+                try {
+                  const compose = win.gMsgCompose;
+                  const args = compose ? null : win.arguments?.[0];
+                  let draftId = getDraftId(compose || args, compose?.compFields || args?.composeFields);
+                  if (!draftId && args?.QueryInterface) {
+                    const params = args.QueryInterface(Ci.nsIMsgComposeParams);
+                    draftId = getDraftId(params, params.composeFields);
+                  }
+                  if (!draftId) continue;
+                  const uri = draftId.replace(/\?.*$/, "");
+                  if (uri === msgHdr.folder.getUriForMsg(msgHdr)) return true;
+                  const hdr = MailServices.messageServiceFromURI(uri).messageURIToMsgHdr(uri);
+                  if (isSameStoredMessage(hdr, msgHdr)) return true;
+                } catch { /* The compose window can be initializing or closing. */ }
+              }
+              return false;
+            }
+
+            function hasSendLaterDraftHeaders(headers) {
+              return Object.keys(headers).some(name => name.startsWith("x-send-later-"));
+            }
+
             // END DRAFT HELPERS
 
             // BEGIN SAVE DRAFT TOOL
@@ -13719,20 +13833,168 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             }
             // END SEND LATER SCHEDULING
 
-            /**
-             * Saves a composed message to the identity's Drafts folder without
-             * sending or opening a compose window. The destination folder is
-             * resolved by Thunderbird from the identity's draft-folder pref.
-             *
-             * With replaceMessageId set, the named draft is REPLACED rather than
-             * a second one added: the resolved header goes to createAndSendMessage
-             * as msgToReplace, which is what makes Thunderbird drop the original
-             * once the new draft is written. A draft body cannot be edited in
-             * place through this API surface, so without that argument every
-             * correction of a saved draft would accumulate one more copy in the
-             * Drafts folder, and the caller has no way to remove the stale one.
-             */
-            async function saveDraft(to, subject, body, cc, bcc, isHtml, from, attachments, inReplyTo, references, replaceMessageId, replaceFolderPath, includeSignature, sendAt) {
+            const DRAFT_QUEUE_MAX_WAIT_MS = 30000;
+            // Keep the entire write, including queue and raw read, under the
+            // bridge's 150-second mail-operation timeout.
+            const DRAFT_WRITE_BUDGET_MS = 145000;
+            const DRAFT_VERIFICATION_TIMEOUT_MS = 15000;
+            const DRAFT_REFRESH_ATTEMPT_MS = 3000;
+            const DRAFT_POLL_INTERVAL_MS = 250;
+            const DRAFT_QUEUE_BUSY_ERROR = "Draft writes are busy; the request timed out in the queue before it started. Try again.";
+            let draftWriteQueue = Promise.resolve();
+
+            function enqueueDraftWrite(task) {
+              const queuedAt = Date.now();
+              let timedOut = false;
+              let timer;
+              const expiry = new Promise(resolve => {
+                timer = refreshTimer(DRAFT_QUEUE_MAX_WAIT_MS, () => {
+                  timedOut = true;
+                  resolve({ error: DRAFT_QUEUE_BUSY_ERROR });
+                });
+              });
+              const next = draftWriteQueue.then(async () => {
+                timer.cancel();
+                if (timedOut || Date.now() >= queuedAt + DRAFT_QUEUE_MAX_WAIT_MS) return { error: DRAFT_QUEUE_BUSY_ERROR };
+                return task(queuedAt + DRAFT_WRITE_BUDGET_MS);
+              }).catch(error => ({ error: error?.message || String(error) }));
+              draftWriteQueue = next.then(() => {}, () => {});
+              return Promise.race([next, expiry]);
+            }
+
+            function saveDraft(to, subject, body, cc, bcc, isHtml, from, attachments, inReplyTo, references, replaceMessageId, replaceFolderPath, includeSignature, sendAt) {
+              return enqueueDraftWrite(deadline => saveDraftInternal({
+                to, subject, body, cc, bcc, isHtml, from, attachments, inReplyTo, references,
+                replaceMessageId, replaceFolderPath, includeSignature, sendAt,
+              }, { deadline }));
+            }
+
+            function checkDraftWriteAccess(toolName, location) {
+              const error = getMessageReadAccessError("saveDraft", location) ||
+                (toolName !== "saveDraft" && getMessageReadAccessError(toolName));
+              if (error) throw new Error(error);
+            }
+
+            // Probe the folder database while remote refreshes run. A copy can
+            // become visible before its refresh finishes, or the folder can
+            // ignore an update request while it is still busy with the APPEND.
+            async function waitForDraftFolderState(folder, deadline, probe, { waitForLocal = true } = {}) {
+              const remote = !!folder.server?.type && !isLocalMessageStore(folder);
+              let refresh = null;
+              let nextRefreshAt = 0;
+              for (;;) {
+                if (!isFolderAccessible(folder)) return false;
+                if (probe()) return true;
+                const now = Date.now();
+                const remaining = deadline - now;
+                if (remaining <= 0 || (!remote && !waitForLocal)) return false;
+                if (remote && !refresh && now >= nextRefreshAt) {
+                  nextRefreshAt = now + DRAFT_REFRESH_ATTEMPT_MS;
+                  refresh = waitForFolderRefresh(folder, Math.min(remaining, DRAFT_REFRESH_ATTEMPT_MS),
+                    { requireFreshUpdate: true, retryIdleRemote: true })
+                    .catch(() => {}).finally(() => { refresh = null; });
+                }
+                await new Promise(resolve => refreshTimer(Math.min(remaining, DRAFT_POLL_INTERVAL_MS), resolve));
+              }
+            }
+
+            function snapshotDraftKeys(folder) {
+              try {
+                const keys = folder?.msgDatabase?.listAllKeys();
+                // new Set(null) or new Set(undefined) also constructs an empty set.
+                if (keys == null) return null;
+                const snapshot = new Set(keys);
+                for (const key of snapshot) {
+                  if (!Number.isInteger(key) || key < 0 || key >= NSMSGKEY_NONE) return null;
+                }
+                return snapshot;
+              } catch {
+                return null;
+              }
+            }
+
+            function hasDistinctStoredDraft(folder, { messageId, copiedKey, preSaveKeys, predecessor }) {
+              if (!preSaveKeys || !messageId || messageId === predecessor?.id) return false;
+              try {
+                const db = folder.msgDatabase;
+                const hdr = lookupHeaderInDatabase(db, messageId);
+                if (!hdr) return false;
+                const key = hdr.messageKey;
+                if (key === predecessor?.key || preSaveKeys.has(key) || (copiedKey !== undefined && key !== copiedKey)) return false;
+                return isLiveDraftHeader(getLiveMessageHeader(db, key, messageId), folder);
+              } catch {
+                return false;
+              }
+            }
+
+            async function waitForNewDraft(folder, deadline, proof) {
+              // Thunderbird 161 can call onStopCopy(0) after abandoning or
+              // redirecting a copy. Check for a new key in the intended folder.
+              if (!proof.preSaveKeys || !proof.messageId || proof.messageId === proof.predecessor?.id) return false;
+              try {
+                return await waitForDraftFolderState(folder, deadline, () => hasDistinctStoredDraft(folder, proof), { waitForLocal: false });
+              } catch {
+                return false;
+              }
+            }
+
+            function isPredecessorRemoved(folder, { key, id }) {
+              try {
+                const db = folder.msgDatabase;
+                // Check both indexes: the old ID can have moved to another key,
+                // or the ID index can miss the row currently held at its key.
+                return !isLiveDraftHeader(getLiveMessageHeader(db, key, id), folder) &&
+                  !isLiveDraftHeader(lookupHeaderInDatabase(db, id), folder);
+              } catch {
+                return false;
+              }
+            }
+
+            async function verifyDraftReplacement(result, draft, proof, toolName, deadline) {
+              const { folder, location } = draft;
+              const unverifiedSuccessor = "Could not verify a distinct new draft in the intended Drafts folder. The previous draft was preserved.";
+              result.replaceVerified = false;
+              try {
+                if (!proof.preSaveKeys) {
+                  return "Could not snapshot the intended Drafts folder before saving. The previous draft was preserved.";
+                }
+                if (!await waitForNewDraft(folder, deadline, proof)) return unverifiedSuccessor;
+
+                const readPredecessor = () => {
+                  checkDraftWriteAccess(toolName);
+                  const current = readLocatedMessage(location);
+                  if (current.error) throw new Error(current.error);
+                  if (!isLiveDraftHeader(current.msgHdr, folder)) throw new Error("The previous draft is no longer live at its original key");
+                  if (toolName === UPDATE_DRAFT_TOOL && isDraftOpenInCompose(current.msgHdr)) {
+                    throw new Error(UPDATE_DRAFT_OPEN_ERROR);
+                  }
+                  return current.msgHdr;
+                };
+
+                const predecessor = readPredecessor();
+                const views = await closeViewsShowingMessages([predecessor], Math.min(deadline, Date.now() + VIEW_READBACK_TIMEOUT_MS));
+                reportClosedMessageViews(result, views);
+                const livePredecessor = readPredecessor();
+                if (!hasDistinctStoredDraft(folder, proof)) return unverifiedSuccessor;
+                if (Date.now() >= deadline) return "The replacement verification deadline expired. The previous draft was preserved.";
+
+                // Same storage deletion as Thunderbird's RemoveCurrentDraftMessage.
+                await folder.deleteMessages([livePredecessor], null, true, false, null, false);
+                if (!await waitForDraftFolderState(folder, deadline, () => isPredecessorRemoved(folder, location))) {
+                  return "Could not confirm removal of the previous draft. Check Drafts before retrying.";
+                }
+                result.replaceVerified = true;
+                return null;
+              } catch (error) {
+                return `Could not complete verified draft replacement: ${error.message || error}. Check Drafts before retrying.`;
+              }
+            }
+
+            // The caller holds the draft queue throughout this operation.
+            async function saveDraftInternal({
+              to, subject, body, cc, bcc, isHtml, from, attachments, inReplyTo, references,
+              replaceMessageId, replaceFolderPath, includeSignature, sendAt, keepHtmlBody,
+            }, { deadline, storedDraft, toolName = "saveDraft" }) {
               try {
                 if (inReplyTo !== undefined && !isValidMessageIdList(inReplyTo, 1)) {
                   return { error: "inReplyTo must be one bracketed Message-ID (<id@example.com>), at most 998 characters, without whitespace or control characters" };
@@ -13743,37 +14005,18 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 if (replaceMessageId !== undefined && (typeof replaceMessageId !== "string" || !replaceMessageId.trim())) {
                   return { error: "replaceMessageId must be a non-empty message ID" };
                 }
-                // Resolve the draft to replace BEFORE composing anything: an
-                // unresolvable id must fail the whole call, never silently fall
-                // back to appending a second draft -- that failure mode is
-                // indistinguishable from success at the call site.
-                let msgToReplace = null;
-                let replaceFolder = null;
-                if (replaceMessageId) {
-                  // findMessage is folder-scoped; without a folder the lookup
-                  // fails as "Folder not found: undefined", which reads like a
-                  // broken folder rather than a missing argument.
+                // Resolve the predecessor before composing so a missing
+                // draft cannot turn a replacement into a plain append.
+                let draft = storedDraft;
+                if (replaceMessageId && !draft) {
                   if (!replaceFolderPath) {
                     return { error: "replaceMessageId requires replaceFolderPath (the folder URI from searchMessages)" };
                   }
-                  const found = await findMessage(replaceMessageId, replaceFolderPath);
-                  if (found.error) return found;
-                  const error = getMessageReadAccessError("saveDraft", found.location);
-                  if (error) return { error };
-                  // The send API deletes via the header's own folder, which must
-                  // be the same accessible folder checked by findMessage.
-                  const sourceFolder = found.msgHdr?.folder;
-                  if (!sourceFolder?.URI || sourceFolder.URI !== found.folder?.URI) {
-                    return { error: "Cannot replace draft: the message is not stored in the requested Drafts folder" };
-                  }
-                  let isDrafts = false;
-                  try { isDrafts = typeof sourceFolder.getFlag === "function" && sourceFolder.getFlag(Ci.nsMsgFolderFlags.Drafts); } catch { /* fail closed */ }
-                  if (!isDrafts) {
-                    return { error: "replaceMessageId must name a message in an accessible folder with the Drafts flag" };
-                  }
-                  msgToReplace = found.msgHdr;
-                  replaceFolder = sourceFolder;
+                  draft = await findStoredDraft(replaceMessageId, replaceFolderPath, deadline);
+                  if (draft.error) return draft;
                 }
+                checkDraftWriteAccess(toolName, draft?.location);
+                const replaceFolder = draft?.folder;
 
                 // The replacement lookup can yield to changes in Send Safety or Tool Access.
                 // Omitted or null sendAt keeps the plain draft behavior unchanged.
@@ -13825,14 +14068,22 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   if (error) return { error };
                 }
 
-                if (msgToReplace) {
+                let intendedDrafts = replaceFolder;
+                if (draft || scheduled) {
                   const draftURI = getIdentityDraftFolderURI(msgComposeParams.identity);
-                  if (!draftURI) return { error: "Cannot replace draft: the selected identity has no configured Drafts folder" };
                   let destination;
-                  try { destination = getAccessibleFolder(draftURI); } catch { /* fail closed below */ }
-                  if (!destination || destination.error) return { error: "Cannot replace draft: the selected identity's Drafts folder is not accessible" };
-                  if (destination.folder.URI !== replaceFolder.URI) {
-                    return { error: "Cannot replace draft outside the selected identity's configured Drafts folder; select the matching from identity" };
+                  try {
+                    const opened = draftURI && getAccessibleFolder(draftURI);
+                    if (opened && !opened.error) destination = opened.folder;
+                  } catch { /* An unresolved destination cannot be verified. */ }
+                  if (draft) {
+                    if (!draftURI) return { error: "Cannot replace draft: the selected identity has no configured Drafts folder" };
+                    if (!destination) return { error: "Cannot replace draft: the selected identity's Drafts folder is not accessible" };
+                    if (destination.URI !== replaceFolder.URI) {
+                      return { error: "Cannot replace draft outside the selected identity's configured Drafts folder; select the matching from identity" };
+                    }
+                  } else {
+                    intendedDrafts = destination;
                   }
                 }
 
@@ -13842,11 +14093,27 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 // compose window never runs and never inserts the signature --
                 // we have to append it ourselves. A fetched draft normally has
                 // its signature already, so replacements default to preserving it.
-                composeFields.body = buildBodyWithSignature(body, msgComposeParams.identity, useHtml, isHtml, includeSignature ?? !msgToReplace);
+                composeFields.body = keepHtmlBody && useHtml
+                  ? body
+                  : buildBodyWithSignature(body, msgComposeParams.identity, useHtml, isHtml, includeSignature ?? !draft);
 
                 const { descs: fileDescs } = filePathsToAttachDescs(attachments);
 
-                return sendMessageDirectly(
+                let scheduleWarning;
+                if (scheduled && draft) {
+                  scheduleWarning = "Both the old and new scheduled drafts may remain eligible to send.";
+                } else if (draft && !storedDraft) {
+                  // If a remote draft has no complete offline copy, its
+                  // scheduling state is unknown without downloading the body.
+                  const headers = readOuterHeaders(draft.msgHdr);
+                  if (!headers) {
+                    scheduleWarning = "Could not check the previous draft's scheduling headers. If it was scheduled, it may remain eligible to send.";
+                  } else if (hasSendLaterDraftHeaders(headers)) {
+                    scheduleWarning = "The previous scheduled draft may remain eligible to send.";
+                  }
+                }
+                const preSaveKeys = intendedDrafts ? snapshotDraftKeys(intendedDrafts) : null;
+                const { copiedKey, ...result } = await sendMessageDirectly(
                   composeFields,
                   msgComposeParams.identity,
                   fileDescs,
@@ -13854,31 +14121,296 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   msgComposeParams.type,
                   Ci.nsIMsgCompDeliverMode.SaveAsDraft,
                   useHtml ? "text/html" : "text/plain",
-                  msgToReplace
-                ).then(result => {
-                  if (result.success) {
-                    let msg = msgToReplace ? "Draft replaced" : "Draft saved";
-                    if (scheduled) {
-                      msg += `, scheduled by Send Later for ${scheduled.header}`;
-                      result.sendAt = scheduled.date.toISOString();
-                    }
-                    result.message = msg;
-
-                    // Thunderbird can populate the identity's folder during save.
-                    // Report it only if accessible; lookup errors may contain a
-                    // restricted URI, so keep them out of this successful result.
-                    const folderPath = getIdentityDraftFolderURI(msgComposeParams.identity);
-                    try {
-                      if (folderPath && !getAccessibleFolder(folderPath).error) result.folderPath = folderPath;
-                    } catch { /* best-effort destination reporting */ }
-                  }
+                  deadline
+                );
+                if (!result.success) {
+                  if (scheduleWarning && (!scheduled || result.saveOutcome === "uncertain")) result.warning = scheduleWarning;
+                  if (scheduled && !draft) result.saveVerified = false;
                   return result;
-                });
+                }
+
+                const messageId = normalizeHeaderMessageId(composeFields.messageId);
+                if (messageId) result.messageId = messageId;
+                const proof = { messageId, preSaveKeys, copiedKey, predecessor: draft?.location };
+                const verificationDeadline = Math.min(deadline, Date.now() + DRAFT_VERIFICATION_TIMEOUT_MS);
+                if (draft) {
+                  const warning = await verifyDraftReplacement(result, draft, proof, toolName, verificationDeadline);
+                  if (warning) result.warning = scheduleWarning ? `${warning} ${scheduleWarning}` : warning;
+                } else if (scheduled) {
+                  result.saveVerified = Boolean(await waitForNewDraft(intendedDrafts, verificationDeadline, proof));
+                  if (!result.saveVerified) {
+                    result.warning = "Could not verify the new scheduled draft in the intended Drafts folder. Check Drafts and Send Later before retrying.";
+                  }
+                }
+
+                result.message = result.replaceVerified ? "Draft replaced"
+                  : result.warning ? "Draft save reported" : "Draft saved";
+                if (scheduled) {
+                  if (result.replaceVerified || result.saveVerified) result.message += `, scheduled by Send Later for ${scheduled.header}`;
+                  result.sendAt = scheduled.date.toISOString();
+                }
+
+                // Thunderbird can populate this preference during the save.
+                const folderPath = getIdentityDraftFolderURI(msgComposeParams.identity);
+                try {
+                  if (folderPath && !getAccessibleFolder(folderPath).error) result.folderPath = folderPath;
+                } catch { /* Best-effort destination reporting. */ }
+                return result;
               } catch (e) {
                 return { error: e.toString() };
               }
             }
             // END SAVE DRAFT TOOL
+
+            // BEGIN UPDATE DRAFT TOOL
+            const UPDATE_DRAFT_PROTECTED_ERROR = "Cannot update a protected or unverifiable draft. Edit it in Thunderbird.";
+            const UPDATE_DRAFT_OPEN_ERROR = "The draft is open in a Thunderbird compose window. Close it before updating the draft.";
+            const UPDATE_DRAFT_TOOL = "updateDraft";
+
+            const UPDATE_DRAFT_MIME_ERROR = "Could not extract a supported body and every part of the stored draft. Edit it in Thunderbird.";
+            const UPDATE_DRAFT_INLINE_ERROR = "The draft has inline images that updateDraft cannot preserve. Edit it in Thunderbird.";
+            const DRAFT_RECIPIENT_HEADERS = ["to", "cc", "bcc"];
+
+            function hasUnsupportedDraftInfo(value) {
+              const unsetFormat = Ci.nsIMsgCompSendFormat?.Unset;
+              return value.split(";").some((part, index) => {
+                const token = part.trim().toLowerCase();
+                if (!token || (index === 0 && token === "internal/draft")) return false;
+                const setting = /^([a-z][a-z0-9-]*)\s*=\s*(.*)$/.exec(token);
+                if (!setting) return true;
+                const [, key, state] = setting;
+                if (!state || state === "0") return false;
+                // Thunderbird writes its Unset enum as a nonzero number.
+                return key !== "deliveryformat" || unsetFormat === undefined || state !== String(unsetFormat);
+              });
+            }
+
+            // Match attachments by their position in this exact tree. Walk the
+            // remaining parts as one body, with an optional plain/HTML pair.
+            function readUpdatableDraftMime(root) {
+              const parts = parseAttachmentPartsFromRawMime(null, {
+                root, includeAttachedMessages: true, includeInlineImages: true, strictBase64: true,
+              });
+              const byPart = new Map(parts.map(part => [part.partName, part]));
+              const attachments = [];
+
+              function readBody(entity) {
+                const names = getRawMimeNames(entity.headers);
+                if (byPart.has(entity.partName) || names.undecodable || names.names.length ||
+                    (entity.contentDisposition.value && entity.contentDisposition.value !== "inline")) {
+                  throw new Error(UPDATE_DRAFT_MIME_ERROR);
+                }
+                let body;
+                try { body = decodeRawMimeTextPart(entity, { fatal: true }); } catch { /* Report the MIME refusal below. */ }
+                if (!body) throw new Error(UPDATE_DRAFT_MIME_ERROR);
+                if (body.isHtml && getInlineImageContentIdReferences(body.text).length) throw new Error(UPDATE_DRAFT_INLINE_ERROR);
+                return body;
+              }
+
+              function walk(entity) {
+                const type = entity.contentType.value;
+                if (type === "multipart/signed") throw new Error(UPDATE_DRAFT_PROTECTED_ERROR);
+                if (type === "multipart/related") throw new Error(UPDATE_DRAFT_INLINE_ERROR);
+                if (type.startsWith("multipart/")) {
+                  if (!entity.parts.length || entity.depthLimitReached || entity.contentDisposition.value) {
+                    throw new Error(UPDATE_DRAFT_MIME_ERROR);
+                  }
+                  if (type === "multipart/alternative") {
+                    let plain;
+                    let html;
+                    for (const child of entity.parts) {
+                      if (child.contentType.value === "multipart/signed") throw new Error(UPDATE_DRAFT_PROTECTED_ERROR);
+                      const candidate = readBody(child);
+                      if (candidate.isHtml && !html) html = candidate;
+                      else if (!candidate.isHtml && !plain) plain = candidate;
+                      else throw new Error(UPDATE_DRAFT_MIME_ERROR);
+                    }
+                    return html || plain;
+                  }
+                  if (type !== "multipart/mixed") throw new Error(UPDATE_DRAFT_MIME_ERROR);
+                  let body;
+                  for (const child of entity.parts) {
+                    const candidate = walk(child);
+                    if (!candidate) continue;
+                    if (body) throw new Error(UPDATE_DRAFT_MIME_ERROR);
+                    body = candidate;
+                  }
+                  return body;
+                }
+
+                const part = byPart.get(entity.partName);
+                if (!part) return readBody(entity);
+                if (part.isInline && part.contentId) throw new Error(UPDATE_DRAFT_INLINE_ERROR);
+                if (!part.isAttachment || (isRawMimeEmbeddedMessage(entity) && !part.filename) ||
+                    Object.hasOwn(entity.headers, "x-mozilla-external-attachment-url")) {
+                  throw new Error(UPDATE_DRAFT_MIME_ERROR);
+                }
+                attachments.push({
+                  name: part.filename || "attachment",
+                  contentType: part.contentType,
+                  base64: encodeByteStringToBase64(rawMimeToByteString(part.bytes)),
+                });
+                return null;
+              }
+
+              const body = walk(root);
+              if (!body) throw new Error(UPDATE_DRAFT_MIME_ERROR);
+              return { body, attachments };
+            }
+
+            function decodeDraftAddressHeader(value) {
+              if (!/[^\x00-\x7f]/.test(value)) return value;
+              try {
+                return new TextDecoder("utf-8", { fatal: true }).decode(rawMimeBytesFromByteString(value));
+              } catch {
+                // Older drafts can contain literal Latin-1 bytes.
+                return value;
+              }
+            }
+
+            function updateDraft(messageId, folderPath, fields = {}) {
+              return enqueueDraftWrite(async deadline => {
+                if (typeof messageId !== "string" || !messageId.trim()) return { error: "messageId must be a non-empty message ID" };
+                if (!folderPath) return { error: "folderPath is required (the Drafts folder URI from searchMessages)" };
+
+                const checkAccess = location => checkDraftWriteAccess(UPDATE_DRAFT_TOOL, location);
+                checkAccess();
+                const draft = await findStoredDraft(messageId, folderPath, deadline);
+                if (draft.error) return draft;
+                const { msgHdr, location } = draft;
+                const checkDraftAccess = () => checkAccess(location);
+                checkDraftAccess();
+                if (isDraftOpenInCompose(msgHdr)) return { error: UPDATE_DRAFT_OPEN_ERROR };
+                if (hasRecordedEncryption(msgHdr)) return { error: UPDATE_DRAFT_PROTECTED_ERROR };
+
+                let raw;
+                try {
+                  raw = await readCompleteRawMessage(msgHdr, {
+                    deadline: Math.min(deadline, Date.now() + MESSAGE_READ_TIMEOUT_MS),
+                    checkAccess: checkDraftAccess,
+                  });
+                } catch (error) {
+                  checkDraftAccess();
+                  return { error: getMessageReadFailure(error, "Failed to read the draft") };
+                }
+                checkDraftAccess();
+                if (isDraftOpenInCompose(msgHdr)) return { error: UPDATE_DRAFT_OPEN_ERROR };
+                if (hasRecordedEncryption(msgHdr) || classifyRawMessageReadSafety(raw) !== "clear") {
+                  return { error: UPDATE_DRAFT_PROTECTED_ERROR };
+                }
+
+                const root = parseRawMimeEntity(raw, { maxDepth: 10, requireComplete: true });
+                if (!root) return { error: UPDATE_DRAFT_MIME_ERROR };
+                const { headers } = root;
+                const header = name => getRawMimeHeader(headers, name);
+                if (hasSendLaterDraftHeaders(headers)) {
+                  return { error: "The draft has Send Later scheduling headers. Edit it in Thunderbird or use saveDraft with replaceMessageId and sendAt." };
+                }
+                if (Object.keys(headers).some(name => /^x-(?:enigmail|openpgp)-/.test(name))) {
+                  return { error: UPDATE_DRAFT_PROTECTED_ERROR };
+                }
+
+                const unsupportedHeader = ["reply-to", "disposition-notification-to", "return-receipt-to"]
+                  .find(name => Object.hasOwn(headers, name));
+                const unpreservable = unsupportedHeader ||
+                  (headers["x-mozilla-draft-info"]?.some(hasUnsupportedDraftInfo) && "X-Mozilla-Draft-Info");
+                if (unpreservable) {
+                  return { error: `The draft has ${unpreservable} settings that updateDraft cannot preserve. Edit it in Thunderbird.` };
+                }
+
+                const { body, isHtml, from } = fields;
+                const parseAddresses = value => MailServices.headerParser.parseEncodedHeaderW(value);
+                const old = {};
+                for (const name of DRAFT_RECIPIENT_HEADERS) {
+                  const value = decodeDraftAddressHeader(header(name));
+                  const hasGroups = value && MailServices.headerParser.parseDecodedHeader(value, true)
+                    .some(address => Array.isArray(address.group));
+                  if (hasGroups || headers[name]?.length > 1) {
+                    if (fields[name] == null) {
+                      return { error: `The draft has ${hasGroups ? "an address group" : "multiple headers"} in ${name}. Supply a new ${name} value or edit it in Thunderbird.` };
+                    }
+                    // Compare to the original syntax when explicitly replacing it.
+                    old[name] = value;
+                  } else {
+                    old[name] = value ? MailServices.headerParser.makeMimeHeader(parseAddresses(value)) : "";
+                  }
+                }
+                old.subject = decodeMimeHeaderValue(header("subject"));
+                const next = Object.fromEntries(Object.keys(old).map(name => [name, fields[name] ?? old[name]]));
+                const changed = Object.keys(old).filter(key => next[key] !== old[key]);
+
+                const senders = parseAddresses(decodeDraftAddressHeader(header("from")));
+                const oldEmail = senders[0]?.email;
+                const oldIdentity = findIdentity(header("x-identity-key")) || findIdentity(oldEmail);
+                const preservesSender = senders.length === 1 && headers.from?.length === 1 &&
+                  oldEmail && oldIdentity?.email?.toLowerCase() === oldEmail.toLowerCase();
+                if (from != null) {
+                  const identity = findIdentity(from);
+                  if (!identity) return { error: "The requested sender must be an accessible Thunderbird identity" };
+                  if (!preservesSender || identity.key !== oldIdentity.key) changed.push("from");
+                } else if (!oldIdentity) {
+                  return { error: "The stored sender could not be resolved to an accessible identity. Supply from or edit the draft in Thunderbird." };
+                } else if (!preservesSender) {
+                  return { error: "The stored From address differs from the identity's address. Supply from explicitly or edit the draft in Thunderbird." };
+                }
+
+                // Thunderbird stores the default Sent-folder URI in Fcc.
+                // Compare against the stored sender's identity so an explicit
+                // From change cannot hide a prior custom Fcc.
+                const fcc = header("fcc");
+                const defaultFcc = oldIdentity?.doFcc ? getIdentityFolderURI(oldIdentity, "fccFolderURI", "fccFolder") : "";
+                if (headers.fcc?.length > 1 || (fcc && (fcc.startsWith("nocopy://") || fcc !== defaultFcc))) {
+                  return { error: "The draft has custom or multiple Fcc settings that updateDraft cannot preserve. Edit it in Thunderbird." };
+                }
+
+                const { body: oldBody, attachments: existing } = readUpdatableDraftMime(root);
+                if (!root.parts.length && !/base64/i.test(header("content-transfer-encoding"))) {
+                  // The single-part extractor includes the final MIME line break.
+                  oldBody.text = oldBody.text.replace(/\r?\n$/, "");
+                }
+                const useHtml = isHtml ?? oldBody.isHtml;
+                let newBody = body ?? oldBody.text;
+                if (body == null && useHtml !== oldBody.isHtml) {
+                  if (!useHtml && truncateHtmlForParsing(oldBody.text).truncated) {
+                    return { error: "The HTML body is too large to convert to plain text without truncating it. Supply a new body or edit it in Thunderbird." };
+                  }
+                  newBody = useHtml ? formatBodyHtml(oldBody.text, false) : stripHtml(oldBody.text);
+                }
+                if (body != null && body !== oldBody.text) changed.push("body");
+                if (useHtml !== oldBody.isHtml) changed.push("isHtml");
+                const addAttachments = fields.addAttachments ?? [];
+                const removeAttachments = fields.removeAttachments ?? [];
+                const missing = removeAttachments.filter(name => !existing.some(att => att.name === name));
+                if (missing.length) {
+                  return { error: `The draft has no attachment named ${missing.map(name => JSON.stringify(name)).join(", ")}` };
+                }
+                const addedNames = filePathsToAttachDescs(addAttachments, { dryRun: true }).descs.map(desc => desc.name);
+                const dropped = new Set([...removeAttachments, ...addedNames]);
+                const kept = existing.filter(att => !dropped.has(att.name));
+
+                if (addAttachments.length || removeAttachments.length) changed.push("attachments");
+                if (!changed.length) return { error: "Nothing to change: every given field equals the draft's current value" };
+
+                // Stored threading headers may be folded; saveDraft expects single spaces.
+                const ids = name => header(name).split(/\s+/).filter(Boolean).join(" ") || undefined;
+                checkDraftAccess();
+                const result = await saveDraftInternal({
+                  ...next, body: newBody, isHtml: useHtml, from: from ?? oldIdentity.key,
+                  attachments: [...kept, ...addAttachments], inReplyTo: ids("in-reply-to"), references: ids("references"),
+                  replaceMessageId: messageId, replaceFolderPath: folderPath, includeSignature: false,
+                  // Keep preformatted HTML and the signature already in it.
+                  keepHtmlBody: body == null && oldBody.isHtml && useHtml,
+                }, { deadline, storedDraft: draft, toolName: UPDATE_DRAFT_TOOL });
+                // The predecessor can be gone now. Recheck the folder and
+                // tool permissions before disclosing any stored metadata.
+                checkAccess();
+                const opened = getAccessibleFolder(folderPath);
+                if (opened.error) return { error: opened.error };
+                if (!result.success) return result;
+                return { ...result, changed, attachments: [...kept.map(att => att.name), ...addedNames] };
+              });
+            }
+            // END UPDATE DRAFT TOOL
 
             /**
              * Replies to a message with quoted original. Opens a compose window
@@ -14390,31 +14922,150 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   "resource:///modules/MailUtils.sys.mjs"
                 );
                 checkDisplay();
+                let readDisplayed;
                 switch (mode) {
                   case "tab": {
                     const win = Services.wm.getMostRecentWindow("mail:3pane");
                     if (!win) return { error: "No Thunderbird mail window found (required for tab mode)" };
                     const msgUri = msgHdr.folder.getUriForMsg(msgHdr);
-                    const tabmail = win.document.getElementById("tabmail");
+                    const tabmail = getTabmail(win);
                     if (!tabmail) return { error: "Could not access tabmail interface" };
                     checkDisplay();
-                    tabmail.openTab("mailMessageTab", { messageURI: msgUri, msgHdr });
+                    const tab = tabmail.openTab("mailMessageTab", { messageURI: msgUri, msgHdr }) || tabmail.currentTabInfo;
+                    readDisplayed = () => !win.closed && tab?.mode?.name === "mailMessageTab" &&
+                      tabmail.tabInfo.includes(tab) ? tab.message : null;
                     break;
                   }
-                  case "window":
-                    // openMessageInNewWindow doesn't need an existing 3pane window
-                    MailUtils.openMessageInNewWindow(msgHdr);
+                  case "window": {
+                    const win = MailUtils.openMessageInNewWindow(msgHdr);
+                    readDisplayed = () => getMessageWindowHeader(win);
                     break;
-                  case "3pane":
+                  }
+                  case "3pane": {
+                    const win = Services.wm.getMostRecentWindow("mail:3pane");
                     MailUtils.displayMessageInFolderTab(msgHdr);
+                    readDisplayed = () => getFolderTabDisplayedHeader(getTabmail(
+                      win || Services.wm.getMostRecentWindow("mail:3pane")
+                    ));
                     break;
+                  }
                 }
-                checkDisplay();
-                return { success: true, displayMode: mode, subject: msgHdr.mime2DecodedSubject || msgHdr.subject || "" };
+                let current;
+                const shown = await waitForViewReadback(() => {
+                  current = readDisplayed();
+                  return isSameStoredMessage(current, msgHdr) && current;
+                }, Date.now() + VIEW_READBACK_TIMEOUT_MS);
+                checkAccess();
+                if (!isPrivacyOptInEnabled(PREF_ALLOW_ENCRYPTED_MESSAGES) &&
+                    (safety !== "clear" || hasRecordedEncryption(shown || msgHdr))) throw new Error(ENCRYPTED_DISPLAY_ERROR);
+                if (!shown) {
+                  const error = current ? `The ${mode} view shows a different message`
+                    : `The ${mode} view did not show the requested message within ${VIEW_READBACK_TIMEOUT_MS / 1000}s`;
+                  return { error, displayMode: mode };
+                }
+                return { success: true, displayMode: mode, subject: shown.mime2DecodedSubject || shown.subject || "", displayedMessageId: shown.messageId };
               } catch (e) {
                 return { error: `Failed to display message: ${e.message || e}` };
               }
             }
+
+            // BEGIN MESSAGE VIEW HELPERS
+            const VIEW_READBACK_TIMEOUT_MS = 5000;
+            const VIEW_READBACK_INTERVAL_MS = 100;
+
+            async function waitForViewReadback(read, deadline) {
+              for (;;) {
+                try {
+                  const value = read();
+                  if (value) return value;
+                } catch { /* The view may still be loading or closing. */ }
+                const remaining = deadline - Date.now();
+                if (remaining <= 0) return null;
+                await new Promise(resolve => refreshTimer(Math.min(remaining, VIEW_READBACK_INTERVAL_MS), resolve));
+              }
+            }
+
+            // XPCOM may return different wrappers for the same stored message.
+            function isSameStoredMessage(a, b) {
+              return !!a?.folder?.URI && a.folder.URI === b?.folder?.URI &&
+                a.messageKey === b.messageKey && a.messageId === b.messageId;
+            }
+
+            function getTabmail(win) {
+              return win?.closed ? null : win?.document?.getElementById("tabmail");
+            }
+
+            function getMessageWindowHeader(win) {
+              return win?.closed ? null : win?.document?.getElementById("messageBrowser")?.contentWindow?.gMessage;
+            }
+
+            function getFolderTabDisplayedHeader(tabmail) {
+              const pane = tabmail?.tabInfo?.[0]?.chromeBrowser?.contentWindow;
+              const browser = pane?.messageBrowser;
+              return pane?.paneLayout?.messagePaneSplitter?.isCollapsed || browser?.hidden
+                ? null : browser?.contentWindow?.gMessage;
+            }
+
+            // Take a snapshot before closing anything. A close can change
+            // selection or close another view, so recheck each target in turn.
+            async function closeViewsShowingMessages(targets, deadline = Date.now() + VIEW_READBACK_TIMEOUT_MS) {
+              const views = [];
+              let index = 0;
+              const windowId = win => win.windowUtils?.outerWindowID || `n${++index}`;
+              for (const win of Services.wm.getEnumerator("mail:3pane")) {
+                const tabmail = getTabmail(win);
+                if (!tabmail) continue;
+                const id = windowId(win);
+                for (const tab of tabmail.tabInfo || []) {
+                  if (tab.mode?.name !== "mailMessageTab") continue;
+                  views.push({
+                    id: `tab:${id}:${tab.tabId}`,
+                    isOpen: () => !win.closed && tabmail.tabInfo.includes(tab),
+                    read: () => tab.message,
+                    close: () => tabmail.closeTab(tab),
+                  });
+                }
+              }
+              for (const win of Services.wm.getEnumerator("mail:messageWindow")) {
+                views.push({
+                  id: `window:${windowId(win)}`,
+                  isOpen: () => !win.closed,
+                  read: () => getMessageWindowHeader(win),
+                  close: () => win.close(),
+                });
+              }
+
+              const attempted = [];
+              for (const view of views) {
+                try {
+                  if (!view.isOpen() || !targets.some(hdr => isSameStoredMessage(view.read(), hdr))) continue;
+                  attempted.push(view);
+                  view.close();
+                } catch { /* The read-back reports any attempted view still open. */ }
+              }
+              const attemptedIds = attempted.map(view => view.id);
+              const readClosure = () => {
+                const closed = [];
+                const stillOpen = [];
+                for (const view of attempted) {
+                  let open = true;
+                  try { open = view.isOpen(); } catch { /* Closure is unconfirmed. */ }
+                  (open ? stillOpen : closed).push(view.id);
+                }
+                return { attempted: attemptedIds, closed, stillOpen };
+              };
+              const closure = await waitForViewReadback(() => {
+                const result = readClosure();
+                return result.stillOpen.length === 0 && result;
+              }, deadline);
+              return closure || readClosure();
+            }
+
+            function reportClosedMessageViews(result, views) {
+              if (views.attempted.length) result.closedViews = views.closed;
+              if (views.stillOpen.length) result.stillOpenViews = views.stillOpen;
+            }
+            // END MESSAGE VIEW HELPERS
 
             function getRecentMessages(folderPath, daysBack, maxResults, offset, unreadOnly, flaggedOnly, includeSubfolders, fullRecipients) {
               const results = [];
@@ -14530,6 +15181,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             }
 
             async function deleteMessages(messageIds, folderPath) {
+              const viewResult = {};
               try {
                 // MCP clients may send arrays as JSON strings
                 if (typeof messageIds === "string") {
@@ -14552,13 +15204,6 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
                 if (isDrafts) {
                   trashFolder = findTrashFolder(folder);
-
-                  if (trashFolder) {
-                    MailServices.copy.copyMessages(folder, found, trashFolder, true, null, null, false);
-                  } else {
-                    // No trash found, fall back to regular delete
-                    folder.deleteMessages(found, null, false, true, null, false);
-                  }
                 } else {
                   // Thunderbird permanently deletes from Trash (including its
                   // descendants) and for non-move IMAP delete models.
@@ -14567,21 +15212,32 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     (server?.type !== "imap" ||
                       server.QueryInterface(Ci.nsIImapIncomingServer).deleteModel ===
                         Ci.nsMsgImapDeleteModels.MoveToTrash);
-                  if (deletionMovesToTrash) {
-                    trashFolder = findTrashFolder(folder);
-                    if (!trashFolder) {
-                      return { error: "Trash folder not found" };
-                    }
+                  if (deletionMovesToTrash && !findTrashFolder(folder)) {
+                    return { error: "Trash folder not found" };
                   }
-                  folder.deleteMessages(found, null, false, true, null, false);
                 }
 
-                let result = { success: true, deleted: found.length };
+                const views = await closeViewsShowingMessages(found);
+                reportClosedMessageViews(viewResult, views);
+                const accessError = getMessageReadAccessError("deleteMessages");
+                if (accessError) return { error: accessError, ...viewResult };
+                const opened = getAccessibleFolder(folderPath);
+                if (opened.error) return { ...opened, ...viewResult };
+                const db = opened.folder.msgDatabase;
+                const live = found.map(hdr => getLiveMessageHeader(db, hdr.messageKey, hdr.messageId));
+                if (live.some(hdr => !hdr)) return { error: "Messages changed before deletion; retry the request", ...viewResult };
+
+                if (trashFolder) {
+                  MailServices.copy.copyMessages(opened.folder, live, trashFolder, true, null, null, false);
+                } else {
+                  opened.folder.deleteMessages(live, null, false, true, null, false);
+                }
+                const result = { success: true, deleted: live.length, ...viewResult };
                 if (isDrafts && trashFolder) result.movedToTrash = true;
                 if (notFound.length > 0) result.notFound = notFound;
                 return result;
               } catch (e) {
-                return { error: e.toString() };
+                return { error: e.toString(), ...viewResult };
               }
             }
 
@@ -15816,7 +16472,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             // requireFreshUpdate permits ONE trailing attempt after an
             // unconfirmed load, shared by opted-in callers within their original
             // budgets. Default callers settle on their first observed completion.
-            function waitForFolderRefresh(folder, timeoutMs, { requireFreshUpdate = false, repair = false } = {}) {
+            function waitForFolderRefresh(folder, timeoutMs, { requireFreshUpdate = false, repair = false, retryIdleRemote = false } = {}) {
               const local = LOCAL_FOLDER_OPERATION_TYPES.has(folder.server?.type);
               const localOperation = local ? (repair ? "repair" : "refresh") : undefined;
               const operation = folderOpsInFlight.get(folder.URI);
@@ -15829,7 +16485,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               }
               return waitForRefresh(folderOpsInFlight, folder.URI, timeoutMs,
                 lifecycle => startFolderSync(folder, lifecycle, localOperation),
-                { requireFreshUpdate: requireFreshUpdate && !local, localOperation });
+                { requireFreshUpdate: requireFreshUpdate && !local, localOperation, retryIdleRemote });
             }
 
             async function syncOneFolder(folder, timeoutMs, repair = false) {
@@ -16586,6 +17242,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   return await composeMail(args);
                 case "saveDraft":
                   return await saveDraft(args.to, args.subject, args.body, args.cc, args.bcc, args.isHtml, args.from, args.attachments, args.inReplyTo, args.references, args.replaceMessageId, args.replaceFolderPath, args.includeSignature, args.sendAt);
+                case "updateDraft":
+                  return await updateDraft(args.messageId, args.folderPath, args);
                 case "replyToMessage":
                   return await replyToMessage(args.messageId, args.folderPath, args.body, args.replyAll, args.isHtml, args.to, args.cc, args.bcc, args.from, args.attachments, args.skipReview, args.saveAsDraft);
                 case "forwardMessage":
