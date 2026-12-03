@@ -60,11 +60,16 @@ describe("Production createEvent reminders", () => {
           assert.equal(alarm.offset.constructor, runtime.cal.createDuration().constructor);
         }
         if (!skipReview) {
-          await runtime.calls.dialogs[0].onOk(item, runtime.calendar);
-          assert.equal(runtime.calls.adds[0], item);
+          runtime.calls.dialogs[0].onOk(item, runtime.calendar);
+          assert.equal(runtime.calls.transactions.length, 1);
+          const [action, savedItem] = runtime.calls.transactions[0];
+          assert.equal(action, "add");
+          assert.equal(savedItem, item);
+          assert.equal(runtime.calls.adds.length, 0);
         }
         // Writes record calls; explicitly expose the persisted item for readback.
-        runtime.items.set(item.id, item);
+        const id = updateArgs.eventId;
+        runtime.items.set(id, Object.assign(item.clone(), { id }));
         const listed = await runtime.invoke("listEvents", range);
         assert.ok(Array.isArray(listed), listed.error);
         assert.deepEqual(plain(listed.map(event => event.reminders)), [expected]);

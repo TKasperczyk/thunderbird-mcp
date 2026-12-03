@@ -120,8 +120,8 @@ class CalendarAlarm {
 
 class CalendarItem {
   constructor() {
-    this.id = "event-1";
-    this.title = "Existing event";
+    this.id = null;
+    this.title = "";
     this.properties = new Map();
     this.attendees = [];
     this.categories = [];
@@ -339,6 +339,7 @@ function assertNoWrites(runtime) {
   assert.equal(runtime.calls.modifies.length, 0);
   assert.equal(runtime.calls.deletes.length, 0);
   assert.equal(runtime.calls.dialogs.length, 0);
+  assert.equal(runtime.calls.transactions.length, 0);
   assert.equal(runtime.calls.calendarProperties.length, 0);
 }
 
@@ -351,7 +352,9 @@ function loadCalendarRuntime({
 } = {}) {
   const prefValues = new Map();
   const prefTypes = { PREF_INVALID: 0, PREF_STRING: 32, PREF_BOOL: 128 };
-  const calls = { reads: [], adds: [], modifies: [], deletes: [], dialogs: [], calendarProperties: [], nativeRules: [] };
+  const calls = {
+    reads: [], adds: [], modifies: [], deletes: [], dialogs: [], transactions: [], calendarProperties: [], nativeRules: [],
+  };
   const items = new Map();
   const preferences = {
     getPrefType(name) {
@@ -425,6 +428,7 @@ function loadCalendarRuntime({
   };
   const window = {
     openDialog(_uri, _name, _features, args) { calls.dialogs.push({ kind: "event", ...args }); },
+    doTransaction(...args) { calls.transactions.push(args); },
     createTodoWithDialog(targetCalendar, dueDate, _unused, todo) {
       calls.dialogs.push({ kind: "task", calendar: targetCalendar, dueDate, todo });
     },
@@ -533,7 +537,9 @@ function loadCalendarRuntime({
     return result;
   }
   function makeEvent({ start = "2026-09-28T10:00:00Z", end = "2026-09-28T11:00:00Z", allDay = false, ...fields } = {}) {
-    return Object.assign(new CalendarItem(), { calendar, startDate: date(start, allDay), endDate: date(end, allDay) }, fields);
+    return Object.assign(new CalendarItem(), {
+      id: "event-1", title: "Existing event", calendar, startDate: date(start, allDay), endDate: date(end, allDay),
+    }, fields);
   }
   function seedEvent(fields) {
     const item = makeEvent(fields);
@@ -581,7 +587,7 @@ function loadCalendarRuntime({
     return master;
   }
   return {
-    ...sandbox, calls, items, calendar, prefValues, date, makeEvent, seedEvent, seedTask, seedSeries, seedDenseSeries,
+    ...sandbox, calls, items, calendar, window, prefValues, date, makeEvent, seedEvent, seedTask, seedSeries, seedDenseSeries,
     makeAttendee: fields => new CalendarAttendee(fields),
     makeAlarm({ seconds = -3600, related = CALENDAR_ALARM_RELATIONS.ALARM_RELATED_START, ...fields } = {}) {
       const alarm = new CalendarAlarm({ action: "DISPLAY", related, ...fields });

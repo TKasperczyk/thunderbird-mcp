@@ -2924,7 +2924,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
         name: "createEvent",
         group: "calendar", crud: "create",
         title: "Create Event",
-        description: "Create a calendar event through a review dialog, optionally with an RRULE recurrence and DISPLAY reminders at or before the start. Direct creation and non-empty attendees require disabling the default-on Block skipReview setting. Calendar servers may send invitations without review.",
+        description: "Create a calendar event through a review dialog, optionally with an RRULE recurrence and DISPLAY reminders at or before the start. Saving from the dialog uses Thunderbird's iTIP transaction manager and respects the attendee notification choice. Direct creation and non-empty attendees require disabling the default-on Block skipReview setting. Calendar servers may send invitations without review.",
         inputSchema: {
           type: "object",
           properties: {
@@ -2942,7 +2942,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             recurrence: { type: "string", description: "Single iCalendar RRULE (e.g. 'FREQ=WEEKLY;BYDAY=MO,TU' or 'RRULE:FREQ=DAILY;COUNT=10'). Optional case-insensitive RRULE: prefix. Control characters, malformed rules, SECONDLY/MINUTELY, and HOURLY on all-day events are rejected. Validated with Thunderbird's recurrence parser." },
             reminders: { type: "array", items: { type: "integer", minimum: 0, maximum: MAX_REMINDER_MINUTES }, maxItems: MAX_REMINDERS, description: `DISPLAY alarms relative to START, as whole minutes before it (0 = at the start). At most ${MAX_REMINDERS} entries, each 0–${MAX_REMINDER_MINUTES}; duplicates are removed and values sorted largest first. The calendar's declared alarm count and DISPLAY support are enforced. Omitted/null/[] adds none.` },
             attendees: { type: "array", items: attendeeSchema, description: "Attendees to invite. A non-empty list requires disabling Block skipReview, even when opening a review dialog: Exchange/Owl or CalDAV can email the event title/description without review. Omit, use null, or [] for no attendees. Organizer is initialized from the calendar identity; a missing calendar organizerId may be set." },
-            skipReview: { type: "boolean", description: "Request direct creation without a review dialog. Honored only when the user explicitly disables the default-on skipReview safety block (default: false)." },
+            skipReview: { type: "boolean", description: "Request direct creation without a review dialog (default: false). Honored only when the user explicitly disables Block skipReview. Direct creation calls the calendar provider and bypasses Thunderbird's iTIP transaction manager. CalDAV or Exchange may notify attendees independently. Local calendars using iMIP send no Thunderbird invitations on this path." },
           },
           required: ["title", "startDate"],
         },
@@ -2967,7 +2967,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
         name: "updateEvent",
         group: "calendar", crud: "update",
         title: "Update Event",
-        description: "Update an event or recurring series; pass recurrenceId to change one occurrence. Reminders replace only DISPLAY alarms relative to START at or before it; other alarms are retained. Series reminder changes preserve modified occurrences' own reminders unless recurrence is also replaced or cleared. While Block skipReview is on (default), events with attendees other than the calendar user are read-only: all updates, even with attendees omitted, are rejected. Checks the series and selected occurrence, or all exceptions for a series update. Adding attendees also requires disabling the setting; calendar servers may email updates without review.",
+        description: "Update an event or recurring series; pass recurrenceId to change one occurrence. Reminders replace only DISPLAY alarms relative to START at or before it; other alarms are retained. Series reminder changes preserve modified occurrences' own reminders unless recurrence is also replaced or cleared. While Block skipReview is on (default), events with attendees other than the calendar user are read-only: all updates, even with attendees omitted, are rejected. Checks the series and selected occurrence, or all exceptions for a series update. Adding attendees also requires disabling the setting. Updates call the calendar provider directly and bypass Thunderbird's iTIP transaction manager. CalDAV or Exchange may notify attendees independently. Local calendars using iMIP send no Thunderbird invitations or updates on this path.",
         inputSchema: {
           type: "object",
           properties: {
@@ -7433,6 +7433,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
             // BEGIN CALENDAR TOOLS
             const ATTENDEE_REVIEW_ERROR = 'The "Block skipReview" setting in Thunderbird MCP Options makes events with attendees other than the calendar user read-only through MCP and blocks adding attendees. Updates and deletions can send invitations or cancellations without review. Disable that setting to allow these writes.';
+            const EVENT_INVITATION_SAVE_ERROR = "Thunderbird's calendar transaction manager is unavailable. Use Thunderbird's native event editor to save events with attendees.";
             const MAX_EVENT_ATTENDEES = 100;
             const MAX_EVENT_OCCURRENCES = 501;
             const MAX_EVENT_EXPANSION = 5000;
@@ -7692,6 +7693,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 if (!win && !skipReview) {
                   return { error: "No Thunderbird window found" };
                 }
+                if (!skipReview && attendees?.length > 0 && typeof win.doTransaction !== "function") {
+                  return { error: EVENT_INVITATION_SAVE_ERROR };
+                }
 
                 const startJs = new Date(startDate);
                 if (isNaN(startJs.getTime())) {
@@ -7828,8 +7832,17 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   calendar: targetCalendar,
                   mode: "new",
                   inTab: false,
-                  onOk(item, calendar) {
-                    calendar.addItem(item);
+                  onOk(item, calendar, originalItem, listener, extResponse = null) {
+                    if (typeof win.doTransaction === "function") {
+                      if (item.id) {
+                        win.doTransaction("modify", item, calendar, originalItem, listener, extResponse);
+                      } else {
+                        win.doTransaction("add", item, calendar, null, listener, extResponse);
+                      }
+                    } else {
+                      if (item.getAttendees().length > 0) throw new Error(EVENT_INVITATION_SAVE_ERROR);
+                      calendar.addItem(item);
+                    }
                   },
                 };
 
