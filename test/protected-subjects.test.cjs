@@ -73,16 +73,21 @@ function loadTools({ allowed = false, streamError = null } = {}) {
   };
   const headers = [];
   folder.msgDatabase = { enumerateMessages: () => headers };
+  const messageBrowser = { contentWindow: {} };
+  const tabmail = { tabInfo: [{ chromeBrowser: { contentWindow: { messageBrowser } } }] };
   const sandbox = {
     console,
     TextDecoder, Uint8Array, atob,
     Ci: { nsMsgMessageFlags: { Partial: 0x400 } },
     Cr: { NS_BASE_STREAM_CLOSED: "closed" },
     isToolEnabled: () => true,
-    Services: { prefs: { getBoolPref: (name, fallback) => (name.endsWith(".allowEncryptedMessages") ? allowed : fallback) } },
+    Services: {
+      prefs: { getBoolPref: (name, fallback) => (name.endsWith(".allowEncryptedMessages") ? allowed : fallback) },
+      wm: { getMostRecentWindow: () => ({ document: { getElementById: () => tabmail } }) },
+    },
     NetUtil: { readInputStreamToString: (stream, count) => stream.read(count) },
     MailServices: { mimeConverter, headerParser },
-    ChromeUtils: { importESModule: () => ({ MailUtils: { displayMessageInFolderTab() { stats.displayed++; } } }) },
+    ChromeUtils: { importESModule: () => ({ MailUtils: { displayMessageInFolderTab(hdr) { stats.displayed++; messageBrowser.contentWindow.gMessage = hdr; } } }) },
     findMessage: (messageId) => {
       const msgHdr = headers.find((header) => header.messageId === messageId);
       return msgHdr ? { msgHdr, folder } : { error: "not found" };
@@ -378,6 +383,7 @@ describe("displayMessage while encrypted message access is off", () => {
       const result = await h.api.displayMessage("message", h.folder.URI);
       assert.equal(result.success, true, result.error);
       assert.equal(h.stats.displayed, 1);
+      assert.equal(result.displayedMessageId, "message");
     }
   });
 });

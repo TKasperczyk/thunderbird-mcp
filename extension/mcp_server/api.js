@@ -3351,7 +3351,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
         name: "displayMessage",
         group: "messages", crud: "read",
         title: "Display Message",
-        description: "Open or navigate to a message in the Thunderbird GUI. Use '3pane' (default) to select the message in the mail view, 'tab' to open in a new tab, or 'window' to open in a standalone window. Encrypted messages are refused unless encrypted message access is enabled in the extension options.",
+        description: "Open or navigate to a message in the Thunderbird GUI. Use '3pane' (default) to select the message in the mail view, 'tab' to open in a new tab, or 'window' to open in a standalone window. Returns displayedMessageId after confirming the opened view shows the requested message. Encrypted messages are refused unless encrypted message access is enabled in the extension options.",
         inputSchema: {
           type: "object",
           properties: {
@@ -14390,31 +14390,150 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   "resource:///modules/MailUtils.sys.mjs"
                 );
                 checkDisplay();
+                let readDisplayed;
                 switch (mode) {
                   case "tab": {
                     const win = Services.wm.getMostRecentWindow("mail:3pane");
                     if (!win) return { error: "No Thunderbird mail window found (required for tab mode)" };
                     const msgUri = msgHdr.folder.getUriForMsg(msgHdr);
-                    const tabmail = win.document.getElementById("tabmail");
+                    const tabmail = getTabmail(win);
                     if (!tabmail) return { error: "Could not access tabmail interface" };
                     checkDisplay();
-                    tabmail.openTab("mailMessageTab", { messageURI: msgUri, msgHdr });
+                    const tab = tabmail.openTab("mailMessageTab", { messageURI: msgUri, msgHdr }) || tabmail.currentTabInfo;
+                    readDisplayed = () => !win.closed && tab?.mode?.name === "mailMessageTab" &&
+                      tabmail.tabInfo.includes(tab) ? tab.message : null;
                     break;
                   }
-                  case "window":
-                    // openMessageInNewWindow doesn't need an existing 3pane window
-                    MailUtils.openMessageInNewWindow(msgHdr);
+                  case "window": {
+                    const win = MailUtils.openMessageInNewWindow(msgHdr);
+                    readDisplayed = () => getMessageWindowHeader(win);
                     break;
-                  case "3pane":
+                  }
+                  case "3pane": {
+                    const win = Services.wm.getMostRecentWindow("mail:3pane");
                     MailUtils.displayMessageInFolderTab(msgHdr);
+                    readDisplayed = () => getFolderTabDisplayedHeader(getTabmail(
+                      win || Services.wm.getMostRecentWindow("mail:3pane")
+                    ));
                     break;
+                  }
                 }
-                checkDisplay();
-                return { success: true, displayMode: mode, subject: msgHdr.mime2DecodedSubject || msgHdr.subject || "" };
+                let current;
+                const shown = await waitForViewReadback(() => {
+                  current = readDisplayed();
+                  return isSameStoredMessage(current, msgHdr) && current;
+                }, Date.now() + VIEW_READBACK_TIMEOUT_MS);
+                checkAccess();
+                if (!isPrivacyOptInEnabled(PREF_ALLOW_ENCRYPTED_MESSAGES) &&
+                    (safety !== "clear" || hasRecordedEncryption(shown || msgHdr))) throw new Error(ENCRYPTED_DISPLAY_ERROR);
+                if (!shown) {
+                  const error = current ? `The ${mode} view shows a different message`
+                    : `The ${mode} view did not show the requested message within ${VIEW_READBACK_TIMEOUT_MS / 1000}s`;
+                  return { error, displayMode: mode };
+                }
+                return { success: true, displayMode: mode, subject: shown.mime2DecodedSubject || shown.subject || "", displayedMessageId: shown.messageId };
               } catch (e) {
                 return { error: `Failed to display message: ${e.message || e}` };
               }
             }
+
+            // BEGIN MESSAGE VIEW HELPERS
+            const VIEW_READBACK_TIMEOUT_MS = 5000;
+            const VIEW_READBACK_INTERVAL_MS = 100;
+
+            async function waitForViewReadback(read, deadline) {
+              for (;;) {
+                try {
+                  const value = read();
+                  if (value) return value;
+                } catch { /* The view may still be loading or closing. */ }
+                const remaining = deadline - Date.now();
+                if (remaining <= 0) return null;
+                await new Promise(resolve => refreshTimer(Math.min(remaining, VIEW_READBACK_INTERVAL_MS), resolve));
+              }
+            }
+
+            // XPCOM may return different wrappers for the same stored message.
+            function isSameStoredMessage(a, b) {
+              return !!a?.folder?.URI && a.folder.URI === b?.folder?.URI &&
+                a.messageKey === b.messageKey && a.messageId === b.messageId;
+            }
+
+            function getTabmail(win) {
+              return win?.closed ? null : win?.document?.getElementById("tabmail");
+            }
+
+            function getMessageWindowHeader(win) {
+              return win?.closed ? null : win?.document?.getElementById("messageBrowser")?.contentWindow?.gMessage;
+            }
+
+            function getFolderTabDisplayedHeader(tabmail) {
+              const pane = tabmail?.tabInfo?.[0]?.chromeBrowser?.contentWindow;
+              const browser = pane?.messageBrowser;
+              return pane?.paneLayout?.messagePaneSplitter?.isCollapsed || browser?.hidden
+                ? null : browser?.contentWindow?.gMessage;
+            }
+
+            // Take a snapshot before closing anything. A close can change
+            // selection or close another view, so recheck each target in turn.
+            async function closeViewsShowingMessages(targets, deadline = Date.now() + VIEW_READBACK_TIMEOUT_MS) {
+              const views = [];
+              let index = 0;
+              const windowId = win => win.windowUtils?.outerWindowID || `n${++index}`;
+              for (const win of Services.wm.getEnumerator("mail:3pane")) {
+                const tabmail = getTabmail(win);
+                if (!tabmail) continue;
+                const id = windowId(win);
+                for (const tab of tabmail.tabInfo || []) {
+                  if (tab.mode?.name !== "mailMessageTab") continue;
+                  views.push({
+                    id: `tab:${id}:${tab.tabId}`,
+                    isOpen: () => !win.closed && tabmail.tabInfo.includes(tab),
+                    read: () => tab.message,
+                    close: () => tabmail.closeTab(tab),
+                  });
+                }
+              }
+              for (const win of Services.wm.getEnumerator("mail:messageWindow")) {
+                views.push({
+                  id: `window:${windowId(win)}`,
+                  isOpen: () => !win.closed,
+                  read: () => getMessageWindowHeader(win),
+                  close: () => win.close(),
+                });
+              }
+
+              const attempted = [];
+              for (const view of views) {
+                try {
+                  if (!view.isOpen() || !targets.some(hdr => isSameStoredMessage(view.read(), hdr))) continue;
+                  attempted.push(view);
+                  view.close();
+                } catch { /* The read-back reports any attempted view still open. */ }
+              }
+              const attemptedIds = attempted.map(view => view.id);
+              const readClosure = () => {
+                const closed = [];
+                const stillOpen = [];
+                for (const view of attempted) {
+                  let open = true;
+                  try { open = view.isOpen(); } catch { /* Closure is unconfirmed. */ }
+                  (open ? stillOpen : closed).push(view.id);
+                }
+                return { attempted: attemptedIds, closed, stillOpen };
+              };
+              const closure = await waitForViewReadback(() => {
+                const result = readClosure();
+                return result.stillOpen.length === 0 && result;
+              }, deadline);
+              return closure || readClosure();
+            }
+
+            function reportClosedMessageViews(result, views) {
+              if (views.attempted.length) result.closedViews = views.closed;
+              if (views.stillOpen.length) result.stillOpenViews = views.stillOpen;
+            }
+            // END MESSAGE VIEW HELPERS
 
             function getRecentMessages(folderPath, daysBack, maxResults, offset, unreadOnly, flaggedOnly, includeSubfolders, fullRecipients) {
               const results = [];
@@ -14530,6 +14649,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             }
 
             async function deleteMessages(messageIds, folderPath) {
+              const viewResult = {};
               try {
                 // MCP clients may send arrays as JSON strings
                 if (typeof messageIds === "string") {
@@ -14552,13 +14672,6 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
                 if (isDrafts) {
                   trashFolder = findTrashFolder(folder);
-
-                  if (trashFolder) {
-                    MailServices.copy.copyMessages(folder, found, trashFolder, true, null, null, false);
-                  } else {
-                    // No trash found, fall back to regular delete
-                    folder.deleteMessages(found, null, false, true, null, false);
-                  }
                 } else {
                   // Thunderbird permanently deletes from Trash (including its
                   // descendants) and for non-move IMAP delete models.
@@ -14567,21 +14680,32 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     (server?.type !== "imap" ||
                       server.QueryInterface(Ci.nsIImapIncomingServer).deleteModel ===
                         Ci.nsMsgImapDeleteModels.MoveToTrash);
-                  if (deletionMovesToTrash) {
-                    trashFolder = findTrashFolder(folder);
-                    if (!trashFolder) {
-                      return { error: "Trash folder not found" };
-                    }
+                  if (deletionMovesToTrash && !findTrashFolder(folder)) {
+                    return { error: "Trash folder not found" };
                   }
-                  folder.deleteMessages(found, null, false, true, null, false);
                 }
 
-                let result = { success: true, deleted: found.length };
+                const views = await closeViewsShowingMessages(found);
+                reportClosedMessageViews(viewResult, views);
+                const accessError = getMessageReadAccessError("deleteMessages");
+                if (accessError) return { error: accessError, ...viewResult };
+                const opened = getAccessibleFolder(folderPath);
+                if (opened.error) return { ...opened, ...viewResult };
+                const db = opened.folder.msgDatabase;
+                const live = found.map(hdr => getLiveMessageHeader(db, hdr.messageKey, hdr.messageId));
+                if (live.some(hdr => !hdr)) return { error: "Messages changed before deletion; retry the request", ...viewResult };
+
+                if (trashFolder) {
+                  MailServices.copy.copyMessages(opened.folder, live, trashFolder, true, null, null, false);
+                } else {
+                  opened.folder.deleteMessages(live, null, false, true, null, false);
+                }
+                const result = { success: true, deleted: live.length, ...viewResult };
                 if (isDrafts && trashFolder) result.movedToTrash = true;
                 if (notFound.length > 0) result.notFound = notFound;
                 return result;
               } catch (e) {
-                return { error: e.toString() };
+                return { error: e.toString(), ...viewResult };
               }
             }
 

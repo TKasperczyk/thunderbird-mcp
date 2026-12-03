@@ -50,15 +50,42 @@ function loadRead(options = {}) {
   api.getConfiguredGetMessagesLimit = () => 20;
   api.console = { error: (...args) => calls.logs.push(args) };
   const importModule = api.ChromeUtils.importESModule;
+  const display = { header: null };
+  const messageBrowser = { contentWindow: { get gMessage() { return display.header; } } };
+  const document = { getElementById: id => id === "messageBrowser" ? messageBrowser : tabmail };
+  const requestDisplay = hdr => {
+    calls.displayed++;
+    if (!options.deferDisplay) display.header = hdr;
+  };
+  const tabmail = {
+    tabInfo: [{ chromeBrowser: { contentWindow: { messageBrowser } } }],
+    openTab(name, { msgHdr }) {
+      requestDisplay(msgHdr);
+      const tab = { mode: { name }, get message() { return display.header; } };
+      this.tabInfo.push(tab);
+      return tab;
+    },
+  };
   api.ChromeUtils.importESModule = url => url.includes("MailUtils") ? {
     MailUtils: {
-      displayMessageInFolderTab() { calls.displayed++; },
-      openMessageInNewWindow() { calls.displayed++; },
+      displayMessageInFolderTab: requestDisplay,
+      openMessageInNewWindow(hdr) {
+        requestDisplay(hdr);
+        return { document };
+      },
     },
   } : importModule(url);
   const messageService = api.MailServices.messageServiceFromURI;
   api.MailServices.messageServiceFromURI = uri => ({ ...messageService(uri), getUrlForUri: () => ({ spec: "mailbox://fixture" }) });
-  api.Services.wm = { getMostRecentWindow: () => ({ document: { getElementById: () => ({ openTab() { calls.displayed++; } }) } }) };
+  api.Services.wm = { getMostRecentWindow: () => ({ document }) };
+  api.refreshTimer = (ms, notify) => {
+    display.poll = () => { h.clock.now += ms; notify(); };
+    return { cancel() {} };
+  };
+  h.display = display;
+  h.hdr = originalFind().msgHdr;
+  h.hdr.folder.URI = "mailbox://fixture/folder";
+  h.hdr.messageKey = 1;
   api.Services.dirsvc = { get: () => file("/tmp/mock") };
   api.Ci.nsIFile = { DIRECTORY_TYPE: 1, NORMAL_FILE_TYPE: 0 };
   function file(filePath) {
@@ -532,6 +559,49 @@ describe("batch deadline, output budgets, and current permissions", () => {
 });
 
 describe("display and automatic draft entrypoints", () => {
+  for (const mode of ["3pane", "tab", "window"]) {
+    it(`reads back the requested message before confirming display in ${mode}`, async () => {
+      const h = loadRead({ deferDisplay: true });
+      const pending = h.api.displayMessage(h.hdr.messageId, "folder", mode);
+      await flush();
+      assert.equal(h.calls.displayed, 1);
+      assert.equal(typeof h.display.poll, "function");
+      h.display.header = h.hdr;
+      h.display.poll();
+      const result = await pending;
+      assert.equal(result.success, true, result.error);
+      assert.equal(result.displayedMessageId, h.hdr.messageId);
+    });
+  }
+
+  for (const wrongHeader of [false, true]) {
+    it(`times out when the tab shows ${wrongHeader ? "a different" : "no"} message`, async () => {
+      const h = loadRead({ deferDisplay: true });
+      const pending = h.api.displayMessage(h.hdr.messageId, "folder", "tab");
+      await flush();
+      if (wrongHeader) h.display.header = { ...h.hdr, messageId: "different@example.test" };
+      h.clock.now += 5000;
+      h.display.poll();
+      const result = await pending;
+      assert.match(result.error, /did not show the requested message within|shows a different message/);
+      assert.equal(result.displayedMessageId, undefined);
+    });
+  }
+
+  for (const kind of ["tool", "account"]) {
+    it(`rechecks ${kind} access after waiting for the displayed message`, async () => {
+      const h = loadRead({ deferDisplay: true });
+      const pending = h.api.displayMessage(h.hdr.messageId, "folder", "window");
+      await flush();
+      revoke(h, kind);
+      h.display.header = h.hdr;
+      h.display.poll();
+      const result = await pending;
+      assert.match(result.error, /disabled|access denied/);
+      assert.equal(result.displayedMessageId, undefined);
+    });
+  }
+
   for (const raw of [ENCRYPTED, UNKNOWN]) {
     for (const mode of ["3pane", "tab", "window"]) {
       it(`refuses protected/unknown display before UI, ${mode}, ${raw.slice(14, 30)}`, async () => {

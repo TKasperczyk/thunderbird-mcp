@@ -57,9 +57,9 @@ The bridge starts when executed directly or loaded by a desktop client's Node bo
 | `getRecentMessages` | Get recent messages with date, unread, and tag filtering. Supports pagination. Results include `threadId` and `preview`; recipient lists are capped like `searchMessages` rows unless `fullRecipients: true`. |
 | `refreshFolder` | Refresh an individual IMAP, built-in Exchange (EWS/Graph), Owl, Local Folders, POP, or RSS folder. Reports before/after counts and completion status. Local folders work offline. |
 | `repairFolder` | Rebuild the summary index for an individual Local Folders, POP, or RSS folder from its stored messages. Requires update access in Tool Access. |
-| `displayMessage` | Open a message in Thunderbird's GUI -- `3pane` (default), `tab`, or `window` mode |
+| `displayMessage` | Show a message in the `3pane` (default), `tab`, or `window` view and verify its `displayedMessageId` |
 | `updateMessage` | Mark read/unread, flag/unflag, add/remove tags, move or copy between folders, or trash -- supports bulk via `messageIds`. `copyTo` preserves the source and can add a Gmail label. |
-| `deleteMessages` | Delete messages -- drafts are safely moved to Trash |
+| `deleteMessages` | Delete messages and report matching message tabs and windows closed before deletion. Drafts are moved to Trash when available. |
 | `createFolder` | Create new subfolders to organize your mail |
 | `createVirtualFolder` | Create a saved search over accessible real folders without moving or copying mail. Existing folder names or storage aliases, Windows short-name patterns, special root names, hidden servers, and unsuitable parents are refused. |
 | `listVirtualFolders` | List saved searches with account keys, scope, and conditions. Omit the entire view if any scope is inaccessible, hidden, wildcard, unresolved, or unreadable. |
