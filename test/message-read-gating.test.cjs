@@ -278,8 +278,22 @@ describe("shared raw transport bounds", () => {
     const hdr = h.api.findMessage().msgHdr;
     hdr.flags |= h.api.Ci.nsMsgMessageFlags.Partial;
     await assert.rejects(h.api.readCompleteRawMessage(hdr, { allowDownload: false }), /Complete local message unavailable/);
+    await assert.rejects(h.api.readCompleteRawMessage(hdr), /Complete local message unavailable/);
     assert.equal(h.calls.rawOpenAttempts, 0);
     assert.equal(h.calls.rawFetches.length, 0);
+  });
+  it("streams a complete remote body when the local copy is both Offline and Partial", async () => {
+    const h = loadRead({ serverType: "imap", offline: true, raw: CLEAR.slice(0, -4), fetchChunks: [CLEAR] });
+    const { api, calls } = h;
+    const flags = api.Ci.nsMsgMessageFlags;
+    flags.Partial = 0x400;
+    const hdr = api.findMessage().msgHdr;
+    hdr.flags = flags.Offline | flags.Partial;
+    await assert.rejects(api.readCompleteRawMessage(hdr, { allowDownload: false }), /Complete local message unavailable/);
+    assert.equal(calls.rawFetches.length, 0);
+    assert.equal((await h.get({ raw: true })).rawSource, CLEAR);
+    assert.equal(calls.rawOpenAttempts, 0);
+    assert.equal(calls.rawFetches.length, 1);
   });
   for (const serverType of ["none", "pop3", "imap", "owl", "ews"]) {
     for (const extra of [0, 1]) {
@@ -314,6 +328,17 @@ describe("shared raw transport bounds", () => {
       const raw = CLEAR + "\xff\xe9\x80";
       const h = loadRead({ raw, uncached, allowed: true });
       assert.equal((await h.get({ raw: true })).rawSource, raw);
+    });
+  }
+  const binaryMessage = "Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: binary\r\n\r\n\xff\0\r";
+  for (const serverType of ["none", "imap"]) {
+    it(`preserves a trailing binary 0x0D on a stored ${serverType} message`, async () => {
+      for (const envelope of ["", "From - Thu Dec 3 2026 12:00:00\r\n"]) {
+        const h = loadRead({ raw: envelope + binaryMessage, serverType, offline: true, allowed: true });
+        assert.equal((await h.get({ raw: true })).rawSource, binaryMessage);
+        assert.equal(h.calls.rawOpens, 1);
+        assert.equal(h.calls.rawFetches.length, 0);
+      }
     });
   }
   for (const started of [false, true]) {

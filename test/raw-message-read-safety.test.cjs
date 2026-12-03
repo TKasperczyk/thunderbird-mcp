@@ -6,6 +6,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { JAPANESE_PDF_NAME, JAPANESE_PDF_NAME_WORD, japanesePdfMessage } = require("./helpers/japanese-pdf-message.cjs");
+const { loadThunderbirdHeaderParser } = require("./helpers/thunderbird-header-parser.cjs");
 
 // Searched test/{raw-mime-body,raw-mime-attachments,privacy-messages,
 // direct-send-preflight}.test.cjs and test/helpers for VM loaders and MIME
@@ -192,7 +193,9 @@ describe("raw message read safety: unquoted attachment names", () => {
   const disposition = `attachment; filename=${filename}`;
   const attachment = entity([`Content-Type: ${type}`, `Content-Disposition: ${disposition}`]);
 
-  it("agrees with both parameter parsers on unquoted name and filename values", () => {
+  it("agrees across the extension's internal MIME helpers on unquoted names", () => {
+    // This compares the extension's MIME helpers. jsmime's JS parameter
+    // parser has its own grammar and is outside this comparison.
     assert.equal(api.isStrictlyWellFormedRawMime(attachment), true);
     for (const [value, key] of [[type, "name"], [disposition, "filename"]]) {
       assert.equal(api.parseRawMimeHeaderValue(value).params[key], filename);
@@ -357,6 +360,40 @@ describe("raw message read safety: uninterpretable routing metadata withholds", 
 });
 
 describe("raw message read safety: RFC 2047 attachment names", () => {
+  it("decodes adjacent ISO-2022-JP words that split a multibyte character", () => {
+    const bytes = Buffer.from(JAPANESE_PDF_NAME_WORD.split("?")[3], "base64");
+    const splitCharacter = 4;
+    const first = bytes.subarray(0, splitCharacter);
+    const rest = bytes.subarray(splitCharacter);
+    const word = data => `=?iso-2022-jp?B?${data.toString("base64")}?=`;
+    const filename = [word(first), word(rest)].join(" ");
+    const { mimeConverter } = loadThunderbirdHeaderParser();
+    assert.equal(mimeConverter.decodeMimeHeader(filename, null, false, true), JAPANESE_PDF_NAME);
+    assert.equal(api.decodeRawMimeEncodedWords(filename, { strict: true }), JAPANESE_PDF_NAME);
+    const mixedCase = filename.replace(" =?iso-2022-jp?", " =?ISO-2022-JP*ja?");
+    assert.equal(api.decodeRawMimeEncodedWords(mixedCase, { strict: true }), JAPANESE_PDF_NAME);
+    assert.equal(api.decodeRawMimeEncodedWords(`${word(first)} literal ${word(rest)}`, { strict: true }), null);
+
+    // Independently encoded words may switch back to ASCII before the next
+    // word starts in Japanese. jsmime resets the decoder at that boundary.
+    const firstCharacterEnd = splitCharacter + 1;
+    const independentWords = [
+      word(Buffer.concat([bytes.subarray(0, firstCharacterEnd), Buffer.from("\x1B(B")])),
+      word(Buffer.concat([bytes.subarray(0, 3), bytes.subarray(firstCharacterEnd)])),
+    ].join(" ");
+    assert.equal(mimeConverter.decodeMimeHeader(independentWords, null, false, true), JAPANESE_PDF_NAME);
+    assert.equal(api.decodeRawMimeEncodedWords(independentWords, { strict: true }), JAPANESE_PDF_NAME);
+
+    assert.equal(api.classifyRawMessageEncryption(japanesePdfMessage({ filename }), 0, { signedRaw: true }), "clear");
+    assertFallback(japanesePdfMessage({ filename, fallback: true }), "clear");
+
+    const protectedRest = Buffer.concat([rest.subarray(0, -3), Buffer.from("p7m")]);
+    const protectedName = [word(first), word(protectedRest)].join(" ");
+    assert.equal(api.decodeRawMimeEncodedWords(protectedName, { strict: true }), JAPANESE_PDF_NAME.replace(/pdf$/, "p7m"));
+    assertFallback(japanesePdfMessage({ filename: protectedName }), "unknown");
+    assertFallback(japanesePdfMessage({ filename: protectedName, fallback: true }), "unknown");
+  });
+
   it("collects and decodes the ISO-2022-JP name in both MIME parameters", () => {
     const raw = japanesePdfMessage();
     const { names, undecodable } = api.getRawMimeNames({
@@ -673,4 +710,22 @@ describe("raw message read safety: HTML comment delimiters are not armor prefixe
     ["a comment-looking dash run longer than the tail window", `<!--${"-".repeat(20)}<b>BEGIN PGP MESSAGE-----</b>`],
     ["a dash run after a closed comment", "<!-- x -->--<!-- y -->---BEGIN PGP MESSAGE-----"],
   ]) it(`withholds ${name}`, () => assertFallback(multipart([htmlPart(html)]), "unknown", name));
+
+  it("requires contiguous raw comment punctuation even across chunks", () => {
+    const markup = "<b>ordinary text</b>";
+    for (const [prefix, indicator] of [
+      ["<!--", false],
+      ["<!-", false],
+      ["<! - -", true],
+      ["< !--", true],
+      ["<!-\"-", true],
+      ["<!-\u200B-", true],
+    ]) {
+      const html = prefix + markup;
+      assertFallback(multipart([htmlPart(html)]), indicator ? "unknown" : "clear", prefix);
+      for (let split = 1; split <= prefix.length; split++) {
+        assert.equal(api.hasRawReadPgpArmor([html.slice(0, split), html.slice(split)]), indicator, `${prefix} split at ${split}`);
+      }
+    }
+  });
 });

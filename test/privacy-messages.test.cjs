@@ -138,7 +138,14 @@ function loadMessageTools({ mime = { contentType: "text/plain", body: "visible" 
           if (remote.syncError) throw remote.syncError;
           const data = remote.serverRaw;
           let offset = 0;
-          const stream = { read(count) { const chunk = data.slice(offset, offset + count); offset += chunk.length; return chunk; } };
+          const stream = {
+            read(count) {
+              if (offset > 0 && remote.readError) throw remote.readError;
+              const chunk = data.slice(offset, offset + count);
+              offset += chunk.length;
+              return chunk;
+            },
+          };
           listener.onStartRequest({ cancel() {} });
           const half = Math.floor(data.length / 2);
           listener.onDataAvailable(null, stream, 0, half);
@@ -2908,12 +2915,14 @@ describe("undownloaded Microsoft Graph messages", () => {
   for (const [label, extra] of [
     ["a failed server fetch", { status: 0x804b001e }],
     ["a message service that refuses synchronously", { syncError: new Error("offline") }],
+    ["an I/O failure after a received chunk", { readError: new Error("remote stream I/O error") }],
   ]) {
     it(`getMessage reports ${label} as an unavailable body`, async () => {
       for (const rawSource of [false, true]) {
         const { api, calls } = loadMessageTools({ remote: graph(extra) });
         const result = await api.getMessage("message-1", "folder", false, "text", rawSource);
         assert.equal(result.error, UNAVAILABLE);
+        assert.equal(result.rawSource, undefined);
         assert.equal(result.encryptedContentWithheld, undefined);
         assert.equal(calls.options.length, 0, "Gloda is not consulted");
         assert.doesNotMatch(JSON.stringify(result), /visible|0x/);

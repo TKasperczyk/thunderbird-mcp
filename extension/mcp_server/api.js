@@ -9100,42 +9100,45 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             function decodeRawMimeEncodedWords(value, { strict = false } = {}) {
               if (!value.includes(RAW_MIME_ENCODED_WORD_MARKER)) return value;
               const wordRe = /=\?([^?\s]+)\?([BbQq])\?([^?\s]*)\?=/g;
-              let failed = false;
-              const decoded = value
-                .replace(/(\?=)\s+(?==\?[^?\s]+\?[BbQq]\?)/g, "$1")
-                .replace(wordRe, (_match, charsetSpec, encoding, text) => {
-                  const charset = charsetSpec.split("*")[0];
-                  let bytes = [];
+              let decoded = "";
+              let end = 0;
+              let decoder;
+              let previousCharset;
+              try {
+                for (const match of value.matchAll(wordRe)) {
+                  const [word, charsetSpec, encoding, text] = match;
+                  const charset = charsetSpec.split("*", 1)[0].toLowerCase();
+                  const gap = value.slice(end, match.index);
+                  const keepGap = !decoder || /[^ \t\r\n]/.test(gap);
+                  if (keepGap || charset !== previousCharset) {
+                    if (decoder) decoded += decoder.decode();
+                    if (keepGap) decoded += gap;
+                    decoder = new TextDecoder(charset, { fatal: true });
+                    previousCharset = charset;
+                  }
+                  let bytes;
                   if (encoding.toUpperCase() === "B") {
                     const padded = strict ? text : text + "=".repeat((4 - (text.length % 4)) % 4);
-                    if (text.length % 4 === 1 || !isValidBase64(padded)) {
-                      failed = true;
-                      return "";
-                    }
-                    bytes = Array.from(decodeRawMimeBase64ToBytes(padded, true));
+                    if (!isValidBase64(padded)) return null;
+                    bytes = decodeRawMimeBase64ToBytes(padded, true);
                   } else {
-                    for (let i = 0; i < text.length; i++) {
-                      if (text[i] === "_") {
-                        bytes.push(0x20);
-                      } else if (text[i] === "=") {
-                        const hex = text.slice(i + 1, i + 3);
-                        if (!/^[0-9A-Fa-f]{2}$/.test(hex)) {
-                          failed = true;
-                          return "";
-                        }
-                        bytes.push(parseInt(hex, 16));
-                        i += 2;
-                      } else {
-                        bytes.push(text.charCodeAt(i) & 0xFF);
-                      }
-                    }
+                    if (/=(?![0-9a-f]{2})/i.test(text)) return null;
+                    bytes = decodeRawMimeQuotedPrintableToBytes(text.replace(/_/g, " "));
                   }
-                  if (strict && !bytes.length) failed = true;
-                  const result = decodeRawMimeNameBytes(bytes, charset);
-                  if (result === null) failed = true;
-                  return result ?? "";
-                });
-              return failed || decoded.includes(RAW_MIME_ENCODED_WORD_MARKER) ? null : decoded;
+                  if (strict && !bytes.length) return null;
+                  // Like jsmime, carry state across adjacent same-charset words
+                  // unless an ISO-2022-JP word explicitly ends with ESC ( B.
+                  const asciiShift = decoder.encoding === "iso-2022-jp" &&
+                    bytes.at(-3) === 0x1B && bytes.at(-2) === 0x28 && bytes.at(-1) === 0x42;
+                  decoded += decoder.decode(bytes, { stream: !asciiShift });
+                  end = match.index + word.length;
+                }
+                if (decoder) decoded += decoder.decode();
+              } catch {
+                return null;
+              }
+              decoded += value.slice(end);
+              return decoded.includes(RAW_MIME_ENCODED_WORD_MARKER) ? null : decoded;
             }
 
             // Name values of one parameter (RFC 2231 continuation or extended
@@ -9598,9 +9601,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               return error;
             }
             const LOCAL_SERVER_TYPES = ["none", "pop3", "movemail", "rss"];
-            function isRemoteMessageStore(folder) {
-              const type = folder?.server?.type;
-              return !!type && !LOCAL_SERVER_TYPES.includes(type);
+            function isLocalMessageStore(folder) {
+              return LOCAL_SERVER_TYPES.includes(folder?.server?.type);
             }
 
             // Owl prepends a mailbox envelope line to its cached copy. The mbox
@@ -9608,8 +9610,10 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             // inside the final CRLF. Repair these storage artifacts only.
             const MBOX_ENVELOPE_LINE_RE = /^>*From [^\r\n]*(?:\r\n|\n)/;
             function normalizeStoredMessageCopy(raw) {
-              raw = raw.replace(MBOX_ENVELOPE_LINE_RE, "");
-              return raw.endsWith("\r") ? raw + "\n" : raw;
+              const envelope = MBOX_ENVELOPE_LINE_RE.exec(raw)?.[0];
+              if (!envelope) return raw;
+              const message = raw.slice(envelope.length);
+              return envelope.startsWith(">") && message.endsWith("\r") ? message + "\n" : message;
             }
 
             // Reads a message stream fully, looping on stream.available() to handle
@@ -9705,16 +9709,14 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
             /**
              * Reads a message's complete raw source. A remote message's local copy
-             * (IMAP, or an add-on provider such as Owl, which keeps the same Offline
-             * flag and offline store) is complete only once Thunderbird flags it
-             * Offline; before that the store can hold a prefix of it (observed: a
-             * 15.2 MB IMAP message read back as 7.9 MB without any error) or nothing
+             * is usable only with Offline set and Partial clear. Otherwise the
+             * store can hold a prefix (observed: a 15.2 MB IMAP message read back
+             * as 7.9 MB without any error) or nothing
              * at all (an Owl message never opened in Thunderbird), so such messages
              * are streamed from the server through their message service, the way
              * the direct-send preflight retrieves uncached originals. Rejects on failure,
              * timeout, or more than RAW_MESSAGE_MAX_BYTES. Bulk callers may impose a
              * smaller maxBytes and forbid server fallback with allowDownload:false.
-             * A Partial local copy cannot establish completeness for those callers.
              */
             function readCompleteRawMessage(msgHdr, {
               deadline = Date.now() + MESSAGE_READ_TIMEOUT_MS, checkAccess = () => {}, pending,
@@ -9725,14 +9727,16 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 checkAccess();
                 if (Date.now() >= deadline) throw new Error(MESSAGE_STREAM_DEADLINE_ERROR);
               };
-              const isRemote = isRemoteMessageStore(msgHdr.folder);
+              const { folder, flags } = msgHdr;
+              const isRemote = !!folder?.server?.type && !isLocalMessageStore(folder);
+              const flagValues = Ci.nsMsgMessageFlags;
+              const localComplete = !(flags & flagValues?.Partial) && (!isRemote || !!(flags & flagValues?.Offline));
               try {
                 check();
-                if (!allowDownload && ((msgHdr.flags & Ci.nsMsgMessageFlags.Partial) ||
-                    (isRemote && !(msgHdr.flags & Ci.nsMsgMessageFlags.Offline)))) {
+                if (!localComplete && (!allowDownload || !isRemote)) {
                   throw new Error("Complete local message unavailable");
                 }
-                if (!isRemote || (msgHdr.flags & Ci.nsMsgMessageFlags.Offline)) {
+                if (localComplete) {
                   let raw;
                   try {
                     raw = normalizeStoredMessageCopy(readBoundedRawMessage(msgHdr, deadline, maxBytes));
@@ -9808,8 +9812,14 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                           while (count > 0) {
                             check();
                             const length = Math.min(count, MESSAGE_STREAM_READ_CHUNK_BYTES);
-                            const bytes = NetUtil.readInputStreamToString(stream, length);
-                            if (bytes.length !== length) throw new Error("message stream read made no progress");
+                            let bytes;
+                            try {
+                              bytes = NetUtil.readInputStreamToString(stream, length);
+                              if (bytes.length !== length) throw new Error("message stream read made no progress");
+                            } catch (error) {
+                              if (error?.isStreamSizeLimit || error?.message === MESSAGE_STREAM_DEADLINE_ERROR) throw error;
+                              throw messageBodyUnavailableError(error);
+                            }
                             check();
                             raw += bytes;
                             count -= length;
@@ -10453,14 +10463,6 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             const RAW_READ_ARMOR_TAIL_LENGTH = 16;
             const RAW_READ_HTML_HYPHEN_CODEPOINT = 45;
             const RAW_READ_ARMOR_PREFIX_RE = /-(?:b(?:e(?:g(?:i(?:n(?:p(?:g)?)?)?)?)?)?|e(?:n(?:d(?:p(?:g)?)?)?)?)?$/;
-            // A dash run that opens an HTML comment ("<!--", or the bogus comment
-            // "<!-") is never rendered text: everything up to the closing ">" or
-            // "-->" is hidden, so markup after it cannot complete an armor line.
-            // Outlook writes "<!--<![endif]-->" into most HTML mail; the armor
-            // prefix rule alone withheld every such message that reached this
-            // scan. A run longer than the tail window loses its "<!" and stays
-            // fail-closed.
-            const RAW_READ_COMMENT_DELIMITER_RE = /<!-+$/;
             // TextDecoder canonical names, not MIME label aliases. UTF-8 and
             // these single-byte encodings keep ASCII separate from other text.
             // Other multibyte encodings can put ASCII-valued trail bytes inside
@@ -10482,6 +10484,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             // an ordinary closing "-----" must not join the next line's prose.
             function hasRawReadPgpArmor(chunks) {
               let tail = "";
+              let commentOpenerLength = 0;
               let reference = "";
               let radix = 0;
               let referenceValue = 0;
@@ -10496,8 +10499,18 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   // This also covers comments, malformed tags and long tags:
                   // their exact interpretation is deliberately not guessed.
                   if (char === "<" || char === "&" || char === "\x1B") {
-                    if ((RAW_READ_ARMOR_PREFIX_RE.test(tail) && !RAW_READ_COMMENT_DELIMITER_RE.test(tail)) ||
+                    if ((RAW_READ_ARMOR_PREFIX_RE.test(tail) && commentOpenerLength < 3) ||
                         (char === "\x1B" && (reference || radix))) return true;
+                  }
+                  // A real comment opener (e.g. Outlook's "<!--<![endif]-->")
+                  // can end in dashes without rendering them. Track contiguous
+                  // raw punctuation because the normalized tail joins gaps.
+                  if (char === "<") commentOpenerLength = 1;
+                  else if ((commentOpenerLength === 1 && char === "!") ||
+                      (commentOpenerLength >= 2 && commentOpenerLength < RAW_READ_ARMOR_TAIL_LENGTH && char === "-")) {
+                    commentOpenerLength++;
+                  } else {
+                    commentOpenerLength = 0;
                   }
                   // A numeric HTML reference can supply the FIRST ASCII dash,
                   // with no literal prefix. Read only its numeric value, across
@@ -11919,7 +11932,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     (candidate.signed && !isPrivacyOptInEnabled(PREF_ALLOW_ENCRYPTED_MESSAGES))) {
                   return { withheld: true };
                 }
-                if (isRemoteMessageStore(resolved.folder) && !(hdr.flags & Ci.nsMsgMessageFlags.Offline)) {
+                if (!isLocalMessageStore(resolved.folder) && !(hdr.flags & Ci.nsMsgMessageFlags.Offline)) {
                   return { notOffline: true };
                 }
                 if (hdr.flags & Ci.nsMsgMessageFlags.Partial) return { failed: true };
@@ -12172,14 +12185,14 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   if (f > 0) await new Promise(resolve => Services.tm.dispatchToMainThread(resolve));
                   if (searchTimeExpired(scan)) break;
                   const folder = folders[f];
-                  const isRemote = isRemoteMessageStore(folder);
+                  const requiresOfflineCopy = !isLocalMessageStore(folder);
                   let scannedHere = 0;
                   let candidatesHere = 0;
                   const outcome = await scanFolderCooperatively(folder, scan, (hdr) => {
                     if (scannedHere >= scanLimit) { scanCapHit = true; return true; }
                     scannedHere++;
                     if (!(hdr.flags & Ci.nsMsgMessageFlags.Attachment)) return false;
-                    if (isRemote && !(hdr.flags & Ci.nsMsgMessageFlags.Offline)) { notOffline++; return false; }
+                    if (requiresOfflineCopy && !(hdr.flags & Ci.nsMsgMessageFlags.Offline)) { notOffline++; return false; }
                     if (candidatesHere >= candidateLimit) { candidateLimitHit = true; return true; }
                     collected.push({ folderPath: folder.URI, key: hdr.messageKey, id: hdr.messageId, date: hdr.date || 0 });
                     candidatesHere++;

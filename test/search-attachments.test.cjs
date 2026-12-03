@@ -491,11 +491,22 @@ describe("searchAttachments remote messages without an offline copy", () => {
     }
   });
 
-  it("does not apply the offline check to local folders or a missing server type", async () => {
-    for (const serverType of ["none", "pop3", "movemail", "rss", "", null]) {
+  it("does not apply the offline check to known local folders", async () => {
+    for (const serverType of ["none", "pop3", "movemail", "rss"]) {
       const h = makeHarness({ rows: [{ offline: false }], serverType });
       const result = await h.call("invoice", undefined, h.folder.URI);
       assert.equal(result.messages.length, 1, serverType);
+    }
+  });
+
+  it("requires an offline copy for a missing or empty server type", async () => {
+    for (const serverType of ["", null]) {
+      const h = makeHarness({ rows: [{ offline: false }, {}], serverType });
+      if (serverType === null) delete h.folder.server.type;
+      const result = await h.call("invoice", undefined, h.folder.URI);
+      assert.equal(result.notOffline, 1, serverType);
+      assert.equal(result.messages.length, 1, serverType);
+      assert.equal(h.stats.rawOpens, 1, serverType);
     }
   });
 
