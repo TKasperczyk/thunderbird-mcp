@@ -3998,6 +3998,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
         if (globalThis.__tbMcpServer) {
           const stopServer = globalThis.__tbMcpServer;
           globalThis.__tbMcpServer = null;
+          globalThis.__tbMcpAppliedStableToken = null;
           stopConnectionInfoRefreshTimer();
           // Wait for the socket close callback before rebinding the port.
           try {
@@ -4044,6 +4045,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             if (globalThis.__tbMcpServer) {
               try { globalThis.__tbMcpServer.stop(() => {}); } catch { /* ignore */ }
               globalThis.__tbMcpServer = null;
+              globalThis.__tbMcpAppliedStableToken = null;
               stopConnectionInfoRefreshTimer();
             }
             const { HttpServer } = ChromeUtils.importESModule(
@@ -4538,7 +4540,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               }, CONNECTION_FILE_REFRESH_MS, Ci.nsITimer.TYPE_REPEATING_SLACK);
             }
 
-            const authToken = getStableAuthTokenPref() || generateAuthToken();
+            const stableAuthToken = getStableAuthTokenPref();
+            const authToken = stableAuthToken || generateAuthToken();
 
             /**
              * Constant-time string comparison to prevent timing side-channel attacks.
@@ -16854,6 +16857,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               console.error(`thunderbird-mcp: WARNING - server is listening on all interfaces (0.0.0.0/[::]). This exposes the MCP server to your local network. Only enable on trusted networks.`);
             }
             // Publish running state only after startup has fully succeeded.
+            globalThis.__tbMcpAppliedStableToken = stableAuthToken;
             globalThis.__tbMcpServer = server;
             return { success: true, port: boundPort };
           } catch (e) {
@@ -17266,10 +17270,14 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
           const restarted = await restartListener.call(this, () => {
             // Compare only after earlier restarts and startup settle. If
             // startup failed, saving the same setting can retry the bind.
-            if (stableAuthToken === getStableAuthTokenPref() && globalThis.__tbMcpServer) return false;
-            if (stableAuthToken) Services.prefs.setStringPref(PREF_STABLE_AUTH_TOKEN, stableAuthToken);
-            else Services.prefs.clearUserPref(PREF_STABLE_AUTH_TOKEN);
-            return true;
+            const alreadyApplied = globalThis.__tbMcpServer && stableAuthToken === globalThis.__tbMcpAppliedStableToken;
+            if (alreadyApplied && stableAuthToken === getStableAuthTokenPref()) return false;
+            if (stableAuthToken) {
+              Services.prefs.setStringPref(PREF_STABLE_AUTH_TOKEN, stableAuthToken);
+            } else {
+              try { Services.prefs.clearUserPref(PREF_STABLE_AUTH_TOKEN); } catch { /* ignore */ }
+            }
+            return !alreadyApplied;
           }, "[MCP] Applying authentication token setting");
           return restarted.success ? { success: true, stableAuthToken } : restarted;
         },
@@ -17326,6 +17334,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
     if (globalThis.__tbMcpServer) {
       try { globalThis.__tbMcpServer.stop(() => {}); } catch { /* ignore */ }
       globalThis.__tbMcpServer = null;
+      globalThis.__tbMcpAppliedStableToken = null;
     }
     stopConnectionInfoRefreshTimer();
     // Clear the start promise so a fresh start can occur on reload

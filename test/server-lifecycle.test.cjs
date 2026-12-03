@@ -398,7 +398,7 @@ function loadServerLifecycle(overrides = {}) {
 
 // Reuse the production lifecycle above for the options page's browser API.
 // The other options test loader covers account/privacy controls, not status.
-function loadServerStatus(api) {
+function loadServerStatus(api, { authentication = false } = {}) {
   const source = fs.readFileSync(path.resolve(__dirname, "../extension/options.js"), "utf8");
   const start = source.indexOf("// BEGIN OPTIONS SERVER STATUS");
   const end = source.indexOf("// END OPTIONS SERVER STATUS", start);
@@ -406,14 +406,22 @@ function loadServerStatus(api) {
   const saveStart = source.indexOf("// BEGIN OPTIONS LISTEN ALL SAVE");
   const saveEnd = source.indexOf("// END OPTIONS LISTEN ALL SAVE", saveStart);
   assert.ok(saveStart >= 0 && saveEnd > saveStart, "options listen-all save markers missing");
+  const authStart = source.indexOf("// BEGIN OPTIONS AUTHENTICATION");
+  const authEnd = source.indexOf("// END OPTIONS AUTHENTICATION", authStart);
+  assert.ok(authStart >= 0 && authEnd > authStart, "options authentication markers missing");
+  const authElements = [
+    "useStableAuthTokenCheckbox", "stableAuthTokenControls", "stableAuthTokenInput", "generateStableAuthTokenBtn",
+    "regenerateStableAuthTokenBtn", "stableAuthTokenStatus", "currentAuthTokenInput", "copyAuthTokenBtn", "copyAuthTokenStatus",
+  ];
   const elements = Object.fromEntries([
     "statusDot", "statusText", "serverPort", "serverPortNotice", "connFile", "buildInfo", "retryServerBtn",
     "listenAllCheckbox", "saveListenAllBtn", "saveListenAllStatus",
+    ...(authentication ? authElements : []),
   ].map(id => [id, {
     textContent: "", className: "", hidden: true, disabled: false,
     addEventListener(event, listener) {
-      assert.equal(event, "click");
-      this.click = listener;
+      assert.ok(event === "click" || (authentication && event === "change"));
+      this[event] = listener;
     },
   }]));
   const ui = {
@@ -424,6 +432,7 @@ function loadServerStatus(api) {
     browser: { mcpServer: api },
   };
   vm.runInNewContext(source.slice(start, end) + "\n" + source.slice(saveStart, saveEnd) +
+    (authentication ? "\n" + source.slice(authStart, authEnd) : "") +
     "\nthis.loadServerInfo = loadServerInfo;", ui);
   return ui;
 }
@@ -1579,6 +1588,57 @@ describe("live stable authentication token rotation", () => {
     assert.deepEqual(state.connectionWrites.map(({ token }) => token), [TOKEN_A, TOKEN_B, TOKEN_A]);
     assert.equal(await tokenStatus(state, TOKEN_B), 403);
     assert.equal(await tokenStatus(state, TOKEN_A), 405);
+  });
+
+  it("rebinds when an external pref edit matches the requested value while the prior token is still active", async () => {
+    const { api, access, state } = loadServerLifecycle();
+    assert.equal((await api.start()).success, true);
+    access.Services.prefs.setStringPref(access.prefNames.PREF_STABLE_AUTH_TOKEN, TOKEN_B);
+    assert.equal((await api.getStableAuthToken()).stableAuthToken, TOKEN_B);
+    assert.equal((await api.getCurrentAuthToken()).authToken, TOKEN_A);
+
+    assert.equal((await api.setStableAuthToken(TOKEN_B)).success, true);
+    assert.equal((await api.getCurrentAuthToken()).authToken, TOKEN_B);
+    assert.equal(await tokenStatus(state, TOKEN_A), 403);
+    assert.equal(await tokenStatus(state, TOKEN_B), 405);
+  });
+
+  it("retries startup when there is no user token preference to clear", async () => {
+    const access = loadPrivacyRuntime({ initialize: false });
+    const { api, sandbox, state } = loadServerLifecycle({ accessRuntime: access, importError: new Error("temporary bind failure") });
+    assert.equal((await api.start()).success, false);
+    const clear = sandbox.Services.prefs.clearUserPref;
+    let attempted = false;
+    sandbox.Services.prefs.clearUserPref = name => {
+      if (name !== access.prefNames.PREF_STABLE_AUTH_TOKEN) return clear(name);
+      attempted = true;
+      throw new Error("NS_ERROR_UNEXPECTED");
+    };
+    state.importError = null;
+    assert.equal((await api.setStableAuthToken("")).success, true);
+    assert.equal(attempted, true);
+    assert.match((await api.getCurrentAuthToken()).authToken, /^[a-f0-9]{64}$/);
+  });
+
+  it("preserves invalid input in Options and refreshes the active token after a corrected save", async () => {
+    const { api, state } = loadServerLifecycle();
+    assert.equal((await api.start()).success, true);
+    const ui = loadServerStatus(api, { authentication: true });
+    await ui.loadAuthenticationConfig();
+    ui.stableAuthTokenInput.value = "partially typed token";
+    await ui.stableAuthTokenInput.change();
+    assert.equal(ui.stableAuthTokenInput.value, "partially typed token");
+    assert.equal(ui.currentAuthTokenInput.value, TOKEN_A);
+    assert.match(ui.stableAuthTokenStatus.textContent, /64 lowercase hex characters/);
+    assert.equal(state.connectionWrites.length, 1);
+
+    ui.stableAuthTokenInput.value = TOKEN_B;
+    await ui.stableAuthTokenInput.change();
+    assert.equal(ui.stableAuthTokenInput.value, TOKEN_B);
+    assert.equal(ui.currentAuthTokenInput.value, TOKEN_B);
+    assert.equal(ui.copyAuthTokenBtn.disabled, false);
+    assert.equal(ui.stableAuthTokenStatus.textContent, "Saved.");
+    assert.equal(state.connectionWrites.length, 2);
   });
 
   it("can retry a saved token if the rebind failed", async () => {
