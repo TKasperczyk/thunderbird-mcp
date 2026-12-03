@@ -69,6 +69,8 @@ function loadSignatureHelpers(options = {}) {
       nsIDocumentEncoder: { OutputFormatted: 1, OutputLFLineBreak: 2 },
       nsIMsgCompType: { New: 0, Draft: 9 },
       nsIMsgCompDeliverMode: { Now: 0, SaveAsDraft: 4 },
+      nsMsgMessageFlags: { Expunged: 8, IMAPDeleted: 0x200000 },
+      nsITimer: { TYPE_ONE_SHOT: 0 },
       nsMsgFolderFlags: { Drafts: 0x400 },
     },
     Cc: {
@@ -129,6 +131,7 @@ function loadComposeTools(identity = { htmlSigText: "Team signature" }, options 
     },
   });
   Object.assign(api.Cc, {
+    "@mozilla.org/timer;1": { createInstance: () => ({ initWithCallback() {}, cancel() {} }) },
     "@mozilla.org/messengercompose/composeparams;1": { createInstance: () => ({}) },
     "@mozilla.org/messengercompose/composefields;1": { createInstance: () => ({ setHeader() {}, addAttachment() {} }) },
     "@mozilla.org/messengercompose;1": { getService: () => ({
@@ -136,6 +139,7 @@ function loadComposeTools(identity = { htmlSigText: "Team signature" }, options 
     }) },
   });
   vm.runInContext([
+    snippet("BOUNDED REFRESH HELPERS"), snippet("MESSAGE ID LOOKUP HELPERS"),
     snippet("DIRECT SEND ENCRYPTION GUARD"), snippet("DIRECT SEND ORIGINAL GUARD"),
     snippet("COMPOSE SIZE GUARD"), snippet("COMPOSE ACCOUNT KEY"), snippet("OUTBOUND MAIL TOOLS"), snippet("TOOL CALL DISPATCH"),
   ].join("\n"), api);

@@ -155,6 +155,7 @@ function loadEncryptionTools(options = {}) {
   };
   vm.createContext(sandbox);
   vm.runInContext([
+    snippet("BOUNDED REFRESH HELPERS"), snippet("MESSAGE ID LOOKUP HELPERS"),
     snippet("TWO DIGIT PADDING"),
     snippet("COMPOSE IDENTITY HELPER"), snippet("COMPOSE FORMAT HELPER"),
     snippet("DIRECT SEND ENCRYPTION GUARD"), snippet("DIRECT SEND ORIGINAL GUARD"),

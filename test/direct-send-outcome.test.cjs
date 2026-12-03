@@ -269,17 +269,47 @@ describe("direct send SMTP completion", () => {
 });
 
 describe("draft and queued completion", () => {
+  for (const status of [0, failure]) {
+    it(`waits for draft copy after successful creation, copy status ${status}`, async () => {
+      const h = loadSend();
+      const result = h.start("direct", modes.SaveAsDraft);
+      h.state.deliveryStarted();
+      h.state.listener.onStopSending("id", 0);
+      await assertPending(h);
+      h.state.listener.onStopCopy(status);
+      if (status === 0) assert.equal((await result).success, true);
+      else assert.match((await result).error, /Save failed/);
+      assert.equal(h.timer.cancelled, true);
+    });
+  }
+
+  for (const creationFulfilled of [false, true]) {
+    it(`returns an uncertain draft timeout, creation fulfilled=${creationFulfilled}`, async () => {
+      const h = loadSend();
+      const result = h.start("direct", modes.SaveAsDraft);
+      if (creationFulfilled) h.state.deliveryStarted();
+      await assertPending(h);
+      h.timer.callback.notify();
+      const outcome = await result;
+      assert.equal(outcome.saveOutcome, "uncertain");
+      assert.match(outcome.error, creationFulfilled ? /folder copy confirmation/ : /after 120s/);
+      h.state.listener.onStopCopy(0);
+      assert.equal(h.state.result, outcome);
+    });
+  }
+
+  for (const completion of ["promise", "copy"]) {
+    it(`still completes a Later operation via ${completion}`, async () => {
+      const h = loadSend();
+      const result = h.start("direct", modes.Later);
+      if (completion === "promise") h.state.deliveryStarted();
+      else h.state.listener.onStopCopy(0);
+      assert.equal((await result).success, true);
+      assert.equal(h.timer.cancelled, true);
+    });
+  }
+
   for (const mode of [modes.SaveAsDraft, modes.Later]) {
-    for (const completion of ["promise", "copy"]) {
-      it(`still completes ${mode} via ${completion}`, async () => {
-        const h = loadSend();
-        const result = h.start("direct", mode);
-        if (completion === "promise") h.state.deliveryStarted();
-        else h.state.listener.onStopCopy(0);
-        assert.equal((await result).success, true);
-        assert.equal(h.timer.cancelled, true);
-      });
-    }
     it(`reports copy failure for ${mode} even if creation later fulfills`, async () => {
       const h = loadSend();
       const result = h.start("direct", mode);

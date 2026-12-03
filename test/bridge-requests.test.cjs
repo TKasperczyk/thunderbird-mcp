@@ -113,6 +113,7 @@ const mailOperations = [
   ['replyToMessage', { skipReview: 'true' }, /Sent folder and the Outbox/],
   ['forwardMessage', { skipReview: 'true' }, /Sent folder and the Outbox/],
   ['saveDraft', {}, /Drafts/],
+  ['updateDraft', {}, /Drafts/],
   ['replyToMessage', { saveAsDraft: true }, /Drafts/],
   ['replyToMessage', { saveAsDraft: 'true' }, /Drafts/],
 ];
@@ -146,6 +147,26 @@ describe('bridge request outcomes', () => {
     assert.deepEqual(message.params.arguments.attachments, ['/documents/report.pdf']);
     assert.equal(JSON.parse(requests[1].data).params.arguments.attachments[0].base64, 'QQ==');
     finishResponse(requests[1]);
+    await pending;
+  });
+
+  it('inlines updateDraft addAttachments before forwarding and keeps the original argument', async () => {
+    const field = 'addAttachments';
+    const original = ['/documents/report.pdf'];
+    const inlined = [{ name: 'report.pdf', base64: 'QQ==' }];
+    const { runtime, requests } = loadRequests({
+      inlineAttachmentPaths: async (args, options) => {
+        assert.equal(options.field, field);
+        assert.deepEqual(args[field], original);
+        args[field] = inlined;
+      },
+    });
+    const message = toolCall('updateDraft', { [field]: original, removeAttachments: ['old.txt'] });
+    const pending = runtime.forwardToThunderbird(message);
+    await new Promise(setImmediate);
+    assert.deepEqual(message.params.arguments[field], original);
+    assert.deepEqual(JSON.parse(requests[0].data).params.arguments, { [field]: inlined, removeAttachments: ['old.txt'] });
+    finishResponse(requests[0]);
     await pending;
   });
 

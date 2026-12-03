@@ -18,7 +18,7 @@ Give your AI assistant full access to Thunderbird -- search mail, compose messag
 
 ## Why?
 
-Thunderbird has no official API for AI tools. Your AI assistant can't read your email, can't help you draft replies, can't organize your inbox. This extension fixes that -- it exposes 52 tools over MCP so any compatible AI (Claude, GPT, local models) can work with your mail the way you'd expect.
+Thunderbird has no official API for AI tools. Your AI assistant can't read your email, can't help you draft replies, can't organize your inbox. This extension fixes that -- it exposes 53 tools over MCP so any compatible AI (Claude, GPT, local models) can work with your mail the way you'd expect.
 
 Compose sends and event/task creation require review by default because **Block `skipReview`** starts enabled. The separate, default-off **Allow attendee-free events to skip review** option lets you automate attendee-free event creation while keeping the block enabled. The block also refuses `saveDraft` with `sendAt` for scheduled delivery through Send Later; plain drafts remain available. Re-enabling the block does not cancel already scheduled drafts. While enabled, meetings with attendees other than the calendar user are read-only through MCP, and adding attendees is blocked because calendar servers can email invitations, updates, or cancellations without review. Automatic Forward/Reply filter actions have a separate opt-in, disabled by default.
 
@@ -144,7 +144,8 @@ Structured MIME extraction keeps the first body's representation outside multipa
 |------|-------------|
 | `sendMail` | Compose a new email -- opens a review window; direct sending requires explicitly disabling the `skipReview` safety block |
 | `dryRunCompose` | Read-only `sendMail` preflight with the same arguments and first refusal: resolves identity, counts effective recipients, inspects attachments, and assesses encoded size. Requires `sendMail` enabled |
-| `saveDraft` | Save a new or replacement draft without opening a window; supports threading headers, optional delayed delivery through Send Later (`sendAt`), and reports an accessible Drafts folder |
+| `saveDraft` | Save a draft and return its Message-ID. Supports threading headers, verified replacement, and delayed delivery through Send Later (`sendAt`). |
+| `updateDraft` | Change selected fields of an existing draft and verify the replacement |
 | `replyToMessage` | Reply with quoted original and proper threading -- `skipReview` is subject to the same safety block; `saveAsDraft` saves the threaded reply to Drafts without sending |
 | `forwardMessage` | Forward with all original attachments preserved -- `skipReview` is subject to the same safety block |
 
@@ -171,11 +172,17 @@ An explicit `isHtml: true` or `false` selects HTML or plain-text composition. Om
 - `replaceMessageId` and `replaceFolderPath`: replace an existing draft with the supplied content. The folder must be accessible under account restrictions, carry Thunderbird's Drafts flag, and match the selected `from` identity's configured drafts folder. Other folders and missing messages are rejected before saving. Supply all fields and attachments you want retained; content is not merged from the old draft.
 - `includeSignature`: append the identity's signature, defaulting to `true` for a new draft and `false` for a replacement so re-saving a fetched draft does not duplicate its signature. Set it explicitly when needed. `sendMail` with `skipReview: true` accepts the same option, defaulting to `true`; review windows use Thunderbird's own signature preferences. The separator honors the identity's "suppress signature separator" setting and is omitted when a separator line already exists in the signature's plain-text rendition. Signature files are limited to 1 MiB; missing, unreadable, oversized, or image signature files are omitted without falling back to inline signature text.
 
-On success, `saveDraft` returns `folderPath` when Thunderbird exposes the destination and that folder is accessible under account restrictions. Otherwise the save still succeeds without disclosing the folder URI. It does not return the saved message's ID; look up the draft in the returned folder when available.
+`saveDraft` returns the new `messageId` without angle brackets when Thunderbird provides it, and `folderPath` when the destination is accessible. A copy timeout returns `saveOutcome: "uncertain"`. Check Drafts before retrying.
+
+A replacement returns `replaceVerified: true` only after a distinct live draft appears in the intended folder and the previous draft's removal is confirmed. If the new draft cannot be verified, the previous draft is preserved. If either check fails, the result carries `replaceVerified: false` and a warning. A scheduled replacement may leave both drafts eligible to send if removal is unconfirmed. Replacements and `deleteMessages` report confirmed closures in `closedViews` when they attempt to close matching message tabs or windows. Any views that remain open are listed in `stillOpenViews`.
+
+`updateDraft` takes the stored `messageId`, its Drafts `folderPath`, and the fields to change. Omitted recipients, subject, sender identity, body and its format, attachments, and threading headers are preserved. Use an empty string to clear a recipient field, subject, or body. Set `isHtml` by itself to convert the stored body. Use `addAttachments` to add or replace attachments by name and `removeAttachments` to drop existing attachment names. The result includes `messageId`, `changed`, final attachment names in `attachments`, and the same replacement verification as `saveDraft`.
+
+`updateDraft` requires `saveDraft` to be enabled. It refuses protected or unreadable drafts, Send Later scheduling headers, inline CID images, drafts currently open in a Thunderbird compose window, and updates that change nothing. Both draft tools share a queue with a 30-second wait limit.
 
 ### Delayed delivery with Send Later
 
-When the [Send Later](https://github.com/Extended-Thunder/send-later) add-on is installed, `saveDraft` accepts `sendAt`, an ISO 8601 date-time (`2027-02-01T10:00` is read as local time; `Z` or an explicit offset such as `+02:00` are accepted). The draft carries the `X-Send-Later-At` and `X-Send-Later-Uuid` headers, and Send Later handles delivery without a review window. The result returns `sendAt` in UTC, at the same one-second precision as the saved header. Success confirms the draft was saved, not that it has been delivered.
+When the [Send Later](https://github.com/Extended-Thunder/send-later) add-on is installed, `saveDraft` accepts `sendAt`, an ISO 8601 date-time (`2027-02-01T10:00` is read as local time; `Z` or an explicit offset such as `+02:00` are accepted). The draft carries the `X-Send-Later-At` and `X-Send-Later-Uuid` headers, and Send Later handles delivery without a review window. The result returns `sendAt` in UTC, at the same one-second precision as the saved header. Delivery happens later. For a replacement, check `replaceVerified` before relying on the new schedule.
 
 Scheduling is refused before saving, signature processing or attachment preparation unless every condition holds:
 
@@ -409,7 +416,7 @@ That's it. Your AI can now access Thunderbird.
 
 ### Outgoing attachments
 
-For `sendMail`, `dryRunCompose`, `saveDraft`, `replyToMessage`, and `forwardMessage`, pass `attachments` as a JSON array, not a JSON-encoded string. The stdio bridge reads file-path attachments on the host and sends inline base64 to Thunderbird. The existing bridge limit is **18 MiB per path attachment**, now also applied to `saveDraft`. The extension's direct-HTTP path limit remains 50 MiB; inline base64 remains limited to 25 MiB of encoded data. Both transports enforce at most 20 attachments and 50 MiB of decoded attachments per operation.
+Pass a JSON array in `attachments` for `sendMail`, `dryRunCompose`, `saveDraft`, `replyToMessage`, and `forwardMessage`, or in `addAttachments` for `updateDraft`. The stdio bridge reads file-path attachments on the host and sends inline base64 to Thunderbird. The bridge limit is **18 MiB per path attachment**. The extension's direct-HTTP path limit remains 50 MiB; inline base64 remains limited to 25 MiB of encoded data. Both transports enforce at most 20 attachments and 50 MiB of decoded attachments per operation.
 
 For `dryRunCompose`, the extension inspects path metadata and inline base64 shape without decoding or materializing attachments. The stdio bridge still reads path attachments to inline them first; a refused path is a tool error rather than a report blocker. Disabling a tool does not prevent this pre-existing bridge path inspection. Hardening the bridge to consult tool availability before inspecting paths is outside this change.
 

@@ -116,6 +116,7 @@ function loadComposeFormat(composeHtml) {
   assert.ok(escapeStart >= 0 && escapeEnd > escapeStart, "escapeHtml boundaries missing");
   vm.createContext(sandbox);
   vm.runInContext([
+    snippet("BOUNDED REFRESH HELPERS"), snippet("MESSAGE ID LOOKUP HELPERS"),
     source.slice(escapeStart, escapeEnd),
     snippet("MESSAGE TEXT CONVERSION"), snippet("COMPOSE HTML FRAGMENT"),
     snippet("COMPOSE SIGNATURE HELPERS"), snippet("COMPOSE FORMAT HELPER"),

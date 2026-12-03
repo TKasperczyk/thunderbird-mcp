@@ -43,6 +43,8 @@ function loadSaveDraft(identity, options = {}) {
 
   const sandbox = {
     Ci,
+    refreshTimer: () => ({ cancel() {} }),
+    getMessageReadAccessError: () => null,
     Cc: {
       "@mozilla.org/messengercompose/composeparams;1": { createInstance: () => params },
       "@mozilla.org/messengercompose/composefields;1": { createInstance: () => composeFields },
@@ -66,6 +68,7 @@ function loadSaveDraft(identity, options = {}) {
 
   vm.createContext(sandbox);
   vm.runInContext([
+    snippet("MESSAGE ID LOOKUP HELPERS"),
     snippet("DRAFT HELPERS"),
     snippet("SAVE DRAFT TOOL"),
     "this.saveDraft = saveDraft;",

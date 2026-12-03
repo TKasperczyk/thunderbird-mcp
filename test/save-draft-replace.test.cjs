@@ -5,16 +5,22 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { loadThunderbirdHeaderParser } = require("./helpers/thunderbird-header-parser.cjs");
 const { makeDirectSendPrefs, prefTypes } = require("./helpers/direct-send-prefs.cjs");
 const { SEND_LATER_NOW, SEND_LATER_READY, SEND_LATER_HEADER_PARSER, makeSendLaterClock } = require("./helpers/send-later.cjs");
 
 const source = fs.readFileSync(path.resolve(__dirname, "../extension/mcp_server/api.js"), "utf8");
 const DRAFTS_URI = "imap://user@example.test/Drafts";
+const OLD_ID = "old-draft-id";
+const NEW_ID = "new-draft@example.test";
+const OLD_KEY = 1;
+const NEW_KEY = 2;
 const OTHER_DRAFTS_URI = "imap://other@example.test/Drafts";
 const Ci = {
   nsIPrefBranch: prefTypes,
   nsIMsgCompType: { New: 0, Draft: 9 },
   nsIMsgCompDeliverMode: { Now: 0, SaveAsDraft: 4 },
+  nsMsgMessageFlags: { Expunged: 8, IMAPDeleted: 0x200000 },
   nsMsgFolderFlags: { Drafts: 0x400 },
   nsITimer: { TYPE_ONE_SHOT: 0 },
 };
@@ -30,23 +36,48 @@ function snippet(name) {
 
 function loadDraftTools(options = {}) {
   const clock = makeSendLaterClock();
-  const calls = { finds: [], accessible: [], flags: [], sends: [], attachments: [], bodies: [], timerCancels: 0 };
+  const calls = {
+    finds: [], accessible: [], flags: [], sends: [], attachments: [], bodies: [],
+    timerCancels: 0, queueTimers: [], deletes: [], views: [], refreshes: [], reads: [],
+  };
   const folder = options.folder || {
     URI: DRAFTS_URI,
+    server: { type: options.serverType || "none" },
+    getUriForMsg: hdr => `mailbox-message://drafts#${hdr.messageKey}`,
     getFlag(flag) { calls.flags.push(flag); return options.draftsFlag !== false; },
   };
   const hdr = {
-    messageId: "old-draft-id", subject: "Old subject", recipients: "old@example.test",
+    messageId: OLD_ID, messageKey: OLD_KEY, subject: "Old subject", recipients: "old@example.test",
     folder: Object.hasOwn(options, "headerFolder") ? options.headerFolder : folder,
   };
+  const loc = { folderPath: folder.URI, key: OLD_KEY, id: OLD_ID };
+  const rows = new Map([[OLD_KEY, hdr]]);
+  const successor = { messageId: NEW_ID, messageKey: NEW_KEY, folder, ...options.successor };
+  folder.msgDatabase = {
+    getMsgHdrForMessageID: id => options.indexSuccessor && id === NEW_ID
+      ? successor : [...rows.values()].find(row => row.messageId === id),
+    containsKey: key => rows.has(key),
+    getMsgHdrForKey: key => rows.get(key),
+  };
+  folder.deleteMessages = (headers, ...args) => {
+    calls.deletes.push([Array.from(headers), ...args]);
+    if (options.deleteError) throw options.deleteError;
+    if (!options.keepOld) rows.delete(headers[0].messageKey);
+  };
+  const { headerParser, mimeConverter } = loadThunderbirdHeaderParser();
   const identity = Object.hasOwn(options, "identity") ? options.identity : {
     key: "identity-1", email: "sender@example.test", fullName: "Sender", draftFolder: DRAFTS_URI,
   };
   const destination = options.destination || folder;
   const sandbox = {
     Ci,
-    Date: clock.Date,
-    Services: { prefs: makeDirectSendPrefs(options.prefs) },
+    Date: clock.Date, TextDecoder, atob, btoa,
+    Services: {
+      prefs: makeDirectSendPrefs(options.prefs),
+      wm: { getEnumerator: () => options.composeWindows || [] },
+    },
+    MESSAGE_READ_TIMEOUT_MS: 120000,
+    VIEW_READBACK_TIMEOUT_MS: 5000,
     isSkipReviewBlocked: () => options.blocked === true,
     isToolEnabled: name => !(options.disabledTools || []).includes(name),
     __tbMcpSendLaterInfo: Object.hasOwn(options, "info") ? options.info : SEND_LATER_READY,
@@ -54,7 +85,12 @@ function loadDraftTools(options = {}) {
     ChromeUtils: { generateQI: () => () => {} },
     MailServices: {
       accounts: { accounts: [{ key: "account-1", identities: [identity] }] },
-      headerParser: options.headerParser || SEND_LATER_HEADER_PARSER,
+      mimeConverter,
+      headerParser: options.headerParser || {
+        ...SEND_LATER_HEADER_PARSER,
+        parseEncodedHeaderW: headerParser.parseEncodedHeaderW.bind(headerParser),
+        makeMimeHeader: headerParser.makeMimeHeader.bind(headerParser),
+      },
     },
     console,
     Cc: {
@@ -74,16 +110,56 @@ function loadDraftTools(options = {}) {
             throw Object.assign(new Error("Not enough arguments"), { result: 0x80570001 });
           }
           const listener = args[args.length === 16 ? 12 : 14];
-          listener.onStopCopy(0);
+          args[3].messageId = options.noMessageId ? "" : `<${successor.messageId}>`;
+          const complete = () => {
+            if (!options.noSuccessor) rows.set(successor.messageKey, successor);
+            options.onCopy?.(rows);
+            listener.onStopCopy(options.copyStatus ?? 0);
+          };
+          return options.copyPending ? options.copyPending.then(complete) : complete();
         },
       }) },
     },
-    getMessageReadAccessError: () => null,
+    refreshTimer(ms, callback) {
+      const timer = { callback, cancelled: false, cancel() { this.cancelled = true; } };
+      if (ms === 30000) calls.queueTimers.push(timer);
+      else queueMicrotask(() => { clock.now += ms; callback(); });
+      return timer;
+    },
+    isLocalMessageStore: candidate => candidate.server?.type === "none",
+    isFolderAccessible: () => !options.accountDenied,
+    waitForFolderRefresh(_folder, timeoutMs) {
+      calls.refreshes.push(timeoutMs);
+      options.onRefresh?.(rows, successor);
+      return Promise.resolve({ status: "loaded" });
+    },
+    readLocatedMessage(location) {
+      if (options.accountDenied) return { error: "Account access denied" };
+      const msgHdr = rows.get(location.key);
+      return msgHdr?.messageId === location.id ? { msgHdr, folder, location } : { error: "Message not found at original key" };
+    },
+    async closeViewsShowingMessages(targets) {
+      calls.views.push(Array.from(targets));
+      options.onClose?.(rows);
+      return { attempted: [], closed: [], stillOpen: [] };
+    },
+    reportClosedMessageViews() {},
+    getLiveMessageHeader: (db, key, id) => {
+      const row = db.getMsgHdrForKey(key);
+      return row?.messageId === id && !(row.flags & Ci.nsMsgMessageFlags.Expunged) ? row : null;
+    },
+    hasRecordedEncryption: () => options.recordedEncryption === true,
+    classifyRawMessageReadSafety: () => options.safety || "clear",
+    isSameStoredMessage: (a, b) => a === b,
+    findIdentity: value => value === identity.key || value === identity.email ? identity : null,
+    formatBodyHtml: text => `<p>${text}</p>`,
+    stripHtml: html => html.replace(/<[^>]*>/g, ""),
     findMessage(messageId, folderPath) {
       calls.finds.push({ messageId, folderPath });
       if (options.findThrows) throw options.findThrows;
       if (options.findError) return { error: options.findError };
-      const found = { msgHdr: hdr, folder };
+      const found = sandbox.readLocatedMessage(loc);
+      if (!found.msgHdr || messageId !== OLD_ID) return { error: "Draft not found" };
       return options.lookupPending ? options.lookupPending.then(() => found) : found;
     },
     getAccessibleFolder(uri) {
@@ -102,26 +178,40 @@ function loadDraftTools(options = {}) {
       calls.bodies.push({ body, selectedIdentity, useHtml, isHtml, includeSignature });
       return body || "";
     },
-    filePathsToAttachDescs(attachments) {
+    filePathsToAttachDescs(attachments, { dryRun = false } = {}) {
       calls.attachments.push(attachments);
       if (options.attachmentError) throw new Error(options.attachmentError);
-      return { descs: attachments || [], failed: [] };
+      return {
+        descs: dryRun ? attachments.map(a => typeof a === "string" ? { name: path.basename(a) } : a) : attachments || [],
+        failed: [],
+      };
     },
     descsToMsgAttachments: descs => descs,
   };
   vm.createContext(sandbox);
   vm.runInContext([
     snippet("TWO DIGIT PADDING"), snippet("DIRECT SEND ENCRYPTION GUARD"),
-    snippet("DRAFT HELPERS"), snippet("SAVE DRAFT TOOL"),
+    snippet("MESSAGE ID LOOKUP HELPERS"), snippet("INLINE ATTACHMENT BASE64 HELPERS"),
+    snippet("INLINE IMAGE CONTENT HELPERS"), snippet("RAW MIME PARSING HELPERS"), snippet("RAW MIME ATTACHMENT HELPERS"),
+    snippet("DRAFT HELPERS"), snippet("SAVE DRAFT TOOL"), snippet("UPDATE DRAFT TOOL"),
     snippet("DIRECT SEND HELPER"), snippet("TOOL CALL DISPATCH"),
+    'function decodeMimeHeaderValue(value) { return MailServices.mimeConverter.decodeMimeHeader(value); }',
+    'function encodeByteStringToBase64(value) { return btoa(value); }',
   ].join("\n"), sandbox);
+  sandbox.readCompleteRawMessage = msgHdr => {
+    calls.reads.push(msgHdr);
+    return options.rawPending || Promise.resolve(options.raw);
+  };
   return {
-    api: sandbox, calls, hdr, identity, clock,
+    api: sandbox, calls, hdr, identity, clock, rows,
     save(args = {}) {
       return sandbox.dispatchTool("saveDraft", {
         to: "new@example.test", subject: "New subject", body: "New body", isHtml: false,
-        replaceMessageId: "old-draft-id", replaceFolderPath: DRAFTS_URI, ...args,
+        replaceMessageId: OLD_ID, replaceFolderPath: DRAFTS_URI, ...args,
       });
+    },
+    update(args) {
+      return sandbox.dispatchTool("updateDraft", { messageId: OLD_ID, folderPath: DRAFTS_URI, ...args });
     },
   };
 }
@@ -134,13 +224,15 @@ function assertNoComposeSideEffects(calls) {
 
 describe("saveDraft replacement", () => {
   for (const legacy of [false, true]) {
-    it(`passes only an accessible identity Drafts header to send slot 8, legacy=${legacy}`, async () => {
+    it(`saves anew and removes the verified predecessor, legacy=${legacy}`, async () => {
       const { save, calls, hdr, identity } = loadDraftTools({ legacy });
       const result = await save({ from: "sender@example.test" });
       assert.equal(result.success, true);
       assert.equal(result.message, "Draft replaced");
+      assert.equal(result.replaceVerified, true);
+      assert.equal(result.messageId, NEW_ID);
       assert.equal(result.folderPath, DRAFTS_URI);
-      assert.deepEqual(calls.finds, [{ messageId: "old-draft-id", folderPath: DRAFTS_URI }]);
+      assert.deepEqual(calls.finds, [{ messageId: OLD_ID, folderPath: DRAFTS_URI }]);
       assert.deepEqual(calls.flags, [Ci.nsMsgFolderFlags.Drafts]);
       assert.ok(calls.accessible.includes(DRAFTS_URI));
       assert.equal(calls.from, "sender@example.test");
@@ -150,7 +242,9 @@ describe("saveDraft replacement", () => {
       assert.equal(args[1], identity);
       assert.equal(args[2], "account-1");
       assert.equal(args[6], Ci.nsIMsgCompDeliverMode.SaveAsDraft);
-      assert.equal(args[7], hdr);
+      assert.equal(args[7], null);
+      assert.deepEqual(calls.views, [[hdr]]);
+      assert.deepEqual(calls.deletes, [[[hdr], null, true, false, null, false]]);
       assert.equal(args[8], "text/plain");
       assert.equal(args[9], "New body");
       assert.equal(args.at(-1), Ci.nsIMsgCompType.Draft);
@@ -237,7 +331,7 @@ describe("saveDraft replacement", () => {
   for (const headerFolder of [undefined, { URI: "imap://user@example.test/Inbox", getFlag: () => true }]) {
     it(`rejects an actual message folder that is ${headerFolder ? "different from the lookup folder" : "missing"}`, async () => {
       const { save, calls } = loadDraftTools({ headerFolder });
-      assert.match((await save()).error, /message is not stored in the requested Drafts folder/);
+      assert.match((await save()).error, /no longer live in the requested Drafts folder/);
       assertNoComposeSideEffects(calls);
     });
   }
@@ -317,7 +411,8 @@ describe("replacing scheduled drafts", () => {
         assert.equal(result.success, true, result.error);
         const native = h.calls.sends.at(-1);
         assert.equal(native[6], Ci.nsIMsgCompDeliverMode.SaveAsDraft);
-        assert.equal(native[7], h.hdr, "replace the exact original, never append a second draft");
+        assert.equal(native[7], null);
+        assert.equal(result.replaceVerified, true);
         const fields = native[3];
         if (sendAt) {
           assert.equal(result.sendAt, new Date(newAt).toISOString());
@@ -342,6 +437,7 @@ describe("replacing scheduled drafts", () => {
       const options = { lookupPending: new Promise(resolve => { finishLookup = resolve; }) };
       const h = loadDraftTools(options);
       const pending = h.save({ sendAt: newAt });
+      await new Promise(setImmediate);
       assert.equal(h.calls.finds.length, 1, "replacement lookup has begun");
       Object.assign(options, change);
       finishLookup();
@@ -374,4 +470,223 @@ describe("replacing scheduled drafts", () => {
       assert.deepEqual([...h.hdr.headers], [[uuidHeader, SEND_LATER_READY.uuid], [atHeader, oldAt]]);
     });
   }
+});
+
+describe("draft replacement read-back", () => {
+  for (const options of [
+    { noSuccessor: true },
+    { noMessageId: true },
+    { successor: { messageId: OLD_ID } },
+    { successor: { messageKey: OLD_KEY }, noSuccessor: true, indexSuccessor: true },
+    { successor: { flags: Ci.nsMsgMessageFlags.Expunged } },
+    { successor: { flags: Ci.nsMsgMessageFlags.IMAPDeleted } },
+    { successor: { folder: { URI: OTHER_DRAFTS_URI } } },
+  ]) {
+    it(`preserves the predecessor after an ambiguous copy callback, ${JSON.stringify(options)}`, async () => {
+      const h = loadDraftTools(options);
+      const result = await h.save();
+      assert.equal(result.replaceVerified, false);
+      assert.match(result.warning, /distinct new draft.*previous draft was preserved/i);
+      assert.doesNotMatch(result.message, /Draft replaced/);
+      assert.equal(h.rows.get(OLD_KEY), h.hdr);
+      assert.deepEqual(h.calls.deletes, []);
+      assert.deepEqual(h.calls.views, []);
+    });
+  }
+
+  it("polls delayed IMAP storage and retries a refresh before removing the predecessor", async () => {
+    const options = { serverType: "imap", noSuccessor: true };
+    const h = loadDraftTools(options);
+    options.onRefresh = (rows, successor) => {
+      if (h.calls.refreshes.length === 2) rows.set(NEW_KEY, successor);
+    };
+    assert.equal((await h.save()).replaceVerified, true);
+    assert.equal(h.calls.refreshes.length, 2);
+    assert.equal(h.rows.has(OLD_KEY), false);
+  });
+
+  it("bounds IMAP verification and preserves the predecessor if the successor stays missing", async () => {
+    const h = loadDraftTools({ serverType: "imap", noSuccessor: true });
+    const result = await h.save();
+    assert.equal(result.replaceVerified, false);
+    assert.match(result.warning, /previous draft was preserved/);
+    assert.equal(h.clock.now - SEND_LATER_NOW, 15000);
+    assert.equal(h.calls.refreshes.length, 5);
+    assert.equal(h.rows.get(OLD_KEY), h.hdr);
+    assert.deepEqual(h.calls.deletes, []);
+  });
+
+  it("preserves the old draft if the new draft disappears while closing views", async () => {
+    const h = loadDraftTools({ onClose: rows => rows.delete(NEW_KEY) });
+    assert.equal((await h.save()).replaceVerified, false);
+    assert.equal(h.rows.get(OLD_KEY), h.hdr);
+    assert.deepEqual(h.calls.deletes, []);
+  });
+
+  it("does not delete a different header reusing the predecessor key", async () => {
+    const unrelated = { messageId: "unrelated", messageKey: OLD_KEY };
+    const h = loadDraftTools({ onClose: rows => rows.set(OLD_KEY, unrelated) });
+    const result = await h.save();
+    assert.equal(result.replaceVerified, false);
+    assert.match(result.warning, /original key/);
+    assert.deepEqual(h.calls.deletes, []);
+    assert.equal(h.rows.get(OLD_KEY), unrelated);
+  });
+
+  for (const options of [{ deleteError: new Error("Delete failed") }, { keepOld: true }]) {
+    it(`warns that both schedules may remain when removal ${options.keepOld ? "is unconfirmed" : "throws"}`, async () => {
+      const h = loadDraftTools(options);
+      const result = await h.save({ sendAt: "2027-02-01T12:00:00Z" });
+      assert.equal(result.replaceVerified, false);
+      assert.match(result.warning, /Both the old and new scheduled drafts may remain eligible to send/);
+      assert.equal(h.rows.get(OLD_KEY), h.hdr);
+      assert.ok(h.rows.get(NEW_KEY));
+    });
+  }
+
+  it("preserves the predecessor when save access is revoked during verification", async () => {
+    const options = {};
+    options.onClose = () => { options.disabledTools = ["saveDraft"]; };
+    const h = loadDraftTools(options);
+    const result = await h.save();
+    assert.equal(result.replaceVerified, false);
+    assert.match(result.warning, /'saveDraft' is disabled/);
+    assert.equal(h.rows.get(OLD_KEY), h.hdr);
+    assert.deepEqual(h.calls.deletes, []);
+  });
+});
+
+const RAW_HEADERS = [
+  "From: Sender <sender@example.test>",
+  "To: Jane <jane@example.test>",
+  "Cc: carol@example.test",
+  "Bcc: bcc@example.test",
+  "Subject: =?UTF-8?Q?Caf=C3=A9_plans?=",
+  "X-Identity-Key: identity-1",
+  "In-Reply-To: <parent@example.test>",
+  "References: <root@example.test>\r\n <parent@example.test>",
+  "MIME-Version: 1.0",
+];
+const CRLF = "\r\n";
+const makeRawDraft = (body = "Stored body", contentType = "text/plain", headers = []) =>
+  [...RAW_HEADERS, ...headers, `Content-Type: ${contentType}`, "", body, ""].join(CRLF);
+
+describe("updateDraft", () => {
+  it("updates the subject while preserving body, identity, recipients, threading and attachment bytes", async () => {
+    const html = "<pre>First line\nSecond line</pre>";
+    const attachment = { name: "notes.txt", contentType: "text/plain", base64: "bm90ZXM=" };
+    const parts = [
+      "--draft-boundary", "Content-Type: text/html", "", html,
+      "--draft-boundary", "Content-Type: text/plain", 'Content-Disposition: attachment; filename="notes.txt"',
+      "Content-Transfer-Encoding: base64", "", attachment.base64, "--draft-boundary--",
+    ];
+    const h = loadDraftTools({ raw: makeRawDraft(parts.join(CRLF), 'multipart/mixed; boundary="draft-boundary"') });
+    const result = await h.update({ subject: "New subject", cc: "" });
+    assert.equal(result.replaceVerified, true, result.error || result.warning);
+    assert.deepEqual(Array.from(result.changed), ["cc", "subject"]);
+    assert.deepEqual(Array.from(result.attachments), [attachment.name]);
+    const args = h.calls.sends[0];
+    const fields = args[3];
+    assert.match(fields.to, /jane@example.test/);
+    assert.equal(fields.cc, "");
+    assert.equal(fields.bcc, "bcc@example.test");
+    assert.equal(fields.subject, "New subject");
+    assert.equal(fields.headers.get("In-Reply-To"), "<parent@example.test>");
+    assert.equal(fields.references, "<root@example.test> <parent@example.test>");
+    assert.deepEqual(fields.attachments.map(item => ({ ...item })), [attachment]);
+    assert.equal(h.calls.from, h.identity.key);
+    assert.equal(args[8], "text/html");
+    assert.equal(args[9], html);
+    assert.equal(h.calls.bodies.length, 0);
+    assert.equal(h.calls.finds.length, 1);
+  });
+
+  it("allows an actually empty plain-text body and can add an attachment", async () => {
+    const h = loadDraftTools({ raw: makeRawDraft("") });
+    const attachment = { name: "new.txt", contentType: "text/plain", base64: "bmV3" };
+    const result = await h.update({ addAttachments: [attachment] });
+    assert.equal(result.replaceVerified, true, result.error || result.warning);
+    assert.equal(h.calls.sends[0][9], "");
+    assert.equal(h.calls.sends[0][3].subject, "Café plans");
+    assert.deepEqual(Array.from(result.attachments), [attachment.name]);
+  });
+
+  for (const [label, options, pattern] of [
+    ["unsupported MIME body", { raw: makeRawDraft("body", "text/calendar") }, /Could not extract a supported body/],
+    ["unextractable multipart", { raw: makeRawDraft("body", 'multipart/mixed; boundary="missing"') }, /Could not extract a supported body/],
+    ["unclear raw safety", { safety: "unknown" }, /protected or unverifiable/],
+    ["recorded encryption", { recordedEncryption: true }, /protected or unverifiable/],
+    ["Send Later state", { raw: makeRawDraft("", "text/plain", ["X-Send-Later-Uuid: test"]) }, /Send Later/],
+    ["OpenPGP state", { raw: makeRawDraft("", "text/plain", ["X-OpenPGP-Draft-Status: test"]) }, /protected/],
+    ["Enigmail state", { raw: makeRawDraft("", "text/plain", ["X-Enigmail-Draft-Status:"]) }, /protected/],
+    ["inline CID reference", { raw: makeRawDraft('<img src="cid:image@example.test">', "text/html") }, /inline images/],
+  ]) {
+    it(`refuses ${label} before saving`, async () => {
+      const h = loadDraftTools({ raw: makeRawDraft(), ...options });
+      assert.match((await h.update({ subject: "Change" })).error, pattern);
+      assertNoComposeSideEffects(h.calls);
+    });
+  }
+
+  it("refuses a matching open compose but permits another draft's compose", async () => {
+    const options = { raw: makeRawDraft() };
+    const h = loadDraftTools(options);
+    const compFields = { draftId: h.hdr.folder.getUriForMsg(h.hdr) + "?fetchCompleteMessage=true" };
+    options.composeWindows = [{ gMsgCompose: { compFields } }];
+    assert.match((await h.update({ subject: "Change" })).error, /open in a Thunderbird compose window/);
+    assertNoComposeSideEffects(h.calls);
+    compFields.draftId = "mailbox-message://other#1";
+    assert.equal((await h.update({ subject: "Change" })).replaceVerified, true);
+  });
+
+  for (const revoke of [{ disabledTools: ["saveDraft"] }, { disabledTools: ["updateDraft"] }, { accountDenied: true }]) {
+    it(`rechecks access after raw read, ${JSON.stringify(revoke)}`, async () => {
+      let finishRead;
+      const options = { rawPending: new Promise(resolve => { finishRead = resolve; }) };
+      const h = loadDraftTools(options);
+      const update = h.update({ subject: "Change" });
+      await new Promise(setImmediate);
+      assert.equal(h.calls.reads.length, 1);
+      Object.assign(options, revoke);
+      finishRead(makeRawDraft());
+      assert.match((await update).error, /disabled|access denied/);
+      assertNoComposeSideEffects(h.calls);
+    });
+  }
+});
+
+describe("draft write queue", () => {
+  it("queues a save behind the complete update operation, including the initial raw read", async () => {
+    let finishRead;
+    const h = loadDraftTools({ rawPending: new Promise(resolve => { finishRead = resolve; }) });
+    const update = h.update({ subject: "Update" });
+    const save = h.save({ subject: "Save", replaceMessageId: undefined });
+    await new Promise(setImmediate);
+    assert.equal(h.calls.reads.length, 1);
+    assert.equal(h.calls.sends.length, 0);
+
+    finishRead(makeRawDraft());
+    assert.equal((await update).replaceVerified, true);
+    assert.equal((await save).success, true);
+    assert.deepEqual(h.calls.sends.map(args => args[3].subject), ["Update", "Save"]);
+  });
+
+  it("fails an expired wait while blocked, skips it when released, and recovers after a rejection", async () => {
+    let finishRead;
+    const h = loadDraftTools({ rawPending: new Promise(resolve => { finishRead = resolve; }) });
+    const blocked = h.update({ subject: "Blocked" });
+    const expired = h.save({ subject: "Expired", replaceMessageId: undefined });
+    await new Promise(setImmediate);
+    h.calls.queueTimers[1].callback();
+    assert.match((await expired).error, /busy.*timed out in the queue/);
+    assert.equal(h.calls.sends.length, 0);
+
+    const rejected = h.api.enqueueDraftWrite(() => Promise.reject(new Error("task rejected")));
+    const next = h.save({ subject: "Next", replaceMessageId: undefined });
+    finishRead(makeRawDraft("body", "text/calendar"));
+    assert.match((await blocked).error, /Could not extract/);
+    assert.match((await rejected).error, /task rejected/);
+    assert.equal((await next).success, true);
+    assert.deepEqual(h.calls.sends.map(args => args[3].subject), ["Next"]);
+  });
 });
