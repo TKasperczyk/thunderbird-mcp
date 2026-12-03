@@ -19,6 +19,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 const { makeAllowedTempDir } = require('./helpers/fixture-dir.cjs');
+const { readBridgeConnectionConfig } = require('./helpers/bridge.cjs');
 
 const BRIDGE_PATH = path.resolve(__dirname, '..', 'mcp-bridge.cjs');
 let CONN_DIR;
@@ -41,11 +42,11 @@ afterEach(() => {
 /**
  * Helper: send a JSON-RPC message to the bridge and get the response.
  */
-function sendToBridge(message, { timeout = 10000 } = {}) {
+function sendToBridge(message, { timeout = 10000, env = BRIDGE_ENV } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [BRIDGE_PATH], {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: BRIDGE_ENV,
+      env,
     });
 
     let stdout = '';
@@ -86,6 +87,117 @@ function sendToBridge(message, { timeout = 10000 } = {}) {
     child.stdin.write(JSON.stringify(message) + '\n');
   });
 }
+
+describe('Configured Thunderbird host', () => {
+  it('requires an explicit nonempty connection-file pin even for a loopback host', () => {
+    const host = { THUNDERBIRD_MCP_HOST: ' 127.0.0.2 ' };
+    for (const connectionFile of [undefined, '', ' ']) {
+      assert.throws(() => readBridgeConnectionConfig({
+        ...host, THUNDERBIRD_MCP_CONNECTION_FILE: connectionFile,
+      }), /THUNDERBIRD_MCP_HOST.*THUNDERBIRD_MCP_CONNECTION_FILE/);
+    }
+    assert.deepEqual(readBridgeConnectionConfig({
+      ...host, THUNDERBIRD_MCP_CONNECTION_FILE: CONN_FILE,
+    }), { host: '127.0.0.2', connectionFile: CONN_FILE });
+    assert.equal(readBridgeConnectionConfig({ THUNDERBIRD_MCP_HOST: ' ' }).host, undefined);
+  });
+
+  it('dials a pinned loopback alias and reports Host rejection and connection refusal', async (t) => {
+    const host = '127.0.0.2';
+    const token = 'a'.repeat(64);
+    const id = 1;
+    const requests = [];
+    let status = 200;
+    const server = http.createServer((req, res) => {
+      requests.push(req.headers);
+      req.resume();
+      res.writeHead(status);
+      res.end(status === 200 ? JSON.stringify({ jsonrpc: '2.0', id, result: { tools: [] } }) : '<h1>Bad Request</h1>');
+    });
+    try {
+      await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, host, resolve);
+      });
+    } catch (error) {
+      if (error.code === 'EADDRNOTAVAIL') return t.skip('loopback alias unavailable');
+      throw error;
+    }
+    t.after(() => { if (server.listening) return new Promise(resolve => server.close(resolve)); });
+    const { port } = server.address();
+    writeTestConnectionInfo(port, token);
+    const message = { jsonrpc: '2.0', id, method: 'tools/list' };
+    const options = { env: { ...BRIDGE_ENV, THUNDERBIRD_MCP_HOST: host } };
+    assert.deepEqual((await sendToBridge(message, options)).result.tools, []);
+    assert.equal(requests[0].authorization, `Bearer ${token}`);
+    assert.equal(requests[0].host, `${host}:${port}`);
+    status = 400;
+    assert.match((await sendToBridge(message, options)).error.message, /rejected the request \(HTTP 400\).*THUNDERBIRD_MCP_HOST/);
+    await new Promise(resolve => server.close(resolve));
+    const refusal = (await sendToBridge(message, options)).error.message;
+    assert.match(refusal, /ECONNREFUSED/);
+    assert.doesNotMatch(refusal, /Listen on all interfaces/);
+  });
+});
+
+it('bypasses environment HTTP proxies for authenticated requests to loopback', async (t) => {
+  const token = 'a'.repeat(64);
+  const message = { jsonrpc: '2.0', id: 1, method: 'tools/list' };
+  const expected = { jsonrpc: message.jsonrpc, id: message.id, result: { tools: [] } };
+  const received = [];
+  const server = http.createServer((req, res) => {
+    received.push(req.headers.authorization);
+    req.resume();
+    res.end(JSON.stringify(expected));
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  writeTestConnectionInfo(server.address().port, token);
+  const proxy = 'http://127.0.0.1:1';
+  const env = {
+    ...BRIDGE_ENV, THUNDERBIRD_MCP_HOST: '',
+    NODE_USE_ENV_PROXY: '1', HTTP_PROXY: proxy, http_proxy: proxy, NO_PROXY: '', no_proxy: '',
+  };
+  assert.deepEqual(await sendToBridge(message, { env }), expected);
+  assert.deepEqual(received, [`Bearer ${token}`]);
+});
+
+it('dispatches saveMessage locally and only sends getMessage to the pinned endpoint', async (t) => {
+  const rawSource = 'Subject: local export\r\n\r\ncaf\xe9';
+  const token = 'b'.repeat(64);
+  const received = [];
+  const server = http.createServer(async (req, res) => {
+    let payload = '';
+    req.setEncoding('utf8');
+    for await (const chunk of req) payload += chunk;
+    const request = JSON.parse(payload);
+    received.push({ request, authorization: req.headers.authorization });
+    const content = [{ type: 'text', text: JSON.stringify({ rawSource, subject: 'Local export' }) }];
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { content } }));
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  writeTestConnectionInfo(server.address().port, token);
+  const saveRoot = path.join(CONN_DIR, 'saves');
+  fs.mkdirSync(saveRoot, { mode: 0o700 });
+  const destDir = path.join(saveRoot, 'messages');
+  const response = await sendToBridge({
+    jsonrpc: '2.0', id: 1, method: 'tools/call',
+    params: { name: 'saveMessage', arguments: { messageId: 'message', folderPath: 'f', destDir } },
+  }, { env: { ...BRIDGE_ENV, THUNDERBIRD_MCP_SAVE_ROOT: saveRoot } });
+  assert.equal(received.length, 1);
+  assert.equal(received[0].authorization, `Bearer ${token}`);
+  assert.equal(received[0].request.params.name, 'getMessage');
+  assert.equal(received[0].request.params.arguments.rawSource, true);
+  const saved = JSON.parse(response.result.content[0].text);
+  assert.deepEqual(fs.readFileSync(saved.emlPath), Buffer.from(rawSource, 'latin1'));
+});
 
 /**
  * Write a test connection.json file.

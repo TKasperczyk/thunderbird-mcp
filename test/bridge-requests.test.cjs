@@ -5,11 +5,14 @@ const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
+const { Agent } = require('node:http');
+const net = require('node:net');
 const path = require('node:path');
 const vm = require('node:vm');
 
 const bridgePath = path.resolve(__dirname, '../mcp-bridge.cjs');
 const source = fs.readFileSync(bridgePath, 'utf8');
+const PINNED_FILE = '/configured/connection.json';
 
 function snippet(name) {
   const start = source.indexOf(`// BEGIN ${name}`);
@@ -25,13 +28,18 @@ function loadRequests({ candidates = 1, profileRoots = [], inlineAttachmentPaths
   let candidateIndex = 0;
   const runtime = {
     Buffer,
+    URL,
+    net,
     setTimeout,
     process: { platform: process.platform },
     inlineAttachmentPaths,
     cachedCandidateList: Array.from({ length: candidates }, (_, index) => ({
       data: { port: 21000 + index, token: 'a'.repeat(64), profileRoots: profileRoots[index] },
     })),
-    THUNDERBIRD_HOSTS: ['127.0.0.1'],
+    LOOPBACK_HOST: '127.0.0.1',
+    HOST_ENV: 'THUNDERBIRD_MCP_HOST',
+    CONNECTION_FILE_ENV: 'THUNDERBIRD_MCP_CONNECTION_FILE',
+    ADDON_DISABLED_HINT: 'The add-on may be disabled in Thunderbird',
     CONNECTION_MAX_RETRIES: 0,
     CONNECTION_RETRY_DELAY_MS: 1000,
     readConnectionInfo: () => candidateIndex < candidates
@@ -45,6 +53,7 @@ function loadRequests({ candidates = 1, profileRoots = [], inlineAttachmentPaths
     buildConnectionDiscoveryErrorMessage: () => 'Connection discovery failed',
     sanitizeJson: (data) => data,
     http: {
+      Agent,
       request(options, onResponse) {
         const request = new EventEmitter();
         request.options = options;
@@ -119,6 +128,38 @@ const mailOperations = [
 ];
 
 describe('bridge request outcomes', () => {
+  it('refuses to discover connections when a host is configured without a pin', async () => {
+    const { runtime, requests } = loadRequests();
+    runtime.readConnectionInfo = () => assert.fail('Unexpected discovery');
+    await assert.rejects(runtime.forwardToThunderbird(toolCall('getMessage'), {
+      host: 'thunderbird.invalid', connectionFile: ' ',
+    }), /THUNDERBIRD_MCP_HOST requires a pinned THUNDERBIRD_MCP_CONNECTION_FILE/);
+    assert.equal(requests.length, 0);
+  });
+
+  it('names the host variable on DNS failures without retrying', async () => {
+    const { runtime, requests } = loadRequests();
+    const pending = runtime.forwardToThunderbird(toolCall('getMessage'), {
+      host: 'thunderbird.invalid', connectionFile: PINNED_FILE,
+    });
+    requests[0].emit('error', Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' }));
+    await assert.rejects(pending, /DNS lookup failed for THUNDERBIRD_MCP_HOST/);
+    assert.equal(requests.length, 1);
+  });
+
+  it('suggests Listen on all interfaces only for a refused non-loopback host', async () => {
+    for (const host of ['127.0.0.1', '::1', '0:0:0:0:0:0:0:1', 'localhost', 'thunderbird.invalid']) {
+      const { runtime, requests } = loadRequests();
+      const pending = runtime.forwardToThunderbird(toolCall('getMessage'), { host, connectionFile: PINNED_FILE });
+      requests[0].emit('error', Object.assign(new Error('ECONNREFUSED'), { code: 'ECONNREFUSED' }));
+      await assert.rejects(pending, error => {
+        assert.match(error.message, /ECONNREFUSED/);
+        assert.equal(error.message.includes('Listen on all interfaces'), host === 'thunderbird.invalid');
+        return true;
+      });
+    }
+  });
+
   it('preflights against verified profile metadata and preserves paths across candidate retries', async () => {
     const windows = process.platform === 'win32';
     const drive = windows ? 'D:' : '';

@@ -12,14 +12,98 @@ const {
   clearConnectionCache,
   ATTACHMENT_TOOL_FIELDS,
   discoverConnectionInfo,
+  handleMessage,
   inlineAttachmentPaths,
   isSensitiveFilePath,
   isValidAuthToken,
+  readBridgeConfig,
   readConnectionInfo,
 } = require('./helpers/bridge.cjs');
 const { makeAllowedTempDir } = require('./helpers/fixture-dir.cjs');
 const { loadToolSchema } = require('./helpers/tool-schema.cjs');
+const { loadPrivacyRuntime } = require('./helpers/privacy-access.cjs');
 const WINDOWS_TEMP_SUBDIR = path.join('AppData', 'Local', 'Temp');
+
+describe('inline-only attachments', () => {
+  const flag = 'THUNDERBIRD_MCP_INLINE_ATTACHMENTS_ONLY';
+  const inline = { name: 'file.txt', base64: 'QQ==' };
+  const image = { cid: 'logo', ...inline };
+  const rejectFs = new Proxy({}, { get: (_, key) => assert.fail(`Unexpected filesystem access: ${String(key)}`) });
+
+  it('accepts 1 and true, and warns about other nonempty values', () => {
+    const warnings = [];
+    for (const [value, expected] of [['1', true], ['true', true], ['', false], [undefined, false], ['TRUE', false], ['0', false]]) {
+      assert.equal(readBridgeConfig({ [flag]: value }, warning => warnings.push(warning)).inlineOnly, expected);
+    }
+    assert.equal(warnings.length, 2);
+    warnings.forEach(warning => assert.match(warning, new RegExp(flag)));
+  });
+
+  it('refuses paths for every registered field before touching the filesystem', async () => {
+    const filePath = '/tmp/thunderbird-mcp/message/file.txt';
+    for (const fields of ATTACHMENT_TOOL_FIELDS.values()) {
+      for (const field of fields) {
+        const entry = field === 'inlineImages' ? { cid: 'logo', path: filePath } : filePath;
+        const args = { [field]: [entry] };
+        await assert.rejects(inlineAttachmentPaths(args, { fields, fsImpl: rejectFs, inlineOnly: true }), new RegExp(flag));
+      }
+    }
+  });
+
+  it('treats null attachments as absent and lets the extension validate inline objects', async () => {
+    const fields = ['attachments', 'addAttachments', 'inlineImages'];
+    const options = { fields, fsImpl: rejectFs, inlineOnly: true };
+    const args = { attachments: null, addAttachments: null, inlineImages: [image] };
+    const expected = structuredClone(args);
+    await inlineAttachmentPaths(args, options);
+    assert.deepEqual(args, expected);
+    const attachments = [inline];
+    const inlineArgs = { attachments, addAttachments: attachments, inlineImages: [image] };
+    await inlineAttachmentPaths(inlineArgs, options);
+    assert.equal(inlineArgs.attachments, attachments);
+    assert.equal(inlineArgs.addAttachments[0], inline);
+    assert.equal(inlineArgs.inlineImages[0], image);
+    await assert.rejects(inlineAttachmentPaths({ inlineImages: null }, options), /inlineImages must be an array/);
+  });
+
+  it('filters the real tools/list without adding titles or rewriting other fields', async () => {
+    const runtime = loadPrivacyRuntime();
+    const raw = await runtime.http('tools/list');
+    const listRequest = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    assert.equal(await handleMessage(listRequest, undefined, async () => raw), raw);
+    const response = await handleMessage(listRequest, readBridgeConfig({ [flag]: 'true' }), async () => raw);
+    const titleCount = value => (JSON.stringify(value).match(/"title":/g) ?? []).length;
+    assert.equal(titleCount(response), titleCount(raw));
+    assert.deepEqual(response.result.tools.map(tool => tool.name), raw.result.tools.map(tool => tool.name));
+    for (const tool of response.result.tools) {
+      const original = raw.result.tools.find(item => item.name === tool.name);
+      assert.equal(tool.description, original.description);
+      const fields = ATTACHMENT_TOOL_FIELDS.get(tool.name);
+      if (!fields) {
+        assert.deepEqual(tool, original);
+        continue;
+      }
+      for (const field of fields) {
+        const schema = tool.inputSchema.properties[field];
+        const originalSchema = original.inputSchema.properties[field];
+        if (field === 'inlineImages') {
+          assert.deepEqual(schema.items.required, ['cid', 'base64']);
+          assert.ok(!Object.hasOwn(schema.items.properties, 'path'));
+          assert.ok(!Object.hasOwn(schema.items, 'oneOf'));
+        } else {
+          assert.deepEqual(schema.items, originalSchema.items.oneOf.find(branch => branch.type === 'object'));
+          assert.match(schema.description, /inline base64|inline objects/i);
+        }
+      }
+    }
+    const inlineImages = structuredClone(raw.result.tools.find(tool => tool.name === 'sendMail').inputSchema.properties.inlineImages);
+    inlineImages.items.additionalProperties = true;
+    const unexpected = { name: 'sendMail', inputSchema: { properties: { attachments: { type: 'string' }, inlineImages } } };
+    const unfamiliar = await handleMessage(listRequest,
+      readBridgeConfig({ [flag]: '1' }), async () => ({ result: { tools: [unexpected] } }));
+    assert.deepEqual(unfamiliar.result.tools, [unexpected]);
+  });
+});
 
 function makeTempRoot() {
   return makeAllowedTempDir('tb-mcp-bridge-');

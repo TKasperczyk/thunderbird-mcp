@@ -384,7 +384,7 @@ claude mcp add --transport http thunderbird "http://127.0.0.1:<port>/" --header 
 - A stable token can survive restarts, but does not make the port stable. On shared machines, use the stdio bridge with automatic discovery instead of a pinned port with a stable token.
 - Responses are plain JSON; there is no SSE stream and no `Mcp-Session-Id`, both optional in the Streamable HTTP spec.
 - Path attachments are then read by the extension itself, under the same attachment policy as the bridge, and inside the Snap/Flatpak sandbox where applicable (the bridge is what makes host paths work for sandboxed installs).
-- Keep this on localhost. For a client on another machine or container, prefer an SSH tunnel or a TLS proxy bound to loopback over "Listen on all interfaces": that mode is plain HTTP, so the token and mail content cross the network unencrypted.
+- For a client on another machine or container, see [Remote, container and WSL2 setups](#remote-container-and-wsl2-setups).
 
 ### Sandbox-aware connection discovery
 
@@ -417,6 +417,34 @@ Example override:
 ```
 
 That's it. Your AI can now access Thunderbird.
+
+### Remote, container and WSL2 setups
+
+1. **Shared network namespace, host networking, or SSH tunnel.** Start here and leave **Listen on all interfaces** off. Use the bridge's default loopback address. For an SSH tunnel, forward the port from Thunderbird's current `connection.json` to the same loopback port on the bridge machine.
+2. **Native Thunderbird with a containerized bridge.** Use host networking where available, or run the bridge in a namespace that can reach a tunnel. If connecting over the container network, enable **Listen on all interfaces** and set `THUNDERBIRD_MCP_HOST` to the reachable host address or name, such as `host.docker.internal` where Docker provides it.
+3. **Separate containers on a container network.** Enable **Listen on all interfaces** in Thunderbird MCP Options. Set `THUNDERBIRD_MCP_HOST` in the bridge to Thunderbird's resolvable service name or IP. Use a DNS name without underscores and omit the port. The bridge reads the port from the connection file.
+
+**Listen on all interfaces** binds IPv4 `0.0.0.0` only. Direct traffic to that listener uses plain HTTP, so anyone who can observe it can read the bearer token and mail content. Use a shared namespace or an SSH tunnel when possible.
+
+For split setups, pin `THUNDERBIRD_MCP_CONNECTION_FILE` to the bridge-visible absolute path of `connection.json`. An explicit pin is required whenever `THUNDERBIRD_MCP_HOST` is set. For containers, pre-create the `thunderbird-mcp` directory at Thunderbird's temp location with mode `0700` and mount it at the same path on both sides. Mount the directory so the bridge sees the file Thunderbird replaces on restart. Run both processes with the same uid and keep the file at `0600`. For a tunnel, keep a private copy of the connection file on the bridge side and refresh it when Thunderbird changes the port or token.
+
+**WSL2 with Thunderbird on Windows.** For a connection to the Windows host, enable **Listen on all interfaces** and set `THUNDERBIRD_MCP_HOST` explicitly to the reachable Windows IPv4 address or hostname. Copy the port and token into a private `0600` connection file on the WSL filesystem and pin that file. Refresh it if Thunderbird changes the port or token. WSL's `/etc/resolv.conf` can point at a DNS proxy rather than the Windows listener, so the bridge does not use it to pick a destination. The private WSL-side file preserves the Linux ownership and mode checks even when Windows mounts via `drvfs` do not expose equivalent permissions.
+
+For outgoing attachments supplied as paths, mount the files where the bridge can read them. `getMessage` and `getMessages` with `saveAttachments: true` write files on the machine running Thunderbird. Returned `filePath` values can be passed back to the bridge if it shares the export filesystem at those paths. Without a shared filesystem, use `getMessage` with `rawSource: true` to obtain the MIME source and decode its attachment parts. [Save a message on the bridge](#save-a-message-on-the-bridge) for a local `.eml` copy.
+
+Set `THUNDERBIRD_MCP_INLINE_ATTACHMENTS_ONLY=1` (or `true`) for a bridge that accepts only inline base64 attachments and images. This also applies to `updateDraft`, `dryRunCompose`, and paths exported by Thunderbird. Keep files small. The 32 MiB JSON request cap leaves about 24 MiB raw combined before body and JSON overhead, with the usual per-part limits.
+
+Keep any HTTP adapter in front of the bridge inaccessible to untrusted callers. The bridge adds Thunderbird's bearer token to every forwarded request.
+
+### Save a message on the bridge
+
+To enable `saveMessage`, create a private directory dedicated to exports, separate from your home directory and code checkouts. Set `THUNDERBIRD_MCP_SAVE_ROOT` to its absolute path in the environment of `node /absolute/path/to/mcp-bridge.cjs`. Pass an absolute local `destDir` inside that root. The bridge creates missing subdirectories after the message passes its checks and reports skipped attachments and any partial result. Without an explicit `overwrite: true`, an existing `.eml` is preserved and attachment name collisions receive suffixes.
+
+The bridge saves an `.eml` by default. It checks the outer multipart boundary and reads the saved file back. Single-part messages report `emlCompleteness: "unverifiable"`. `saveMessage` follows Thunderbird's **Allow MCP clients to read encrypted messages** setting and refuses any message Thunderbird reports as withheld.
+
+Add `saveAttachments: true` to save loose attachments too. This requires a filesystem shared with Thunderbird at its attachment export paths. The bridge recognizes its own `<tmpdir>/thunderbird-mcp` and the supported Snap and Flatpak Thunderbird export roots. `THUNDERBIRD_MCP_CONNECTION_FILE` only pins connection discovery.
+
+`saveMessage` is available through the stdio bridge. Direct HTTP clients and the Options page tool list do not include it. Disabling `getMessage` in Thunderbird also blocks `saveMessage`.
 
 ---
 
@@ -457,7 +485,7 @@ Reply and forward review windows follow Thunderbird's normal behavior when quoti
 | Problem | Fix |
 |---------|-----|
 | Extension not loading | Check Tools > Add-ons and Themes. Errors: Tools > Developer Tools > Error Console |
-| Connection refused | Make sure Thunderbird is running and the extension is enabled |
+| Connection refused | Make sure Thunderbird is running and the extension is enabled. If dialing a separate host directly, check `THUNDERBIRD_MCP_HOST`, the pinned `THUNDERBIRD_MCP_CONNECTION_FILE`, and **Listen on all interfaces**. |
 | Bridge can't find `connection.json` | Set `THUNDERBIRD_MCP_CONNECTION_FILE` explicitly if your environment uses a non-standard temp/runtime path |
 | Server uses a port other than 8765 | Check Options or read `port` from `connection.json`; update direct HTTP clients to that port. The stdio bridge discovers it automatically. |
 | AnkiConnect and Thunderbird MCP conflict | AnkiConnect also defaults to `127.0.0.1:8765`. Start Anki/AnkiConnect before Thunderbird so MCP can choose another port, then use the recorded MCP port or the stdio bridge. |

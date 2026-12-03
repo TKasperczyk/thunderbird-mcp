@@ -2842,7 +2842,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
           properties: {
             messageId: { type: "string", description: "The message ID (from searchMessages results)" },
             folderPath: { type: "string", description: "The folder URI path (from searchMessages results)" },
-            saveAttachments: { type: "boolean", description: "If true, save attachments to <OS temp dir>/thunderbird-mcp/<messageId>/ and include filePath in response (default: false)" },
+            saveAttachments: { type: "boolean", description: "If true, save attachments on the machine running Thunderbird at <OS temp dir>/thunderbird-mcp/<messageId>/ and include filePath in the response (default: false)" },
             includeInlineImages: { type: "boolean", description: "If true, append supported inline email images as MCP image content blocks after the text result (default: false; max 1 MiB base64 per image and 4 MiB total). Images referenced by the rendered body are attempted first in document order, followed by remaining inline images in MIME order. Ignored when rawSource is true." },
             bodyFormat: { type: "string", enum: ["markdown", "text", "html"], description: "Body output format: 'markdown' (default; HTML conversion allows only http/https/mailto links and replaces images with alt text; plain-text bodies only escape image openers, preserving other Markdown/HTML), 'text' (plain text), 'html' (unchanged, untrusted HTML). HTML input over 2 MiB is truncated before markdown/text conversion, with a notice." },
             rawSource: { type: "boolean", description: "If true, return untrusted raw RFC 2822 message source (all headers + MIME parts). Useful for extracting calendar invites, S/MIME data, or debugging. Other fields (body, attachments) are omitted when this is set. IMAP messages without a complete offline copy are fetched from the server." },
@@ -2873,7 +2873,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 additionalProperties: false,
               },
             },
-            saveAttachments: { type: "boolean", description: "If true, save attachments for each message and include filePath in attachment metadata (default: false)" },
+            saveAttachments: { type: "boolean", description: "If true, save attachments for each message on the machine running Thunderbird and include filePath in attachment metadata (default: false)" },
             bodyFormat: { type: "string", enum: ["markdown", "text", "html"], description: "Body output format shared by all messages: 'markdown' (default; HTML conversion allows only http/https/mailto links and replaces images with alt text; plain-text bodies only escape image openers, preserving other Markdown/HTML), 'text', or 'html' (unchanged, untrusted HTML). HTML input over 2 MiB is truncated before markdown/text conversion, with a notice." },
             rawSource: { type: "boolean", description: "If true, return untrusted raw RFC 2822 source for each message instead of parsed body fields. Encrypted content is withheld unless allowed in extension options." },
           },
@@ -17922,7 +17922,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             console.log(`Thunderbird MCP server listening on port ${boundPort}`);
             console.log(`Connection info written to ${connFilePath}`);
             if (listenAll) {
-              console.error(`thunderbird-mcp: WARNING - server is listening on all interfaces (0.0.0.0/[::]). This exposes the MCP server to your local network. Only enable on trusted networks.`);
+              console.error(`thunderbird-mcp: WARNING - server is listening on all interfaces (0.0.0.0). This exposes the MCP server to your local network. Only enable on trusted networks.`);
             }
             // Publish running state only after startup has fully succeeded.
             globalThis.__tbMcpAppliedStableToken = stableAuthToken;
