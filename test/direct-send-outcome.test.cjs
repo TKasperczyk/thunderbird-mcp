@@ -10,6 +10,7 @@ const { makeDirectSendPrefs, prefTypes, clearOriginalRawFixture } = require("./h
 const source = fs.readFileSync(path.resolve(__dirname, "../extension/mcp_server/api.js"), "utf8");
 const modes = { Now: 0, Later: 1, SaveAsDraft: 4 };
 const failure = 0x80004005;
+const NSMSGKEY_NONE = 0xffffffff;
 
 // Searched test/ for DIRECT SEND HELPER, listener mocks and disposition tests.
 // save-draft-replace supplies the marker+VM pattern; no shared send harness exists.
@@ -76,6 +77,7 @@ function loadSend(options = {}) {
   };
   const sandbox = {
     ...clearOriginalRawFixture,
+    NSMSGKEY_NONE,
     Ci: {
       nsIPrefBranch: prefTypes,
       nsIMsgCompDeliverMode: modes, nsITimer: { TYPE_ONE_SHOT: 0 },
@@ -269,6 +271,17 @@ describe("direct send SMTP completion", () => {
 });
 
 describe("draft and queued completion", () => {
+  it("returns a valid copy key and ignores zero and nsMsgKey_None callbacks", async () => {
+    const h = loadSend();
+    const pending = h.start("direct", modes.SaveAsDraft);
+    const copiedKey = 12;
+    h.state.listener.setMessageKey(copiedKey);
+    h.state.listener.setMessageKey(0);
+    h.state.listener.setMessageKey(NSMSGKEY_NONE);
+    h.state.listener.onStopCopy(0);
+    assert.equal((await pending).copiedKey, copiedKey);
+  });
+
   for (const status of [0, failure]) {
     it(`waits for draft copy after successful creation, copy status ${status}`, async () => {
       const h = loadSend();

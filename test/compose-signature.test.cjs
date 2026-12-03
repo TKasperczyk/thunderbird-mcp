@@ -119,6 +119,7 @@ function loadComposeTools(identity = { htmlSigText: "Team signature" }, options 
     descsToMsgAttachments: () => [],
     getAccessibleFolder: () => ({ folder }),
     findMessage: () => ({ folder, msgHdr: { folder } }),
+    readOuterHeaders: () => ({}),
     isToolEnabled: () => true,
     isSkipReviewBlocked: () => options.blocked === true,
     sendMessageDirectly: async (fields, _identity, _descs, _uri, compType, deliverMode) => {
