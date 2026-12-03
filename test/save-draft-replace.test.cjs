@@ -49,6 +49,7 @@ function loadDraftTools(options = {}) {
   const folder = options.folder || {
     URI: DRAFTS_URI,
     server: { type: options.serverType || "none" },
+    updateFolder() { assert.fail("draft visibility must use waitForFolderRefresh"); },
     getUriForMsg: hdr => `mailbox-message://drafts#${hdr.messageKey}`,
     getFlag(flag) { calls.flags.push(flag); return options.draftsFlag !== false; },
   };
@@ -424,29 +425,50 @@ describe("saveDraft replacement", () => {
 });
 
 describe("new draft visibility", () => {
-  const delayedImap = { serverType: "imap", noSuccessor: true };
+  const imapFolder = { serverType: "imap" };
+  const delayedImap = { ...imapFolder, noSuccessor: true };
   const refreshAttemptMs = 3000;
 
-  it("refreshes IMAP Drafts when the copy callback precedes indexing", async () => {
-    const h = loadDraftTools({
-      ...delayedImap,
-      onRefresh: (rows, successor) => rows.set(NEW_KEY, successor),
+  for (const [label, prepare] of [
+    ["the copy callback precedes indexing"],
+    ["the first copy creates Drafts", options => {
+      options.accessError = "Folder not found";
+      options.onCopy = () => { delete options.accessError; };
+    }],
+    ["Drafts has no open database before the first copy", (_options, h) => {
+      const { folder } = h.hdr;
+      const db = folder.msgDatabase;
+      Object.defineProperty(folder, "msgDatabase", {
+        get() {
+          if (!h.calls.refreshes.length) throw new Error("Drafts database is unopened");
+          return db;
+        },
+      });
+    }],
+  ]) {
+    it(`refreshes IMAP Drafts when ${label}`, async () => {
+      const options = { ...delayedImap, onRefresh: (rows, successor) => rows.set(NEW_KEY, successor) };
+      const h = loadDraftTools(options);
+      h.rows.clear();
+      prepare?.(options, h);
+      const result = await h.save(PLAIN_DRAFT);
+      assert.equal(result.success, true, result.error);
+      assert.equal(result.messageId, NEW_ID);
+      assert.equal(result.folderPath, DRAFTS_URI);
+      assert.deepEqual(h.calls.refreshes, [refreshAttemptMs]);
+      assert.equal(h.hdr.folder.msgDatabase.getMsgHdrForMessageID(result.messageId)?.messageKey, NEW_KEY);
+      assert.equal(result.saveVerified, undefined);
     });
-    const result = await h.save(PLAIN_DRAFT);
-    assert.equal(result.success, true, result.error);
-    assert.equal(result.messageId, NEW_ID);
-    assert.equal(result.folderPath, DRAFTS_URI);
-    assert.deepEqual(h.calls.refreshes, [refreshAttemptMs]);
-    assert.equal(h.hdr.folder.msgDatabase.getMsgHdrForMessageID(result.messageId)?.messageKey, NEW_KEY);
-  });
+  }
 
   for (const [label, options] of [
-    ["already indexed", { serverType: "imap" }],
-    ["local", { noSuccessor: true }],
-    ["offline", { ...delayedImap, offline: true }],
-    ["missing key snapshot", { ...delayedImap, snapshot: () => null }],
+    ["the draft is already indexed", imapFolder],
+    ["the draft is already indexed without a key snapshot", { ...imapFolder, snapshot: () => null }],
+    ["Drafts is local", { noSuccessor: true }],
+    ["Thunderbird is offline", { ...delayedImap, offline: true }],
+    ["Drafts has no updateFolder method", { ...delayedImap, folder: { URI: DRAFTS_URI, server: { type: imapFolder.serverType } } }],
   ]) {
-    it(`returns immediately without refreshing when Drafts is ${label}`, async () => {
+    it(`returns immediately without refreshing when ${label}`, async () => {
       const h = loadDraftTools(options);
       const result = await h.save(PLAIN_DRAFT);
       assert.equal(result.success, true, result.error);
@@ -465,6 +487,17 @@ describe("new draft visibility", () => {
     assert.deepEqual(h.calls.refreshes, [refreshAttemptMs, refreshAttemptMs]);
     assert.equal(h.clock.now - SEND_LATER_NOW, refreshAttemptMs * 2);
     assert.equal(h.rows.has(NEW_KEY), false);
+  });
+
+  it("omits the Drafts path if account access changes during the visibility wait", async () => {
+    const options = { ...delayedImap };
+    options.onRefresh = () => { options.accountDenied = true; };
+    const h = loadDraftTools(options);
+    const result = await h.save(PLAIN_DRAFT);
+    assert.equal(result.success, true, result.error);
+    assert.equal(result.messageId, NEW_ID);
+    assert.equal(result.folderPath, undefined);
+    assert.deepEqual(h.calls.refreshes, [refreshAttemptMs]);
   });
 });
 

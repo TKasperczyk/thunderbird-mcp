@@ -14485,8 +14485,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     scheduleWarning = "The previous scheduled draft may remain eligible to send.";
                   }
                 }
-                const waitForVisibility = intendedDrafts && !draft && !scheduled && !isLocalMessageStore(intendedDrafts);
-                const preSaveKeys = intendedDrafts && (draft || scheduled || waitForVisibility)
+                const preSaveKeys = intendedDrafts && (draft || scheduled || !isLocalMessageStore(intendedDrafts))
                   ? snapshotDraftKeys(intendedDrafts) : null;
                 const { copiedKey, ...result } = await sendMessageDirectly(
                   composeFields,
@@ -14504,6 +14503,14 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   return result;
                 }
 
+                // Thunderbird can create Drafts and populate this preference during the save.
+                const folderPath = getIdentityDraftFolderURI(msgComposeParams.identity);
+                let postSaveDrafts;
+                try {
+                  const opened = folderPath && getAccessibleFolder(folderPath);
+                  if (opened && !opened.error) postSaveDrafts = opened.folder;
+                } catch { /* Best-effort destination lookup. */ }
+
                 const messageId = normalizeHeaderMessageId(composeFields.messageId);
                 if (messageId) result.messageId = messageId;
                 const proof = { messageId, preSaveKeys, copiedKey, predecessor: draft?.location };
@@ -14516,11 +14523,22 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   if (!result.saveVerified) {
                     result.warning = "Could not verify the new scheduled draft in the intended Drafts folder. Check Drafts and Send Later before retrying.";
                   }
-                } else if (waitForVisibility && messageId && !Services.io.offline) {
-                  // IMAP can confirm the copy before the folder DB exposes it.
-                  // Give the index a chance to catch up with the confirmed save.
-                  await waitForNewDraft(intendedDrafts,
-                    Math.min(verificationDeadline, Date.now() + DRAFT_REFRESH_ATTEMPT_MS * 2), proof);
+                } else if (messageId) {
+                  const visibilityFolder = intendedDrafts || postSaveDrafts;
+                  try {
+                    if (typeof visibilityFolder?.updateFolder === "function" &&
+                        !isLocalMessageStore(visibilityFolder) && !Services.io.offline) {
+                      // The first IMAP save can finish before Drafts has a usable database.
+                      const probe = () => {
+                        if (preSaveKeys) return hasDistinctStoredDraft(visibilityFolder, proof);
+                        try {
+                          return isLiveDraftHeader(lookupHeaderInDatabase(visibilityFolder.msgDatabase, messageId), visibilityFolder);
+                        } catch { return false; }
+                      };
+                      await waitForDraftFolderState(visibilityFolder,
+                        Math.min(verificationDeadline, Date.now() + DRAFT_REFRESH_ATTEMPT_MS * 2), probe, { waitForLocal: false });
+                    }
+                  } catch { /* The copy already succeeded. */ }
                 }
 
                 result.message = result.replaceVerified ? "Draft replaced"
@@ -14530,10 +14548,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   result.sendAt = scheduled.date.toISOString();
                 }
 
-                // Thunderbird can populate this preference during the save.
-                const folderPath = getIdentityDraftFolderURI(msgComposeParams.identity);
+                // Account access can change while waiting for the folder index.
                 try {
-                  if (folderPath && !getAccessibleFolder(folderPath).error) result.folderPath = folderPath;
+                  if (postSaveDrafts && isFolderAccessible(postSaveDrafts)) result.folderPath = folderPath;
                 } catch { /* Best-effort destination reporting. */ }
                 return result;
               } catch (e) {

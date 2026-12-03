@@ -55,6 +55,7 @@ function loadSaveDraft(identity, options = {}) {
     materializeAttachmentDescs: descs => descs,
     filePathsToAttachDescs: () => ({ descs: [], failed: [] }),
     isLocalMessageStore: () => false,
+    isFolderAccessible: () => true,
     getAccessibleFolder(uri) {
       lookups.push(uri);
       return options.getAccessibleFolder
