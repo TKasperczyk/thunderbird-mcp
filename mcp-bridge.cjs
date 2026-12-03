@@ -595,10 +595,10 @@ function tryReadConnectionCandidate(candidate, context, { discovered = false, ch
     if (platform !== 'win32' && (!constants.O_NOFOLLOW || !constants.O_NONBLOCK)) {
       throw new Error('secure connection file open flags unavailable');
     }
-    // Open once: no path-based read after checking ownership/type. NONBLOCK
-    // lets fstat reject a FIFO without waiting for a writer to connect.
-    fd = fsImpl.openSync(candidate.path,
-      constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0));
+    // Read only from this descriptor. NONBLOCK lets fstat reject a FIFO
+    // without waiting for a writer to connect.
+    const flags = constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0);
+    fd = fsImpl.openSync(candidate.path, flags);
     const stat = fsImpl.fstatSync(fd);
     if (!stat.isFile()) throw new Error('connection file is not a regular file');
     if (platform !== 'win32') {
@@ -615,7 +615,18 @@ function tryReadConnectionCandidate(candidate, context, { discovered = false, ch
     if (confineWindows) {
       // The opened file must still be the confined one, not a redirected path.
       const realPath = resolveConfinedWindowsConnectionFile(candidate.path, context);
-      if (!sameFile(fsImpl.statSync(realPath), stat)) {
+      let identityStat = fsImpl.statSync(realPath);
+      const pathIno = identityStat.ino;
+      if (identityStat.dev === 0) {
+        // Node 24.0 on Windows can omit the volume serial from path stats.
+        const identityFd = fsImpl.openSync(realPath, flags);
+        try {
+          identityStat = fsImpl.fstatSync(identityFd);
+        } finally {
+          fsImpl.closeSync(identityFd);
+        }
+      }
+      if (identityStat.dev === 0 || pathIno !== stat.ino || !sameFile(identityStat, stat)) {
         throw new Error('connection file changed while being opened');
       }
     }
@@ -1006,7 +1017,48 @@ async function inspectAttachmentPath(filePath, context) {
 }
 
 function sameFile(left, right) {
-  return left.dev === right.dev && left.ino === right.ino;
+  return left.dev === right.dev && left.ino !== 0 && left.ino === right.ino;
+}
+
+async function openAttachment({ filePath, realPath }, { fsImpl }) {
+  const constants = fsImpl.constants || fs.constants;
+  try {
+    return await fsImpl.promises.open(realPath, constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0));
+  } catch (e) {
+    if (e?.code === 'ELOOP') {
+      throw new Error(`Attachment path is a symlink and is not allowed: ${filePath}`, { cause: e });
+    }
+    throw attachmentError('open', filePath, e);
+  }
+}
+
+async function statAttachmentHandle(handle, filePath) {
+  let stat;
+  try {
+    stat = await handle.stat();
+  } catch (e) {
+    throw attachmentError('fstat', filePath, e);
+  }
+  validateAttachmentStat(filePath, stat);
+  return stat;
+}
+
+async function statAttachmentForIdentity(fileInfo, context) {
+  const { filePath, stat } = fileInfo;
+  if (context.platform !== 'win32' || stat.dev !== 0) return stat;
+
+  // Capture the volume serial during preflight so the later read can verify
+  // both parts of the identity even when both path stats omit the serial.
+  const handle = await openAttachment(fileInfo, context);
+  try {
+    const identityStat = await statAttachmentHandle(handle, filePath);
+    if (identityStat.dev === 0 || stat.ino === 0 || stat.ino !== identityStat.ino || stat.size !== identityStat.size) {
+      throw new Error(`Attachment changed after validation: ${filePath}`);
+    }
+    return identityStat;
+  } finally {
+    await handle.close();
+  }
 }
 
 async function readFileHandleExactly(handle, filePath, size) {
@@ -1037,33 +1089,16 @@ async function readFileHandleExactly(handle, filePath, size) {
 // inode between policy validation and I/O.
 async function readAttachmentFromPath(fileInfo, context) {
   const { fsImpl, pathImpl, platform, procRoot, attachmentPolicy } = context;
-  const { filePath, stat: preflightStat } = fileInfo;
+  const { filePath, stat: preflightStat, identityStat } = fileInfo;
   const freshInfo = await inspectAttachmentPath(filePath, context);
   if (fileInfo.realPath !== freshInfo.realPath || !sameFile(preflightStat, freshInfo.stat) || preflightStat.size !== freshInfo.stat.size) {
     throw new Error(`Attachment changed after validation: ${filePath}`);
   }
 
-  const constants = fsImpl.constants || fs.constants;
-  const noFollow = constants.O_NOFOLLOW || 0;
-  let handle;
+  const handle = await openAttachment(freshInfo, context);
   try {
-    handle = await fsImpl.promises.open(freshInfo.realPath, constants.O_RDONLY | noFollow | (constants.O_NONBLOCK || 0));
-  } catch (e) {
-    if (e?.code === 'ELOOP') {
-      throw new Error(`Attachment path is a symlink and is not allowed: ${filePath}`, { cause: e });
-    }
-    throw attachmentError('open', filePath, e);
-  }
-
-  try {
-    let openedStat;
-    try {
-      openedStat = await handle.stat();
-    } catch (e) {
-      throw attachmentError('fstat', filePath, e);
-    }
-    validateAttachmentStat(filePath, openedStat);
-    if (!sameFile(freshInfo.stat, openedStat) || freshInfo.stat.size !== openedStat.size) {
+    const openedStat = await statAttachmentHandle(handle, filePath);
+    if (!sameFile(identityStat, openedStat) || freshInfo.stat.size !== openedStat.size) {
       throw new Error(`Attachment changed after validation: ${filePath}`);
     }
     if (platform === 'linux') {
@@ -1137,8 +1172,9 @@ async function inlineAttachmentPaths(args, options = {}) {
           `${MAX_TOTAL_ATTACHMENT_BYTES / 1024 / 1024} MB aggregate attachment limit`
         );
       }
+      const identityStat = await statAttachmentForIdentity(fileInfo, context);
       totalAttachmentBytes += fileInfo.stat.size;
-      fileInfoByIndex.set(index, fileInfo);
+      fileInfoByIndex.set(index, { ...fileInfo, identityStat });
     } catch (error) {
       refused.push(error.message);
     }

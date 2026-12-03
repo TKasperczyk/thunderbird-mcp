@@ -682,6 +682,74 @@ describe('Bridge attachment path policy', () => {
     ]);
   });
 
+  for (const {
+    label, platform = 'win32', pathDev = 0, freshDev = pathDev, openedDev = 1,
+    pathIno = 7, openedIno = pathIno, identityDev = 1, identityIno = pathIno,
+    expectedOpens = 1, accepted = false,
+  } of [
+    { label: 'accepts Windows path dev 0 with matching descriptor volume and inode', expectedOpens: 2, accepted: true },
+    { label: 'rejects Windows path dev 0 with matching inode on different descriptor volumes', expectedOpens: 2, openedDev: 2 },
+    { label: 'rejects Windows path dev 0 with a different opened inode', expectedOpens: 2, openedIno: 8 },
+    { label: 'rejects Windows path dev 0 if the identity descriptor inode differs from the path inode', identityIno: 8 },
+    { label: 'rejects Windows path dev 0 if the identity descriptor supplies no volume ID', identityDev: 0 },
+    { label: 'rejects Windows path dev changes between path stats', freshDev: 1 },
+    { label: 'rejects Windows mismatched nonzero device IDs', pathDev: 2 },
+    { label: 'rejects Windows dev 0 from the descriptor only', pathDev: 1, openedDev: 0 },
+    { label: 'rejects Windows inode 0 even when both stats agree', pathDev: 1, pathIno: 0, expectedOpens: 0 },
+    { label: 'rejects Linux path dev 0 with a matching opened inode', platform: 'linux' },
+    { label: 'rejects macOS path dev 0 with a matching opened inode', platform: 'darwin' },
+  ]) {
+    it(label, async () => {
+      const file = path.join(root, 'report.txt');
+      const contents = 'attachment contents';
+      fs.writeFileSync(file, contents);
+      const realPath = fs.realpathSync.native(file);
+      let pathStats = 0;
+      const opened = [];
+      const fsImpl = {
+        ...fs,
+        promises: {
+          ...fs.promises,
+          async lstat(filePath) {
+            const stat = await fs.promises.lstat(filePath);
+            return Object.assign(stat, { dev: pathStats++ === 0 ? pathDev : freshDev, ino: pathIno });
+          },
+          async open(filePath, flags) {
+            const isIdentity = platform === 'win32' && pathDev === 0 && opened.length === 0;
+            const entry = { filePath, stated: false, closed: false };
+            opened.push(entry);
+            const handle = await fs.promises.open(filePath, flags);
+            return {
+              fd: handle.fd,
+              async stat() {
+                entry.stated = true;
+                const stat = await handle.stat();
+                return Object.assign(stat, { dev: isIdentity ? identityDev : openedDev, ino: isIdentity ? identityIno : openedIno });
+              },
+              read(...args) {
+                assert.ok(accepted && !isIdentity, 'only a verified read descriptor may supply attachment bytes');
+                return handle.read(...args);
+              },
+              async close() {
+                await handle.close();
+                entry.closed = true;
+              },
+            };
+          },
+        },
+      };
+      const args = { attachments: [file] };
+      const result = inlineAttachmentPaths(args, { platform, fsImpl });
+      if (accepted) {
+        await result;
+        assert.equal(args.attachments[0].base64, Buffer.from(contents).toString('base64'));
+      } else {
+        await assert.rejects(result, /Attachment changed after validation/);
+      }
+      assert.deepEqual(opened, Array.from({ length: expectedOpens }, () => ({ filePath: realPath, stated: true, closed: true })));
+    });
+  }
+
   it('refuses hard-linked files at check time', async (t) => {
     const file = path.join(root, 'report.txt');
     const alias = path.join(root, 'alias.txt');
@@ -1454,12 +1522,15 @@ describe('Bridge discovery', () => {
     const content = Buffer.from(JSON.stringify({ port: 21000, token: 'a'.repeat(64), pid: 4242 }));
 
     // In-memory win32 filesystem; `resolve` stands in for the native resolver.
-    function makeWindowsDiscoveryOptions(resolve, { statIno = 7, env = {} } = {}) {
+    function makeWindowsDiscoveryOptions(resolve, { statIno = 7, statDev = 1, identityDev = 1, env = {} } = {}) {
       const opened = [];
+      const stated = [];
+      const closed = [];
+      const firstFd = 3;
       let position = 0;
       const realpathSync = () => assert.fail('the native resolver must be used');
       realpathSync.native = resolve;
-      const fileStat = ino => ({ isFile: () => true, size: content.length, dev: 1, ino, uid: 0, mode: 0o666 });
+      const fileStat = (ino, dev) => ({ isFile: () => true, size: content.length, dev, ino, uid: 0, mode: 0o666 });
       const options = makeTestOptions(root, {
         platform: 'win32',
         uid: null,
@@ -1470,18 +1541,23 @@ describe('Bridge discovery', () => {
         fsImpl: {
           constants: fs.constants,
           realpathSync,
-          openSync(filePath) { opened.push(filePath); position = 0; return 3; },
-          fstatSync: () => fileStat(7),
-          statSync: () => fileStat(statIno),
+          openSync(filePath) {
+            const fd = firstFd + opened.length;
+            opened.push(filePath);
+            return fd;
+          },
+          fstatSync(fd) { stated.push(fd); return fileStat(7, fd === firstFd ? 1 : identityDev); },
+          statSync: () => fileStat(statIno, statDev),
           readSync(fd, buffer, offset) {
+            assert.equal(fd, firstFd);
             const count = content.copy(buffer, offset, position);
             position += count;
             return count;
           },
-          closeSync() {},
+          closeSync(fd) { closed.push(fd); },
         },
       });
-      return { options, opened };
+      return { options, opened, stated, closed, firstFd };
     }
 
     function reasonFor(result) {
@@ -1529,6 +1605,24 @@ describe('Bridge discovery', () => {
       assert.equal(result.candidates.length, 0);
       assert.match(reasonFor(result), /changed while being opened/);
     });
+
+    for (const { label, accepted = false, ...overrides } of [
+      { label: 'accepts matching descriptor identities', accepted: true },
+      { label: 'refuses a different descriptor volume with the same inode', identityDev: 2 },
+      { label: 'refuses an identity descriptor without a volume ID', identityDev: 0 },
+      { label: 'refuses a different path inode even when the descriptor identities match', statIno: 8 },
+    ]) {
+      it(`${label} when Windows path stat reports dev 0`, () => {
+        const { options, opened, stated, closed, firstFd } = makeWindowsDiscoveryOptions(expandShortNames, { statDev: 0, ...overrides });
+        const result = discoverConnectionInfo(options);
+        assert.equal(result.candidates.length, accepted ? 1 : 0);
+        if (!accepted) assert.match(reasonFor(result), /changed while being opened/);
+        const identityFd = firstFd + 1;
+        assert.deepEqual(opened, [candidate, expandShortNames(candidate)]);
+        assert.deepEqual(stated, [firstFd, identityFd]);
+        assert.deepEqual(closed, [identityFd, firstFd]);
+      });
+    }
 
     for (const [code, reason] of [['ESRCH', /process is not running/], ['EPERM', /belongs to another user/]]) {
       it(`skips a confined file whose process check fails with ${code}`, () => {

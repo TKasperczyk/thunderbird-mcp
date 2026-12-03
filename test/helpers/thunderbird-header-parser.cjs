@@ -13,7 +13,7 @@ const VENDOR_DIR = path.resolve(__dirname, "../vendor/thunderbird/153.3.1esr");
 // Each script runs in its own module scope, with imports supplied as globals.
 function compileModule(filename, exports) {
   const source = fs.readFileSync(path.join(VENDOR_DIR, filename), "utf8")
-    .replace(/^import \{ (?:jsmime|MimeParser) \} from "resource:\/\/\/modules\/(?:jsmime|mimeParser)\.sys\.mjs";\n/gm, "")
+    .replace(/^import \{ (?:jsmime|MimeParser) \} from "resource:\/\/\/modules\/(?:jsmime|mimeParser)\.sys\.mjs";\r?\n/gm, "")
     .replace(/^export (?=(?:const|var|function) )/gm, "");
   return new vm.Script(`"use strict";\n${source}\n({ ${exports.join(", ")} });`, { filename });
 }
