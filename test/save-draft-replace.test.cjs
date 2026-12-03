@@ -78,11 +78,13 @@ function loadDraftTools(options = {}) {
         },
       }) },
     },
+    getMessageReadAccessError: () => null,
     findMessage(messageId, folderPath) {
       calls.finds.push({ messageId, folderPath });
       if (options.findThrows) throw options.findThrows;
       if (options.findError) return { error: options.findError };
-      return { msgHdr: hdr, folder };
+      const found = { msgHdr: hdr, folder };
+      return options.lookupPending ? options.lookupPending.then(() => found) : found;
     },
     getAccessibleFolder(uri) {
       calls.accessible.push(uri);
@@ -329,6 +331,23 @@ describe("replacing scheduled drafts", () => {
         assert.equal(h.hdr.headers.get(atHeader), oldAt, "never rewrite the old header in place");
       });
     }
+  }
+
+  for (const [label, change, error] of [
+    ["sendMail is disabled", { disabledTools: ["sendMail"] }, /requires the sendMail tool/],
+    ["Block skipReview is enabled", { blocked: true }, /blocks skipReview/],
+  ]) {
+    it(`refuses to schedule when ${label} during replacement lookup`, async () => {
+      let finishLookup;
+      const options = { lookupPending: new Promise(resolve => { finishLookup = resolve; }) };
+      const h = loadDraftTools(options);
+      const pending = h.save({ sendAt: newAt });
+      assert.equal(h.calls.finds.length, 1, "replacement lookup has begun");
+      Object.assign(options, change);
+      finishLookup();
+      assert.match((await pending).error, error);
+      assertNoComposeSideEffects(h.calls);
+    });
   }
 
   const refusals = [

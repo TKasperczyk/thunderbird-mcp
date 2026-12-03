@@ -11,13 +11,14 @@ const { makeImapFolder, makeMailSession } = require("./helpers/imap-folder.cjs")
 const { loadThunderbirdHeaderParser } = require("./helpers/thunderbird-header-parser.cjs");
 const recipientRowFixtures = require("./helpers/recipient-row-fixtures.cjs");
 
-const FOLDER_FLAGS = { Virtual: 0x20, ImapNoselect: 0x01000000 };
+const FOLDER_FLAGS = { Virtual: 0x20, Inbox: 0x1000, AllMail: 0x8000, ImapNoselect: 0x01000000 };
 const SYNC_WAIT_MS = 5000;
 const SEARCH_BUDGET_MS = 20000;
 const UPDATE_MS = 40;
 const VALIDATION_CHUNK_SIZE = 250;
 const HEADER_READ_MS = 1000;
 const EXPUNGED = 0x8;
+const OFFLINE = 0x80;
 const FAILURE = 0x80004005;
 const DECRYPTION_OKAY = 0x00020000;
 const CONFIRMED_REFRESH = { status: "loaded", updateConfirmed: true, joinedInFlight: false };
@@ -38,7 +39,7 @@ function constant(name) {
 }
 
 function makeFolder(name, { account = "account1", count = 0, messages, children = [], isServer = false, legacy = false } = {}) {
-  const stats = { refreshes: 0, databaseReads: 0, snapshots: 0, headerReads: 0, contentReads: 0, propertyReads: 0 };
+  const stats = { idLookups: 0, refreshes: 0, databaseReads: 0, snapshots: 0, headerReads: 0, contentReads: 0, propertyReads: 0 };
   const hooks = {};
   let generation = 0;
   const headers = new Map();
@@ -59,6 +60,15 @@ function makeFolder(name, { account = "account1", count = 0, messages, children 
       const openedGeneration = generation;
       const assertLive = () => assert.equal(openedGeneration, generation, "Stale database used after a yield");
       const database = {
+        getMsgHdrForMessageID(id) {
+          assertLive();
+          stats.idLookups++;
+          return hooks.direct ? hooks.direct(id) : Array.from(headers.values()).find(hdr => hdr.messageId === id);
+        },
+        getThreadContainingMsgHdr(hdr) {
+          assertLive();
+          return hooks.thread?.(hdr);
+        },
         listAllKeys() {
           assertLive();
           stats.snapshots++;
@@ -114,12 +124,16 @@ function makeHarness({ roots = [makeFolder("INBOX", { count: 3 })], onYield, glo
   const folders = new Map();
   function addFolder(folder) {
     folders.set(folder.URI, folder);
-    for (const child of folder.subFolders) addFolder(child);
+    for (const child of folder.subFolders) {
+      child.parent = folder;
+      addFolder(child);
+    }
   }
   roots.forEach(addFolder);
   const accounts = roots.map(root => ({ key: root.account, incomingServer: { type: "imap", rootFolder: root } }));
   for (const folder of folders.values()) folder.server = accounts.find(account => account.key === folder.account).incomingServer;
   const allowedAccounts = new Set(accounts.map(account => account.key));
+  const disabledTools = new Set();
   const session = makeMailSession();
   const { headerParser, mimeConverter } = loadThunderbirdHeaderParser();
   let notifyingFolder = false;
@@ -142,11 +156,12 @@ function makeHarness({ roots = [makeFolder("INBOX", { count: 3 })], onYield, glo
     }
   }
   const { runtime, clock, timers } = loadRefreshRuntime({
-    blocks: ["REFRESH FOLDER TOOL"],
+    blocks: ["REFRESH FOLDER TOOL", "MESSAGE HEADER LIMITS"],
     onMainThreadTurn() {
       for (const folder of folders.values()) folder.invalidateDatabase();
     },
     globals: {
+      isToolEnabled: name => !disabledTools.has(name),
       GlodaMsgSearcher,
       Services: {
         io: { offline },
@@ -166,7 +181,7 @@ function makeHarness({ roots = [makeFolder("INBOX", { count: 3 })], onYield, glo
           },
         },
       },
-      Ci: { nsMsgMessageFlags: { Expunged: EXPUNGED }, nsMsgFolderFlags: FOLDER_FLAGS,
+      Ci: { nsMsgMessageFlags: { Expunged: EXPUNGED, Offline: OFFLINE }, nsMsgFolderFlags: FOLDER_FLAGS,
         nsIFolderListener: { event: 0x80 }, nsIMsgImapMailFolder: "imap", nsIMsgMailNewsUrl: "mail-url" },
       NetUtil: { readInputStreamToString: (stream, count) => stream.read(count) },
       MailServices: {
@@ -178,7 +193,7 @@ function makeHarness({ roots = [makeFolder("INBOX", { count: 3 })], onYield, glo
       },
       isAccountAllowed: key => allowedAccounts.has(key),
       getAllowedAccountIds: () => allowedAccounts.size ? Array.from(allowedAccounts) : ["__denied__"],
-      buildTools: () => [{ name: "searchMessages", group: "messages" }],
+      buildTools: () => ["searchMessages", "searchByThread", "getUnsubscribeInfo"].map(name => ({ name, group: "messages" })),
     },
   });
   for (const folder of folders.values()) {
@@ -195,17 +210,23 @@ function makeHarness({ roots = [makeFolder("INBOX", { count: 3 })], onYield, glo
     ...["DEFAULT_MAX_RESULTS", "MAX_SEARCH_RESULTS_CAP", "SEARCH_YIELD_EVERY", "SEARCH_TIME_BUDGET_MS", "SEARCH_SYNC_TIMEOUT_MS", "PREF_ALLOW_ENCRYPTED_MESSAGES"].map(constant),
     snippet("// BEGIN PRIVACY PREFERENCE HELPERS", "// END PRIVACY PREFERENCE HELPERS"),
     snippet("// BEGIN RAW MIME PARSING HELPERS", "// END RAW MIME PARSING HELPERS"),
+    snippet("// BEGIN MESSAGE ID LOOKUP HELPERS", "// END MESSAGE ID LOOKUP HELPERS"),
+    snippet("// BEGIN RAW MIME ATTACHMENT HELPERS", "// END RAW MIME ATTACHMENT HELPERS"),
     snippet("// BEGIN PROTECTED SUBJECT HELPERS", "// END PROTECTED SUBJECT HELPERS"),
     source.slice(keywordStart, keywordEnd + 3),
     snippet("// BEGIN SEARCH RESULT HELPERS", "// END SEARCH RESULT HELPERS"),
     snippet("function isFolderAccessible(", "function toColumnarTable("),
     snippet("function getUserTags(", "// BEGIN OUTBOUND ATTACHMENT CONVERSION"),
+    snippet("function openFolder(", "// BEGIN MESSAGE SEARCH"),
     snippet("// BEGIN MESSAGE SEARCH", "// END MESSAGE SEARCH"),
+    snippet("// BEGIN MESSAGE HEADER READ TOOLS", "// END MESSAGE HEADER READ TOOLS"),
+    snippet("// BEGIN UNSUBSCRIBE HEADER PARSER", "// END UNSUBSCRIBE INFO TOOL"),
+    snippet("// BEGIN MAILBOX ADDRESS PATTERNS", "// END MAILBOX ADDRESS PATTERNS"),
     snippet("// BEGIN MCP TEXT SANITIZATION", "// END MCP TEXT SANITIZATION"),
     snippet("// BEGIN TOOL DISPATCH", "// END TOOL DISPATCH"),
   ].join("\n"), runtime);
   harness = {
-    folders, roots, allowedAccounts, timers, searchers, runtime, clock, ...session,
+    folders, roots, allowedAccounts, disabledTools, timers, searchers, runtime, clock, ...session,
     advance(milliseconds) { clock.elapse(milliseconds); },
     setAllowEncrypted(value) { allowEncrypted = value; },
     get yields() { return yields; },
@@ -1082,6 +1103,14 @@ describe("searchMessages cooperative count finalization", () => {
     assert.equal(folder.stats.snapshots, 0, "recheck only the collected candidate keys");
   });
 
+  it("refuses to publish a count when the tool is disabled during validation", async () => {
+    const folder = makeFolder("Inbox", { count: VALIDATION_CHUNK_SIZE + 1 });
+    const h = makeHarness({ roots: [folder], onYield: harness => harness.disabledTools.add("searchMessages") });
+    const result = await h.finishCount(collectedRows(folder));
+    assert.deepEqual(result, { error: "Tool 'searchMessages' is disabled in extension options" });
+    assert.equal(folder.stats.headerReads, VALIDATION_CHUNK_SIZE, "no more keys read after revocation");
+  });
+
   it("rejects deleted, expunged, reused and unreadable keys after a validation yield", async () => {
     const folder = makeFolder("Changing", { count: 751 });
     const h = makeHarness({ roots: [folder], onYield() {
@@ -1412,7 +1441,7 @@ describe("searchMessages production Gloda collection", () => {
 describe("searchMessages protects subjects of encrypted mail", () => {
   const ENCRYPTED_RAW = "Subject: =?utf-8?q?Encrypted_Message?=\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b--\r\n";
   const protectedRow = (subject) => ({
-    mime2DecodedSubject: subject, getUint32Property: name => (name === "enigmail" ? DECRYPTION_OKAY : 0),
+    mime2DecodedSubject: subject, flags: OFFLINE, getUint32Property: name => (name === "enigmail" ? DECRYPTION_OKAY : 0),
   });
 
   function makeProtectedFolder(rows) {
@@ -1556,5 +1585,353 @@ describe("searchMessages protects subjects of encrypted mail", () => {
     assert.equal(result.truncated, true);
     assert.equal(folder.rawReads, 0);
     assert.equal(folder.stats.contentReads, 0);
+  });
+});
+
+describe("indexed Message-ID search", () => {
+  const ID = "Case%2b+Still@Example.org";
+  const ENCODED_ID = encodeURIComponent(`<${ID}>`);
+
+  it("preserves case and literal escapes, uses only indexes, and paginates deduplicated locations", async () => {
+    const allMail = makeFolder("All Mail", { messages: [{ messageId: ID, date: 3_000_000 }] });
+    allMail.flags = FOLDER_FLAGS.AllMail;
+    const inbox = makeFolder("Inbox", { messages: [{ messageId: ID, date: 2_000_000 }] });
+    inbox.flags = FOLDER_FLAGS.Inbox;
+    const ordinary = makeFolder("Project", { messages: [{ messageId: ID }] });
+    const expunged = makeFolder("Expunged", { messages: [{ messageId: ID, flags: EXPUNGED }] });
+    const root = makeFolder("Root", { isServer: true, children: [allMail, ordinary, inbox, expunged] });
+    const h = makeHarness({ roots: [root] });
+
+    for (const query of [`mid:${ID}`, `MessageID:<${ID}>`, `mid:${ENCODED_ID}`]) {
+      const first = await h.search({ query, offset: 0 });
+      assert.equal(first.totalMatches, 1, query);
+      assert.equal(first.messages[0].id, ID);
+      assert.equal(first.messages[0].folderPath, inbox.URI);
+      assert.deepEqual(first.messages[0].dupLocations, [ordinary.URI, allMail.URI]);
+    }
+    const project = await h.search({ query: `mid:${ID}`, folderPath: ordinary.URI, includeSubfolders: false });
+    assert.equal(project[0].folderPath, ordinary.URI);
+    assert.deepEqual(await h.search({ query: `mid:${ID.toLowerCase()}` }), []);
+    assert.deepEqual(await h.search({ query: `mid:${ID}`, countOnly: true }), { count: 1 });
+    const all = await h.search({ query: `mid:${ID}`, dedupByMessageId: false, maxResults: 1, offset: 1 });
+    assert.equal(all.messages[0].folderPath, inbox.URI);
+    assert.equal(all.totalMatches, 3);
+    assert.equal(all.hasMore, true);
+    for (const folder of [root, ...root.subFolders]) {
+      assert.equal(folder.stats.snapshots, 0);
+      assert.equal(folder.stats.refreshes, 0);
+    }
+    assert.equal(root.stats.databaseReads, 0);
+    assert.ok(h.yields > 0);
+  });
+
+  it("rejects malformed, URI and control operands and disallows body searches before opening a folder", async () => {
+    const h = makeHarness();
+    for (const invalid of ["", "no-domain", "mid://user@example.org", "imap-message://user@example.org",
+      "x @example.org", "x@example.org ", " x@example.org", "x\u0000@example.org", "x%2500%2540example.org",
+      "x%00%40example.org", "x%20%40example.org"]) {
+      assert.match((await h.search({ query: `mid:${invalid}` })).error, /expected an RFC Message-ID/i, invalid);
+    }
+    assert.match((await h.search({ query: `messageid:${ID}`, searchBody: true })).error, /cannot be combined with searchBody/);
+    assert.equal(h.roots[0].stats.databaseReads, 0);
+    assert.equal(h.searchers.length, 0);
+  });
+
+  it("rechecks access to earlier hits and withholds cached encrypted subjects", async () => {
+    const encrypted = {
+      messageId: ID, mime2DecodedSubject: "Secret subject",
+      getUint32Property: () => DECRYPTION_OKAY,
+    };
+    const first = makeFolder("A", { messages: [encrypted] });
+    const other = makeFolder("B", { account: "account2", messages: [encrypted] });
+    const h = makeHarness({ roots: [first, other], onYield: harness => harness.allowedAccounts.delete(first.account) });
+    const hit = await h.search({ query: `mid:${ID}`, folderPath: undefined, offset: 0 });
+    assert.equal(hit.totalMatches, 1);
+    assert.equal(hit.messages[0].folderPath, other.URI);
+    assert.equal(hit.messages[0].dupLocations, undefined);
+    assert.equal(hit.messages[0].encryptedContentWithheld, true);
+    assert.equal(hit.messages[0].preview, undefined);
+    assert.doesNotMatch(JSON.stringify(hit), /Secret subject/);
+  });
+
+  it("refuses to return earlier hits after Tool Access is revoked between folders", async () => {
+    const first = makeFolder("First", { messages: [{ messageId: ID }] });
+    const other = makeFolder("Other", { account: "account2" });
+    const h = makeHarness({ roots: [first, other], onYield: harness => harness.disabledTools.add("searchMessages") });
+    const result = await h.search({ query: `mid:${ID}`, folderPath: undefined, offset: 0 });
+    assert.deepEqual(result, { error: "Tool 'searchMessages' is disabled in extension options" });
+    assert.equal(first.stats.contentReads, 0);
+  });
+
+  it("marks an index failure truncated and a clean miss complete", async () => {
+    const folder = makeFolder("Inbox");
+    const h = makeHarness({ roots: [folder] });
+    const args = { query: `mid:${ID}`, offset: 0 };
+    assert.equal((await h.search(args)).truncated, undefined);
+    folder.hooks.direct = () => { throw new Error("Index unreadable"); };
+    const result = await h.search(args);
+    assert.equal(result.truncated, true);
+    assert.deepEqual(result.messages, []);
+    assert.deepEqual(await h.search({ ...args, countOnly: true }), {
+      count: 0, truncated: true, message: result.message,
+    });
+    assert.equal(folder.stats.snapshots, 0);
+  });
+
+  it("honors the search deadline between folders", async () => {
+    const inbox = makeFolder("Inbox", { messages: [{ messageId: ID }] });
+    const root = makeFolder("Root", { isServer: true, children: [inbox] });
+    const h = makeHarness({ roots: [root], onYield: harness => harness.advance(SEARCH_BUDGET_MS) });
+    const page = await h.search({ query: `mid:${ID}`, offset: 0 });
+    assert.equal(page.truncated, true);
+    assert.deepEqual(page.messages, []);
+    assert.equal(inbox.stats.databaseReads, 0);
+  });
+});
+
+describe("exact parsed address search", () => {
+  it("matches a quoted local part and excludes the same text in a display name", async () => {
+    const mailbox = '"a b"@example.org';
+    const spoof = '=?UTF-8?Q?=22a_b=22=40example.org?= <someone@example.net>';
+    const folder = makeFolder("Inbox", { messages: [
+      { author: 'Owner <"A B"@example.org>' },
+      { author: spoof, mime2DecodedAuthor: `${mailbox} <someone@example.net>` },
+      { author: "a@example.org", mime2DecodedAuthor: "a@example.org" },
+    ] });
+    const h = makeHarness({ roots: [folder] });
+    for (const operand of [mailbox, `mailto:${mailbox}`]) {
+      const rows = await h.search({ query: `from:${operand}` });
+      assert.deepEqual(rows.map(row => row.id), ["m-0@example.com"]);
+    }
+    const redundantQuotes = await h.search({ query: 'from:"a"@example.org' });
+    assert.deepEqual(redundantQuotes.map(row => row.id), ["m-2@example.com"]);
+  });
+
+  for (const [operator, field, decodedField] of [
+    ["from", "author", "mime2DecodedAuthor"],
+    ["to", "recipients", "mime2DecodedRecipients"],
+    ["cc", "ccList", "ccList"],
+  ]) {
+    it(`compares ${operator}: to parsed addresses and preserves partial matching`, async () => {
+      const spoofingName = "=?UTF-8?Q?ann=40example.com?= <evil@example.org>";
+      const real = "=?UTF-8?Q?Ann_=C5=BB=C3=B3=C5=82=C4=87?= <ANN@example.com>";
+      const folder = makeFolder("Inbox", { messages: [
+        { [field]: real, [decodedField]: decodedField === field ? real : "Ann Żółć <ANN@example.com>" },
+        { [field]: "Jo Ann <joann@example.com>", [decodedField]: "Jo Ann <joann@example.com>" },
+        { [field]: spoofingName, [decodedField]: decodedField === field ? spoofingName : "ann@example.com <evil@example.org>" },
+      ] });
+      const h = makeHarness({ roots: [folder] });
+      for (const operand of ["ANN@EXAMPLE.COM", "mailto:ann@example.com"]) {
+        const rows = await h.search({ query: `${operator}:${operand}` });
+        assert.deepEqual(rows.map(row => row.id), ["m-0@example.com"]);
+      }
+      const partial = await h.search({ query: `${operator}:jo ann` });
+      assert.deepEqual(partial.map(row => row.id), ["m-1@example.com"]);
+      const domains = await h.search({ query: `${operator}:example.com` });
+      assert.ok(domains.some(row => row.id === "m-1@example.com"));
+    });
+  }
+});
+
+describe("folder-scoped message lookups and threads", () => {
+  async function thread(h, folder, args = {}) {
+    const pending = h.runtime.callTool("searchByThread", { messageId: "<m-0@example.com>", folderPath: folder.URI, ...args });
+    await h.clock.flush();
+    return JSON.parse(JSON.stringify(await pending));
+  }
+  it("snapshots native members of thread zero and hydrates a capped page including the anchor", async () => {
+    const folder = makeFolder("Inbox", { messages: [
+      { threadId: 0 }, { threadId: 0 }, { threadId: 0, flags: EXPUNGED }, { threadId: 9 },
+    ] });
+    folder.hooks.thread = () => ({ numChildren: 3, getChildKeyAt: index => index + 1 });
+    const h = makeHarness({ roots: [folder] });
+    const result = await thread(h, folder);
+    assert.equal(result.threadId, 0);
+    assert.deepEqual(result.thread.map(row => row.id), ["m-1@example.com", "m-0@example.com"]);
+    assert.equal(result.total, 2);
+    assert.equal(result.truncated, false);
+    const capped = await thread(h, folder, { maxResults: 1 });
+    assert.deepEqual(capped.thread.map(row => row.id), ["m-0@example.com"]);
+    assert.equal(capped.truncated, true);
+    assert.equal(capped.notScanned, undefined);
+    assert.equal(folder.stats.snapshots, 0);
+  });
+
+  it("cooperatively finds an unindexed anchor and scans members when the thread object is unavailable", async () => {
+    const folder = makeFolder("Archive", { count: VALIDATION_CHUNK_SIZE + 2 });
+    const last = folder.headers.get(VALIDATION_CHUNK_SIZE + 2);
+    last.threadId = 0;
+    last.getUint32Property = () => DECRYPTION_OKAY;
+    folder.hooks.direct = () => null;
+    const h = makeHarness({ roots: [folder] });
+    const result = await thread(h, folder, { messageId: `<${last.messageId}>` });
+    assert.equal(result.anchorId, last.messageId);
+    assert.equal(result.threadId, 0);
+    assert.deepEqual(result.thread.map(row => row.id), [last.messageId, "m-0@example.com"]);
+    assert.equal(result.thread[0].encryptedContentWithheld, true);
+    assert.equal(folder.stats.snapshots, 2);
+    assert.ok(h.yields >= 2);
+  });
+
+  it("does not return a thread after the anchor key is reused during a yield", async () => {
+    const folder = makeFolder("Inbox", { count: VALIDATION_CHUNK_SIZE + 1 });
+    const h = makeHarness({ roots: [folder], onYield() { folder.headers.get(1).messageId = "reused@example.com"; } });
+    assert.match((await thread(h, folder)).error, /anchor changed/);
+  });
+
+  it("reports an incomplete message lookup and revalidates resolved keys without scanning", async () => {
+    const folder = makeFolder("Inbox", { count: VALIDATION_CHUNK_SIZE + 1 });
+    const h = makeHarness({ roots: [folder], onYield: harness => harness.advance(SEARCH_BUDGET_MS) });
+    const found = await h.runtime.findMessage("<m-0@example.com>", folder.URI);
+    assert.equal(found.msgHdr.messageKey, 1);
+    const lookups = folder.stats.idLookups;
+    folder.headers.get(1).messageId = "reused@example.com";
+    assert.match(h.runtime.getMessageReadAccessError("getMessage", found.location), /Message not found/);
+    assert.equal(folder.stats.idLookups, lookups);
+    assert.equal(folder.stats.snapshots, 0);
+
+    const unavailable = h.runtime.findMessage("missing@example.org", folder.URI);
+    await h.clock.flush();
+    const result = await unavailable;
+    assert.equal(result.notScanned, true);
+    assert.match(result.error, /time budget/);
+  });
+});
+
+describe("getUnsubscribeInfo stored outer headers", () => {
+  const ID = "unsubscribe@example.org";
+  const TARGET = "https://sender.example.org/unsub";
+  const HEADER_LIMIT = 16 * 1024;
+  const LIST_HEADER = "List-Unsubscribe: ";
+  const POST_HEADER = "List-Unsubscribe-Post: List-Unsubscribe=One-Click";
+  const BODY = "\r\n\r\nText body\r\n";
+  const TRUNCATED = /first 16 KiB/;
+
+  function storedFolder(raw, flags = OFFLINE) {
+    const folder = makeFolder("Inbox", { messages: [{ messageId: ID, flags }] });
+    const calls = { local: 0, legacy: 0, closed: 0, bytes: 0 };
+    function stream() {
+      let at = 0;
+      return {
+        available: () => raw.length - at,
+        read(count) {
+          const chunk = raw.slice(at, at + count);
+          at += chunk.length;
+          calls.bytes += chunk.length;
+          return chunk;
+        },
+        close() { calls.closed++; },
+      };
+    }
+    folder.getLocalMsgStream = () => { calls.local++; return stream(); };
+    folder.getMsgInputStream = () => { calls.legacy++; return stream(); };
+    const h = makeHarness({ roots: [folder] });
+    return { h, folder, calls, read: () => h.runtime.callTool("getUnsubscribeInfo", { messageId: `<${ID}>`, folderPath: folder.URI }) };
+  }
+
+  it("uses the bounded stored stream and skips nested and escaped comments", async () => {
+    const raw = `>>From - sender: transport-envelope\r\n${LIST_HEADER}(a (b) <https://ignore.example.org>)\r\n \t(\\)) <${TARGET}>, <mailto:leave@example.org?subject=Unsubscribe>\r\n${POST_HEADER}${BODY}`;
+    const { h, folder, calls, read } = storedFolder(raw);
+    folder.server.type = "owl";
+    const result = await read();
+    assert.equal(result.id, ID);
+    assert.equal(result.hasUnsubscribe, true);
+    assert.deepEqual(Array.from(result.https, item => item.uri), [TARGET]);
+    assert.equal(result.mailto.address, "leave@example.org");
+    assert.equal(result.mailto.subject, "Unsubscribe");
+    assert.equal(result.oneClick, true);
+    assert.match(result.warnings[0], /sender-advertised.*does not verify.*DKIM/);
+    assert.equal(result.warnings.length, 1);
+    assert.deepEqual(calls, { local: 1, legacy: 0, closed: 1, bytes: raw.length });
+    assert.equal(folder.stats.refreshes, 0);
+    assert.equal(h.yields, 0);
+  });
+
+  it("refuses headers that cross 16 KiB and never inspects a nested body's headers", async () => {
+    const raw = `Subject: ${"x".repeat(HEADER_LIMIT)}\r\n${LIST_HEADER}<${TARGET}>${BODY}`;
+    const oversized = storedFolder(raw);
+    assert.match((await oversized.read()).error, TRUNCATED);
+    assert.equal(oversized.calls.bytes, HEADER_LIMIT);
+    assert.equal(oversized.calls.closed, 1);
+    const nested = storedFolder(`Content-Type: message/rfc822\r\n\r\n${LIST_HEADER}<${TARGET}>\r\n${POST_HEADER}${BODY}`);
+    const result = await nested.read();
+    assert.equal(result.hasUnsubscribe, false);
+    assert.equal(result.oneClick, false);
+  });
+
+  it("withholds recorded-encrypted rows before opening a stream and refuses uncached remote rows", async () => {
+    const raw = `${LIST_HEADER}<${TARGET}>${BODY}`;
+    const encrypted = storedFolder(raw);
+    encrypted.folder.headers.get(1).getUint32Property = () => DECRYPTION_OKAY;
+    const result = await encrypted.read();
+    assert.equal(result.encryptedContentWithheld, true);
+    assert.equal(result.https, undefined);
+    assert.equal(encrypted.calls.local + encrypted.calls.legacy, 0);
+    encrypted.h.setAllowEncrypted(true);
+    assert.equal((await encrypted.read()).hasUnsubscribe, true);
+
+    const uncached = storedFolder(raw, 0);
+    assert.match((await uncached.read()).error, /available offline/);
+    assert.equal(uncached.calls.local + uncached.calls.legacy, 0);
+    assert.equal(uncached.folder.stats.refreshes, 0);
+  });
+
+  it("uses the TB 128/140 stream fallback only for an unimplemented bounded stream", async () => {
+    const raw = `${LIST_HEADER}<${TARGET}>${BODY}`;
+    const { folder, calls, read } = storedFolder(raw);
+    folder.getLocalMsgStream = () => { throw new Error("NS_ERROR_NOT_IMPLEMENTED"); };
+    assert.equal((await read()).hasUnsubscribe, true);
+    assert.equal(calls.legacy, 1);
+    folder.getLocalMsgStream = () => { throw new Error("offline copy missing"); };
+    assert.match((await read()).error, TRUNCATED);
+    assert.equal(calls.legacy, 1);
+  });
+
+  it("stops a legacy stream at the known stored size or an intervening mbox separator", async () => {
+    const incomplete = "Subject: short original\n";
+    assert.equal(incomplete.length, 24);
+    const next = `From - next record\n${LIST_HEADER}<${TARGET}>${BODY}`;
+    for (const size of [{ offlineMessageSize: incomplete.length, messageSize: 100 },
+      { offlineMessageSize: 0, messageSize: incomplete.length }, {}]) {
+      const { folder, calls, read } = storedFolder(incomplete + next);
+      delete folder.getLocalMsgStream;
+      Object.assign(folder.headers.get(1), size);
+      const result = await read();
+      assert.match(result.error, TRUNCATED);
+      assert.equal(result.https, undefined);
+      assert.equal(calls.legacy, 1);
+      assert.equal(calls.closed, 1);
+      if (size.messageSize) assert.equal(calls.bytes, incomplete.length);
+    }
+    const escaped = storedFolder(`>From - original record\n${incomplete}${next}`);
+    delete escaped.folder.getLocalMsgStream;
+    assert.match((await escaped.read()).error, TRUNCATED);
+  });
+
+  it("rejects recipient-changing mailto fields and rebuilds the URI from validated fields", async () => {
+    const address = "leave+list@example.org";
+    const fieldValue = "second@example.org";
+    for (const name of ["to", "cc", "bcc", "from", "reply-to", "%63C"]) {
+      const { read } = storedFolder(`${LIST_HEADER}<mailto:${address}?${name}=${fieldValue}>${BODY}`);
+      const result = await read();
+      assert.equal(result.mailto, null, name);
+      assert.equal(result.rejected[0].reason, "invalid-mailto-fields", name);
+    }
+    const { read } = storedFolder(`${LIST_HEADER}<mailto:${address}?ignored=discard&subject=Leave%20list&body=One%0ATwo>${BODY}`);
+    const result = await read();
+    assert.equal(result.mailto.address, address);
+    assert.equal(result.mailto.subject, "Leave list");
+    assert.equal(result.mailto.body, "One\nTwo");
+    assert.equal(result.mailto.uri, "mailto:leave%2Blist@example.org?subject=Leave%20list&body=One%0ATwo");
+    assert.deepEqual(Array.from(result.mailto.ignoredFields), ["ignored"]);
+  });
+
+  it("reports rejected URI entries and does not infer one-click from a duplicate POST header", async () => {
+    const raw = `${LIST_HEADER}<http://example.org>, <https://127.0.0.1/unsub>, <${TARGET}>\r\n${POST_HEADER}\r\n${POST_HEADER}${BODY}`;
+    const { read } = storedFolder(raw);
+    const result = await read();
+    assert.deepEqual(Array.from(result.https, item => item.uri), [TARGET]);
+    assert.deepEqual(Array.from(result.rejected, item => item.reason), ["insecure-scheme", "not-a-public-dns-name"]);
+    assert.equal(result.oneClick, false);
   });
 });

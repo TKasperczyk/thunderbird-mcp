@@ -14,13 +14,15 @@ function makeHarness({ crossAccount = false, denied = [], copyError = false } = 
   const folderMoves = [];
   const server = { type: "imap" };
   const otherServer = { type: "imap" };
-  const headers = [{ messageId: "one" }, { messageId: "two" }];
+  const headers = [{ messageId: "one", messageKey: 0 }, { messageId: "two", messageKey: 1 }];
   const folder = {
     server, URI: "imap://one/Sent", hasSubFolders: false,
     updateFolder() {},
     msgDatabase: {
       getMsgHdrForMessageID: id => headers.find(header => header.messageId === id),
-      enumerateMessages: () => headers,
+      listAllKeys: () => headers.map(header => header.messageKey),
+      containsKey: key => key in headers,
+      getMsgHdrForKey: key => headers[key],
     },
     markMessagesRead: (hdrs, value) => mutations.push(["read", hdrs, value]),
     markMessagesFlagged: (hdrs, value) => mutations.push(["flagged", hdrs, value]),
@@ -51,6 +53,29 @@ function makeHarness({ crossAccount = false, denied = [], copyError = false } = 
   }
   return { runtime, update, mutations, copies, folderMoves, root, folder, target, trash, outbox, nestedOutbox, savedSearch, headers };
 }
+
+describe("literal IDs in message mutations", () => {
+  for (const [stored, literal] of [
+    ["team@example.org", "team%40example.org"],
+    ["team@example.org", "mid:team@example.org"],
+  ]) {
+    it(`deletes only the literal target for ${literal}`, async () => {
+      const { runtime, folder, headers } = makeHarness();
+      headers[0].messageId = stored;
+      const deleted = [];
+      folder.isSpecialFolder = () => true;
+      folder.deleteMessages = hdrs => deleted.push(...hdrs);
+      const remove = id => runtime.callTool("deleteMessages", { messageIds: [id], folderPath: folder.URI });
+
+      assert.match((await remove(literal)).error, /No matching messages found/);
+      assert.deepEqual(deleted, []);
+
+      headers[1].messageId = literal;
+      assert.equal((await remove(` <${literal}> `)).deleted, 1);
+      assert.deepEqual(deleted, [headers[1]]);
+    });
+  }
+});
 
 describe("production updateMessage tag keys", () => {
   it("passes Thunderbird escape keys and the other permitted ASCII symbols unchanged", async () => {

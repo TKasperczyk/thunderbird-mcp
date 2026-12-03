@@ -139,6 +139,7 @@ retryServerBtn.addEventListener("click", async () => {
 });
 // END OPTIONS SERVER STATUS
 
+// BEGIN OPTIONS AUTHENTICATION
 function updateStableAuthTokenControls() {
   stableAuthTokenControls.hidden = !useStableAuthTokenCheckbox.checked;
 }
@@ -170,11 +171,15 @@ async function saveStableAuthTokenValue(value, successMessage = "Saved.") {
   const stableAuthToken = value.trim();
   setStableAuthTokenStatus("Saving...");
   const result = await browser.mcpServer.setStableAuthToken(stableAuthToken);
-  if (result.error) {
-    setStableAuthTokenStatus(result.error, true);
+  // A listener failure can change the active token display. Validation
+  // errors return before the listener is touched, so keep the edit intact.
+  if (typeof result.success === "boolean") {
+    await Promise.all([loadAuthenticationConfig({ preserveStableInput: !result.success }), loadServerInfo()]);
+  }
+  if (!result.success) {
+    setStableAuthTokenStatus(result.error || "Failed to save the stable token.", true);
     return false;
   }
-  stableAuthTokenInput.value = result.stableAuthToken || "";
   setStableAuthTokenStatus(successMessage);
   return true;
 }
@@ -203,7 +208,7 @@ async function generateAndStoreStableAuthToken(successMessage) {
   updateStableAuthTokenControls();
 }
 
-async function loadAuthenticationConfig() {
+async function loadAuthenticationConfig({ preserveStableInput = false } = {}) {
   try {
     const [current, stable] = await Promise.all([
       browser.mcpServer.getCurrentAuthToken(),
@@ -214,11 +219,15 @@ async function loadAuthenticationConfig() {
     copyAuthTokenStatus.textContent = "";
     copyAuthTokenStatus.className = "save-status";
 
-    stableAuthTokenInput.value = stable.stableAuthToken || "";
-    useStableAuthTokenCheckbox.checked = !!stableAuthTokenInput.value;
-    updateStableAuthTokenControls();
+    if (!preserveStableInput) {
+      stableAuthTokenInput.value = stable.stableAuthToken || "";
+      useStableAuthTokenCheckbox.checked = !!stableAuthTokenInput.value;
+      updateStableAuthTokenControls();
+    }
     setStableAuthTokenStatus("");
   } catch (e) {
+    currentAuthTokenInput.value = "";
+    copyAuthTokenBtn.disabled = true;
     copyAuthTokenStatus.textContent = "Error loading token: " + e.message;
     copyAuthTokenStatus.className = "save-status error";
     setStableAuthTokenStatus("Error loading setting: " + e.message, true);
@@ -271,6 +280,8 @@ generateStableAuthTokenBtn.addEventListener("click", async () => {
 regenerateStableAuthTokenBtn.addEventListener("click", async () => {
   await generateAndStoreStableAuthToken("Regenerated and saved.");
 });
+
+// END OPTIONS AUTHENTICATION
 
 // BEGIN OPTIONS ACCOUNT ACCESS
 async function loadAccountAccess() {

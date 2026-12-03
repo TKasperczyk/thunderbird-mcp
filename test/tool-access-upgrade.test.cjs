@@ -7,7 +7,9 @@ const { loadPrivacyRuntime } = require("./helpers/privacy-access.cjs");
 const reference = loadPrivacyRuntime();
 const { prefNames } = reference;
 const currentState = JSON.parse(reference.values.get(prefNames.PREF_TOOL_ACCESS_STATE));
+const CURRENT_RELEASE = "0.11.0";
 const introduced = Object.keys(reference.policy.introducedIn);
+const introducedInSprint4 = introduced.filter(name => reference.policy.introducedIn[name] === CURRENT_RELEASE);
 const required = ["getAccountAccess", "listAccounts", "listFolders"];
 
 // Searched setToolAccess tests: no shared save helper. Exercise the real
@@ -98,7 +100,7 @@ describe("production Tool Access upgrade migration", () => {
     assert.deepEqual(observed.consideredTools, Array.from(runtime.policy.legacyTools));
     const state = JSON.parse(runtime.values.get(prefNames.PREF_TOOL_ACCESS_STATE));
     assert.equal(state.customized, true);
-    assert.equal(state.consideredRelease, "0.10.0");
+    assert.equal(state.consideredRelease, CURRENT_RELEASE);
     const listed = (await runtime.http("tools/list")).result.tools;
     const options = await runtime.options.getToolAccessConfig();
     for (const name of introduced) {
@@ -110,6 +112,30 @@ describe("production Tool Access upgrade migration", () => {
     assert.equal(runtime.calls.length, 0, "denials run before validation or handlers");
     assert.ok(required.every(name => listed.some(tool => tool.name === name)));
     assert.ok(listed.every(tool => Object.keys(tool).sort().join(",") === "description,inputSchema,name"));
+  });
+
+  it("blocks every 0.11.0 tool on the first list and calls after a customized 0.10.0 profile upgrade", async () => {
+    assert.deepEqual(introducedInSprint4.sort(), ["getUnsubscribeInfo", "repairFolder", "searchByThread"]);
+    const previous = loadPrivacyRuntime({
+      legacy: true,
+      schemaTransform: source => source.replace("return definitions;",
+        `return definitions.filter(tool => !${JSON.stringify(introducedInSprint4)}.includes(tool.name));`),
+    });
+    assert.equal((await saveSelection(previous, ["deleteMessages"])).success, true);
+    const previousState = JSON.parse(previous.values.get(prefNames.PREF_TOOL_ACCESS_STATE));
+    assert.equal(previousState.consideredRelease, "0.10.0");
+    assert.equal(previousState.customized, true);
+    assert.deepEqual(previousState.consideredTools.sort(), Array.from(previous.tools, tool => tool.name).sort());
+
+    const upgrade = loadPrivacyRuntime({ legacy: true, values: previous.values });
+    const firstList = (await upgrade.http("tools/list")).result.tools.map(tool => tool.name);
+    assert.deepEqual(firstList.sort(), Array.from(previous.tools, tool => tool.name).filter(name => name !== "deleteMessages").sort());
+    for (const name of introducedInSprint4) {
+      const firstCall = await upgrade.http("tools/call", { name, arguments: {} });
+      assert.match(firstCall.error.message, /Tool is disabled/);
+    }
+    assert.equal(upgrade.calls.length, 0);
+    assert.equal(JSON.parse(upgrade.values.get(prefNames.PREF_TOOL_ACCESS_STATE)).consideredRelease, CURRENT_RELEASE);
   });
 
   for (const raw of [undefined, "", "[]"]) {
@@ -138,21 +164,21 @@ describe("production Tool Access upgrade migration", () => {
     assert.deepEqual(JSON.parse(runtime.values.get(prefNames.PREF_DISABLED_TOOLS)), ["sendMail"]);
     assert.equal((await saveSelection(runtime, [])).success, true);
     assert.equal(runtime.values.has(prefNames.PREF_DISABLED_TOOLS), false);
-    const next = loadPrivacyRuntime({ legacy: true, values: runtime.values, ...addedTool("futureTool", "0.11.0") });
+    const next = loadPrivacyRuntime({ legacy: true, values: runtime.values, ...addedTool("futureTool", "0.12.0") });
     assert.deepEqual(JSON.parse(next.values.get(prefNames.PREF_DISABLED_TOOLS)), ["futureTool"]);
-    assert.equal(JSON.parse(next.values.get(prefNames.PREF_TOOL_ACCESS_STATE)).consideredRelease, "0.11.0");
+    assert.equal(JSON.parse(next.values.get(prefNames.PREF_TOOL_ACCESS_STATE)).consideredRelease, "0.12.0");
     assert.equal(next.isToolEnabled("dryRunCompose"), true);
   });
 
   it("keeps untouched users unrestricted through later releases", () => {
     const first = loadPrivacyRuntime({ legacy: true });
-    const next = loadPrivacyRuntime({ legacy: true, values: first.values, ...addedTool("futureTool", "0.11.0") });
+    const next = loadPrivacyRuntime({ legacy: true, values: first.values, ...addedTool("futureTool", "0.12.0") });
     assert.equal(next.isToolEnabled("futureTool"), true);
     assert.equal(next.values.has(prefNames.PREF_DISABLED_TOOLS), false);
     assert.equal(JSON.parse(next.values.get(prefNames.PREF_TOOL_ACCESS_STATE)).customized, false);
   });
 
-  for (const release of ["0.10.0", "0.12.0"]) {
+  for (const release of [CURRENT_RELEASE, "0.13.0"]) {
     it(`detects an unseen tool in ${release}, including same-release and skipped-release upgrades`, () => {
       const first = loadPrivacyRuntime({ legacy: true, initial: { PREF_DISABLED_TOOLS: '["getMessage"]' } });
       const before = JSON.parse(first.values.get(prefNames.PREF_DISABLED_TOOLS));
@@ -163,10 +189,10 @@ describe("production Tool Access upgrade migration", () => {
   }
 
   it("does not consider registered tools that are absent from the shipped catalog", () => {
-    const future = addedTool("futureTool", "0.11.0");
+    const future = addedTool("futureTool", "0.12.0");
     const first = loadPrivacyRuntime({ legacy: true, initial: { PREF_DISABLED_TOOLS: '["getMessage"]' }, policyTransform: future.policyTransform });
     const state = JSON.parse(first.values.get(prefNames.PREF_TOOL_ACCESS_STATE));
-    assert.equal(state.consideredRelease, "0.10.0");
+    assert.equal(state.consideredRelease, CURRENT_RELEASE);
     assert.ok(!state.consideredTools.includes("futureTool"));
     const next = loadPrivacyRuntime({ legacy: true, values: first.values, ...future });
     assert.equal(next.isToolEnabled("futureTool"), false);
@@ -187,7 +213,7 @@ describe("production Tool Access upgrade migration", () => {
 
   for (const enabled of [false, true]) {
     it(`preserves future history and choices through a migration-aware downgrade, enabled=${enabled}`, async () => {
-      const future = addedTool("futureTool", "0.11.0");
+      const future = addedTool("futureTool", "0.12.0");
       const first = loadPrivacyRuntime({ legacy: true, initial: { PREF_DISABLED_TOOLS: '["getMessage"]' }, ...future });
       if (enabled) assert.equal((await saveSelection(first, [])).success, true);
       const older = loadPrivacyRuntime({ legacy: true, values: first.values });
@@ -195,7 +221,7 @@ describe("production Tool Access upgrade migration", () => {
       assert.equal((await saveSelection(older, [])).success, true);
       const again = loadPrivacyRuntime({ legacy: true, values: older.values, ...future });
       assert.equal(again.isToolEnabled("futureTool"), enabled);
-      assert.equal(JSON.parse(again.values.get(prefNames.PREF_TOOL_ACCESS_STATE)).consideredRelease, "0.11.0");
+      assert.equal(JSON.parse(again.values.get(prefNames.PREF_TOOL_ACCESS_STATE)).consideredRelease, "0.12.0");
       assert.equal(again.writes.length, 0);
     });
   }
@@ -265,10 +291,10 @@ describe("sticky customization before migration", () => {
       assertPendingCustomization(runtime);
       locked.clear();
       await assertNewToolsBlocked(runtime);
-      assert.equal(JSON.parse(runtime.values.get(prefNames.PREF_TOOL_ACCESS_STATE)).consideredRelease, "0.10.0");
+      assert.equal(JSON.parse(runtime.values.get(prefNames.PREF_TOOL_ACCESS_STATE)).consideredRelease, CURRENT_RELEASE);
       assert.equal((await saveSelection(runtime, [])).success, true);
       assert.equal(runtime.values.get(prefNames.PREF_TOOL_ACCESS_CUSTOMIZED), true);
-      const future = loadPrivacyRuntime({ legacy: true, values: runtime.values, defaults, locked, ...addedTool("futureTool", "0.11.0") });
+      const future = loadPrivacyRuntime({ legacy: true, values: runtime.values, defaults, locked, ...addedTool("futureTool", "0.12.0") });
       assert.equal(future.isToolEnabled("futureTool"), false);
       for (const name of introduced) assert.equal(future.isToolEnabled(name), true, name);
     });
@@ -277,7 +303,7 @@ describe("sticky customization before migration", () => {
   it("keeps the observation when only the considered-catalog write fails", async () => {
     const first = loadPrivacyRuntime({ legacy: true, initial: { PREF_DISABLED_TOOLS: '["getMessage"]' },
       beforeWrite(name, value) {
-        if (name === prefNames.PREF_TOOL_ACCESS_STATE && JSON.parse(value).consideredRelease === "0.10.0") {
+        if (name === prefNames.PREF_TOOL_ACCESS_STATE && JSON.parse(value).consideredRelease === CURRENT_RELEASE) {
           throw new Error("Catalog commit rejected");
         }
       },
@@ -287,7 +313,7 @@ describe("sticky customization before migration", () => {
     assert.equal(first.isToolEnabled("sendMail"), true);
     const next = loadPrivacyRuntime({ legacy: true, values: first.values });
     await assertNewToolsBlocked(next);
-    assert.equal(JSON.parse(next.values.get(prefNames.PREF_TOOL_ACCESS_STATE)).consideredRelease, "0.10.0");
+    assert.equal(JSON.parse(next.values.get(prefNames.PREF_TOOL_ACCESS_STATE)).consideredRelease, CURRENT_RELEASE);
   });
 
   it("retains runtime evidence if both tracking and its journal reject writes", async () => {
@@ -400,7 +426,7 @@ describe("Tool Access migration with managed preferences", () => {
       assert.equal(unlocked.note, undefined);
       const tracking = JSON.parse(runtime.values.get(prefNames.PREF_TOOL_ACCESS_STATE));
       assert.equal(tracking.customized, true);
-      assert.equal(tracking.consideredRelease, "0.10.0");
+      assert.equal(tracking.consideredRelease, CURRENT_RELEASE);
       for (const name of introduced) {
         assert.ok(tracking.consideredTools.includes(name));
         assert.ok(JSON.parse(runtime.values.get(prefNames.PREF_DISABLED_TOOLS)).includes(name));
@@ -462,14 +488,14 @@ describe("Tool Access migration with managed preferences", () => {
     const previous = first.values.get(prefNames.PREF_TOOL_ACCESS_STATE);
     const next = loadPrivacyRuntime({ legacy: true, values: first.values,
       defaults: new Map([[prefNames.PREF_DISABLED_TOOLS, '["getMessage"]']]),
-      locked: new Set([prefNames.PREF_DISABLED_TOOLS]), ...addedTool("futureTool", "0.11.0"),
+      locked: new Set([prefNames.PREF_DISABLED_TOOLS]), ...addedTool("futureTool", "0.12.0"),
     });
     assert.equal(next.isToolEnabled("futureTool"), false);
     for (const name of introduced) assert.equal(next.isToolEnabled(name), true, name);
     assert.equal(next.values.get(prefNames.PREF_TOOL_ACCESS_STATE), previous);
     next.locked.clear();
     assert.equal(next.isToolEnabled("futureTool"), false);
-    assert.equal(JSON.parse(next.values.get(prefNames.PREF_TOOL_ACCESS_STATE)).consideredRelease, "0.11.0");
+    assert.equal(JSON.parse(next.values.get(prefNames.PREF_TOOL_ACCESS_STATE)).consideredRelease, "0.12.0");
   });
 
   it("invalidates Options revisions when only the lock status changes", async () => {
@@ -603,7 +629,7 @@ describe("Tool Access corruption, failures and revisions", () => {
     const next = loadPrivacyRuntime({ legacy: true, values: first.values });
     assert.equal(JSON.parse(next.values.get(prefNames.PREF_TOOL_ACCESS_STATE)).customized, true);
     assert.equal((await saveSelection(next, [])).success, true);
-    const future = loadPrivacyRuntime({ legacy: true, values: next.values, ...addedTool("futureTool", "0.11.0") });
+    const future = loadPrivacyRuntime({ legacy: true, values: next.values, ...addedTool("futureTool", "0.12.0") });
     assert.equal(future.isToolEnabled("futureTool"), false);
   });
 
@@ -620,7 +646,7 @@ describe("Tool Access corruption, failures and revisions", () => {
       const next = loadPrivacyRuntime({ legacy: true, values: first.values });
       assert.equal((await saveSelection(next, [])).success, true);
       assert.deepEqual(JSON.parse(next.values.get(prefNames.PREF_DISABLED_TOOLS)), ["futureTool"]);
-      const future = loadPrivacyRuntime({ legacy: true, values: next.values, ...addedTool("futureTool", "0.11.0") });
+      const future = loadPrivacyRuntime({ legacy: true, values: next.values, ...addedTool("futureTool", "0.12.0") });
       assert.equal(future.isToolEnabled("futureTool"), false);
     });
   }

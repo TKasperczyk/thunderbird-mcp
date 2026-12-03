@@ -46,6 +46,7 @@ function loadFolderTools({
     Ci: {
       ...makeCi(),
       nsMsgFolderFlags: { Virtual: 0x20, Trash: 0x100, AllMail: 0x8000, SpecialUse: 0x40405f00 },
+      nsMsgMessageFlags: { Expunged: 0x8 },
       nsIMsgSearchSession: {}, nsINetUtil: netUtil, nsIMsgDBService: {},
     },
     Cc: {
@@ -54,11 +55,12 @@ function loadFolderTools({
       "@mozilla.org/msgDatabase/msgDBService;1": { getService: () => ({ openFolderDB, openDBs, cachedDBForFolder, cachedDBForFilePath }) },
     },
     ChromeUtils: { importESModule: () => ({ VirtualFolderHelper: virtualFolderHelper }) },
-    Services: { prefs: {
+    Services: { tm: { dispatchToMainThread: setImmediate }, prefs: {
       getCharPref: (_name, fallback) => fallback,
       getBoolPref: (_name, fallback) => fallback,
     } },
     isAccountAllowed,
+    isToolEnabled: () => true,
     isAddressBookAccessRestricted,
     getConfiguredGetMessagesLimit: () => 10,
     MailServices: {
@@ -79,14 +81,19 @@ function loadFolderTools({
     snippet("// BEGIN OUTBOUND ATTACHMENT LIMITS", "// END OUTBOUND ATTACHMENT LIMITS"),
     snippet("// BEGIN MESSAGE HEADER LIMITS", "// END MESSAGE HEADER LIMITS"),
     snippet("// BEGIN SEARCH RESULT LIMITS", "// END SEARCH RESULT LIMITS"),
+    ...["SEARCH_YIELD_EVERY", "SEARCH_TIME_BUDGET_MS"].map(name => source.match(new RegExp(`^const ${name} = .*;$`, "m"))[0]),
     snippet("// BEGIN BOUNDED REFRESH HELPERS", "// END BOUNDED REFRESH HELPERS"),
     snippet("// BEGIN TOOL SCHEMA BUILDER", "// END TOOL SCHEMA BUILDER"),
     snippet("function isFolderAccessible(", "function toColumnarTable("),
     snippet("function toColumnarTable(", "function listFolders("),
     snippet("function listFolders(", "function findIdentityIn("),
-    snippet("function openFolder(", "function findMessage("),
-    snippet("// BEGIN UPDATE MESSAGE TOOL", "// END UPDATE MESSAGE TOOL"),
+    snippet("function openFolder(", "// BEGIN MESSAGE SEARCH"),
+    snippet("// BEGIN MESSAGE ID LOOKUP HELPERS", "// END MESSAGE ID LOOKUP HELPERS"),
+    snippet("// BEGIN SEARCH RESULT HELPERS", "// END SEARCH RESULT HELPERS"),
+    snippet("// BEGIN MESSAGE HEADER READ TOOLS", "// END MESSAGE HEADER READ TOOLS"),
     snippet("// BEGIN RAW MIME ATTACHMENT HELPERS", "// END RAW MIME ATTACHMENT HELPERS"),
+    snippet("function isTrashOrDescendant(", "// BEGIN UPDATE MESSAGE TOOL"),
+    snippet("// BEGIN UPDATE MESSAGE TOOL", "// END UPDATE MESSAGE TOOL"),
     snippet("function createFolder(", "function deleteFolder("),
     snippet("function moveFolder(", "// BEGIN FILTER TOOL HANDLERS"),
     snippet("// BEGIN MCP TEXT SANITIZATION", "// END MCP TEXT SANITIZATION"),
