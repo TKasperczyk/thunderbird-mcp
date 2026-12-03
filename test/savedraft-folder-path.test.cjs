@@ -54,6 +54,7 @@ function loadSaveDraft(identity, options = {}) {
     buildBodyWithSignature: body => body || "",
     materializeAttachmentDescs: descs => descs,
     filePathsToAttachDescs: () => ({ descs: [], failed: [] }),
+    isLocalMessageStore: () => false,
     getAccessibleFolder(uri) {
       lookups.push(uri);
       return options.getAccessibleFolder
@@ -87,7 +88,7 @@ describe("saveDraft reports the drafts folder", () => {
 
         assert.equal(result.success, true);
         assert.equal(result.folderPath, FOLDER);
-        assert.deepEqual(lookups, [FOLDER]);
+        assert.deepEqual(lookups, [FOLDER, FOLDER]);
       });
     }
   }
@@ -140,7 +141,7 @@ describe("saveDraft reports the drafts folder", () => {
 
     assert.equal(result.success, true);
     assert.equal(result.folderPath, FOLDER);
-    assert.deepEqual(lookups, [FOLDER]);
+    assert.deepEqual(lookups, [oldFolder, FOLDER]);
   });
 
   for (const identity of [
@@ -172,7 +173,7 @@ describe("saveDraft reports the drafts folder", () => {
     assert.equal(result.folderPath, undefined);
     assert.equal(result.error, undefined);
     assert.equal(JSON.stringify(result).includes(restricted), false);
-    assert.deepEqual(lookups, [restricted]);
+    assert.deepEqual(lookups, [restricted, restricted]);
   });
 
   it("omits folder details when accessibility lookup throws", async () => {
@@ -195,6 +196,6 @@ describe("saveDraft reports the drafts folder", () => {
 
     assert.equal(result.error, "Save failed");
     assert.equal(result.folderPath, undefined);
-    assert.deepEqual(lookups, []);
+    assert.deepEqual(lookups, [FOLDER]);
   });
 });

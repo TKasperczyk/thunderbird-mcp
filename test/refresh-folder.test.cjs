@@ -657,6 +657,19 @@ describe("local folder refresh and repair", () => {
     });
   }
 
+  it("repairs a local folder on ESR versions without ensureLocalStore", async () => {
+    const h = localFolder();
+    h.folder.msgStore = {};
+    const pending = h.repair();
+    await h.clock.advance(UPDATE_MS);
+    const repair = await pending;
+    assert.equal(repair.success, true, repair.error);
+    assert.equal(repair.indexRebuilt, true);
+    assert.deepEqual(h.calls, [
+      ["reindex", FOLDER_URI], ["summaryValid", false], ["backup", ""], ["update"],
+    ]);
+  });
+
   it("rebuilds when the corrupt summary getter and backup throw", async () => {
     const h = localFolder("none", { corrupt: true });
     const pending = h.repair();

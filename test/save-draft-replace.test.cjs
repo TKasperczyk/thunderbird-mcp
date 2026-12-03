@@ -19,6 +19,7 @@ const NEW_KEY = 2;
 const NSMSGKEY_NONE = 0xffffffff;
 const SEND_AT = "2027-02-01T12:00:00Z";
 const OTHER_DRAFTS_URI = "imap://other@example.test/Drafts";
+const PLAIN_DRAFT = { replaceMessageId: undefined, replaceFolderPath: undefined };
 const Ci = {
   nsIPrefBranch: prefTypes,
   nsIMsgCompType: { New: 0, Draft: 9 },
@@ -82,6 +83,7 @@ function loadDraftTools(options = {}) {
     Ci, NSMSGKEY_NONE,
     Date: clock.Date, TextDecoder, atob, btoa,
     Services: {
+      io: { offline: options.offline === true },
       prefs: makeDirectSendPrefs(options.prefs),
       wm: { getEnumerator: () => options.composeWindows || [] },
     },
@@ -312,7 +314,7 @@ describe("saveDraft replacement", () => {
 
   it("still creates a new draft when no replacement is requested", async () => {
     const { save, calls } = loadDraftTools();
-    const result = await save({ replaceMessageId: undefined, replaceFolderPath: undefined });
+    const result = await save(PLAIN_DRAFT);
     assert.equal(result.success, true);
     assert.equal(result.message, "Draft saved");
     assert.equal(calls.finds.length, 0);
@@ -418,6 +420,51 @@ describe("saveDraft replacement", () => {
     const { save, calls } = loadDraftTools({ attachmentError: "Attachment preparation failed" });
     assert.match((await save()).error, /Attachment preparation failed/);
     assert.equal(calls.sends.length, 0);
+  });
+});
+
+describe("new draft visibility", () => {
+  const delayedImap = { serverType: "imap", noSuccessor: true };
+  const refreshAttemptMs = 3000;
+
+  it("refreshes IMAP Drafts when the copy callback precedes indexing", async () => {
+    const h = loadDraftTools({
+      ...delayedImap,
+      onRefresh: (rows, successor) => rows.set(NEW_KEY, successor),
+    });
+    const result = await h.save(PLAIN_DRAFT);
+    assert.equal(result.success, true, result.error);
+    assert.equal(result.messageId, NEW_ID);
+    assert.equal(result.folderPath, DRAFTS_URI);
+    assert.deepEqual(h.calls.refreshes, [refreshAttemptMs]);
+    assert.equal(h.hdr.folder.msgDatabase.getMsgHdrForMessageID(result.messageId)?.messageKey, NEW_KEY);
+  });
+
+  for (const [label, options] of [
+    ["already indexed", { serverType: "imap" }],
+    ["local", { noSuccessor: true }],
+    ["offline", { ...delayedImap, offline: true }],
+    ["missing key snapshot", { ...delayedImap, snapshot: () => null }],
+  ]) {
+    it(`returns immediately without refreshing when Drafts is ${label}`, async () => {
+      const h = loadDraftTools(options);
+      const result = await h.save(PLAIN_DRAFT);
+      assert.equal(result.success, true, result.error);
+      assert.equal(result.messageId, NEW_ID);
+      assert.deepEqual(h.calls.refreshes, []);
+      assert.equal(h.clock.now, SEND_LATER_NOW);
+    });
+  }
+
+  it("returns the successful save and its Message-ID after the visibility deadline", async () => {
+    const h = loadDraftTools(delayedImap);
+    const result = await h.save(PLAIN_DRAFT);
+    assert.equal(result.success, true, result.error);
+    assert.equal(result.messageId, NEW_ID);
+    assert.equal(result.message, "Draft saved");
+    assert.deepEqual(h.calls.refreshes, [refreshAttemptMs, refreshAttemptMs]);
+    assert.equal(h.clock.now - SEND_LATER_NOW, refreshAttemptMs * 2);
+    assert.equal(h.rows.has(NEW_KEY), false);
   });
 });
 
