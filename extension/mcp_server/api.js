@@ -14442,24 +14442,20 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   if (error) return { error };
                 }
 
-                let intendedDrafts = replaceFolder;
-                if (draft || scheduled) {
-                  const draftURI = getIdentityDraftFolderURI(msgComposeParams.identity);
-                  let destination;
-                  try {
-                    const opened = draftURI && getAccessibleFolder(draftURI);
-                    if (opened && !opened.error) destination = opened.folder;
-                  } catch { /* An unresolved destination cannot be verified. */ }
-                  if (draft) {
-                    if (!draftURI) return { error: "Cannot replace draft: the selected identity has no configured Drafts folder" };
-                    if (!destination) return { error: "Cannot replace draft: the selected identity's Drafts folder is not accessible" };
-                    if (destination.URI !== replaceFolder.URI) {
-                      return { error: "Cannot replace draft outside the selected identity's configured Drafts folder; select the matching from identity" };
-                    }
-                  } else {
-                    intendedDrafts = destination;
+                const draftURI = getIdentityDraftFolderURI(msgComposeParams.identity);
+                let destination;
+                try {
+                  const opened = draftURI && getAccessibleFolder(draftURI);
+                  if (opened && !opened.error) destination = opened.folder;
+                } catch { /* An unresolved destination cannot be verified. */ }
+                if (draft) {
+                  if (!draftURI) return { error: "Cannot replace draft: the selected identity has no configured Drafts folder" };
+                  if (!destination) return { error: "Cannot replace draft: the selected identity's Drafts folder is not accessible" };
+                  if (destination.URI !== replaceFolder.URI) {
+                    return { error: "Cannot replace draft outside the selected identity's configured Drafts folder; select the matching from identity" };
                   }
                 }
+                const intendedDrafts = replaceFolder || destination;
 
                 const { useHtml, format } = resolveComposeFormat(msgComposeParams.identity, isHtml, msgComposeParams.type);
                 msgComposeParams.format = format;
@@ -14489,7 +14485,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     scheduleWarning = "The previous scheduled draft may remain eligible to send.";
                   }
                 }
-                const preSaveKeys = intendedDrafts ? snapshotDraftKeys(intendedDrafts) : null;
+                const waitForVisibility = intendedDrafts && !draft && !scheduled && !isLocalMessageStore(intendedDrafts);
+                const preSaveKeys = intendedDrafts && (draft || scheduled || waitForVisibility)
+                  ? snapshotDraftKeys(intendedDrafts) : null;
                 const { copiedKey, ...result } = await sendMessageDirectly(
                   composeFields,
                   msgComposeParams.identity,
@@ -14518,6 +14516,11 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   if (!result.saveVerified) {
                     result.warning = "Could not verify the new scheduled draft in the intended Drafts folder. Check Drafts and Send Later before retrying.";
                   }
+                } else if (waitForVisibility && messageId && !Services.io.offline) {
+                  // IMAP can confirm the copy before the folder DB exposes it.
+                  // Give the index a chance to catch up with the confirmed save.
+                  await waitForNewDraft(intendedDrafts,
+                    Math.min(verificationDeadline, Date.now() + DRAFT_REFRESH_ATTEMPT_MS * 2), proof);
                 }
 
                 result.message = result.replaceVerified ? "Draft replaced"
@@ -16744,7 +16747,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               } catch {
                 folder.ForceDBClosed();
               }
-              folder.msgStore.ensureLocalStore(folder);
+              if (typeof folder.msgStore?.ensureLocalStore === "function") {
+                folder.msgStore.ensureLocalStore(folder);
+              }
             }
 
             function startFolderSync(folder, { settle, addCleanup, hasActiveWaiter }, localOperation) {
