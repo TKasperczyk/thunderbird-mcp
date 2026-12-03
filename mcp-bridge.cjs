@@ -615,7 +615,7 @@ function tryReadConnectionCandidate(candidate, context, { discovered = false, ch
     if (confineWindows) {
       // The opened file must still be the confined one, not a redirected path.
       const realPath = resolveConfinedWindowsConnectionFile(candidate.path, context);
-      if (!sameFile(fsImpl.statSync(realPath), stat)) {
+      if (!sameFile(fsImpl.statSync(realPath), stat, { platform, rightIsDescriptor: true })) {
         throw new Error('connection file changed while being opened');
       }
     }
@@ -1005,8 +1005,11 @@ async function inspectAttachmentPath(filePath, context) {
   return { filePath, realPath, stat, isExport: !!(exportInfo || resolvedExportInfo) };
 }
 
-function sameFile(left, right) {
-  return left.dev === right.dev && left.ino === right.ino;
+function sameFile(left, right, { platform, rightIsDescriptor = false } = {}) {
+  if (left.ino === 0 || left.ino !== right.ino) return false;
+  // Node 24.0 on Windows reports dev 0 from a path stat but the volume serial from fstat.
+  return left.dev === right.dev ||
+    (platform === 'win32' && rightIsDescriptor && left.dev === 0 && right.dev !== 0);
 }
 
 async function readFileHandleExactly(handle, filePath, size) {
@@ -1063,7 +1066,7 @@ async function readAttachmentFromPath(fileInfo, context) {
       throw attachmentError('fstat', filePath, e);
     }
     validateAttachmentStat(filePath, openedStat);
-    if (!sameFile(freshInfo.stat, openedStat) || freshInfo.stat.size !== openedStat.size) {
+    if (!sameFile(freshInfo.stat, openedStat, { platform, rightIsDescriptor: true }) || freshInfo.stat.size !== openedStat.size) {
       throw new Error(`Attachment changed after validation: ${filePath}`);
     }
     if (platform === 'linux') {
