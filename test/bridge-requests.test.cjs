@@ -119,8 +119,11 @@ const mailOperations = [
 
 describe('bridge request outcomes', () => {
   it('preflights against verified profile metadata and preserves paths across candidate retries', async () => {
-    const profile = process.platform === 'win32' ? 'D:/profile' : '/profile';
-    const otherProfile = process.platform === 'win32' ? 'D:/other-profile' : '/other-profile';
+    const windows = process.platform === 'win32';
+    const drive = windows ? 'D:' : '';
+    const profile = drive + '/profile';
+    const otherProfile = drive + '/other-profile';
+    const expectedRoots = [profile, otherProfile].map(root => (windows ? root.toLowerCase() : root) + '/');
     const conversions = [];
     const { runtime, requests } = loadRequests({
       candidates: 2,
@@ -134,7 +137,7 @@ describe('bridge request outcomes', () => {
     const pending = runtime.forwardToThunderbird(message);
     await new Promise(setImmediate);
     assert.deepEqual(conversions[0].attachments, ['/documents/report.pdf']);
-    assert.deepEqual(new Set(conversions[0].roots), new Set([profile + '/', otherProfile + '/']));
+    assert.deepEqual(new Set(conversions[0].roots), new Set(expectedRoots));
     connect(requests[0], { pending: true });
     requests[0].emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
     await new Promise(setImmediate);
