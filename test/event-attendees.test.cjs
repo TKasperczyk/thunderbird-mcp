@@ -56,14 +56,62 @@ describe("Event review saves through Thunderbird's transaction manager", () => {
     assert.equal(runtime.calls.adds.length, 0);
   });
 
-  it("retains the provider fallback for an attendee-free save", async () => {
+  it("adds once and then modifies when saving twice through the attendee-free fallback", async () => {
+    const runtime = loadCalendarRuntime();
+    delete runtime.window.doTransaction;
+    const { addItem, modifyItem } = runtime.calendar;
+    function store(item) {
+      const saved = Object.assign(item.clone(), { id: item.id ?? `saved-${runtime.calls.adds.length}` });
+      runtime.items.set(saved.id, saved);
+      return saved;
+    }
+    runtime.calendar.addItem = async item => store(await addItem(item));
+    runtime.calendar.modifyItem = async (item, previous) => store(await modifyItem(item, previous));
+
+    const result = await runtime.invoke("createEvent", { ...createArgs });
+    assert.equal(result.success, true, result.error);
+    const { calendarEvent, onOk } = runtime.calls.dialogs[0];
+    const completions = [];
+    let dialogItem = calendarEvent;
+    const listener = {
+      onTransactionComplete(savedItem, previous) {
+        completions.push({ savedItem, previous });
+        dialogItem = savedItem;
+      },
+    };
+
+    await onOk(dialogItem, runtime.calendar, calendarEvent.clone(), listener);
+    const firstSave = dialogItem;
+    assert.ok(firstSave.id);
+    assert.equal(completions[0].previous, null);
+    assert.equal(runtime.items.get(firstSave.id), firstSave);
+
+    const newTitle = "Renamed after first save";
+    const editedItem = Object.assign(firstSave.clone(), { title: newTitle });
+    await onOk(editedItem, runtime.calendar, firstSave, listener);
+
+    assert.deepEqual(runtime.calls.adds, [calendarEvent]);
+    assert.equal(runtime.calls.modifies.length, 1);
+    assert.equal(runtime.calls.modifies[0].item, editedItem);
+    assert.equal(runtime.calls.modifies[0].previous, firstSave);
+    assert.equal(completions.length, 2);
+    assert.equal(completions[1].previous, firstSave);
+    assert.equal(dialogItem, runtime.items.get(firstSave.id));
+    assert.notEqual(dialogItem, editedItem, "the listener receives the provider's saved item");
+    assert.equal(runtime.items.size, 1);
+    assert.equal(dialogItem.title, newTitle);
+  });
+
+  it("refuses a fallback modification that would remove attendees from a saved event", async () => {
     const runtime = loadCalendarRuntime();
     delete runtime.window.doTransaction;
     const result = await runtime.invoke("createEvent", { ...createArgs });
     assert.equal(result.success, true, result.error);
-    const { calendarEvent, onOk } = runtime.calls.dialogs[0];
-    onOk(calendarEvent, runtime.calendar);
-    assert.deepEqual(runtime.calls.adds, [calendarEvent]);
+    const savedItem = runtime.seedEvent({ attendees: [existingAttendee] });
+    const editedItem = Object.assign(savedItem.clone(), { attendees: [] });
+    const { onOk } = runtime.calls.dialogs[0];
+    assert.throws(() => onOk(editedItem, runtime.calendar, savedItem), /calendar transaction manager is unavailable/i);
+    assert.equal(runtime.calls.modifies.length, 0);
   });
 });
 
@@ -79,6 +127,7 @@ describe("Attendee-free event review opt-in", () => {
       const allowed = value === true;
       const settings = await runtime.options.getAllowSkipReviewAttendeeFreeEvents();
       assert.equal(settings.allowSkipReviewAttendeeFreeEvents, allowed);
+      assert.equal(Boolean(settings.error), value !== undefined && typeof value !== "boolean");
 
       const attendeeFreeInputs = [{}, { attendees: null }, { attendees: [] }];
       for (const input of attendeeFreeInputs) {

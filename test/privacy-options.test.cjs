@@ -383,6 +383,21 @@ describe("Options attendee-free event review preference", () => {
     assert.match(ui.saveAttendeeFreeEventsStatus.textContent, /Cannot load setting/);
     assert.equal(ui.saveAttendeeFreeEventsStatus.className, "save-status error");
   });
+
+  it("reports invalid or unreadable preferences from the production API in Options", async () => {
+    for (const value of ["true", new Error("Cannot read preference")]) {
+      const runtime = loadCalendarRuntime();
+      const pref = runtime.prefNames.PREF_ALLOW_SKIP_REVIEW_ATTENDEE_FREE_EVENTS;
+      runtime.prefValues.set(pref, value);
+      const ui = loadOptions({}, runtime.options);
+      await ui.loadAttendeeFreeEventsPref();
+      assert.equal(ui.allowSkipReviewAttendeeFreeEvents.checked, false);
+      assert.equal(ui.allowSkipReviewAttendeeFreeEvents.disabled, true);
+      assert.equal(ui.saveAttendeeFreeEventsBtn.disabled, true);
+      assert.match(ui.saveAttendeeFreeEventsStatus.textContent, /attendee-free event review preference is invalid or unreadable/);
+      assert.equal(ui.saveAttendeeFreeEventsStatus.className, "save-status error");
+    }
+  });
 });
 
 describe("Options privacy preferences", () => {

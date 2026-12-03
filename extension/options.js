@@ -646,6 +646,7 @@ function bindOptInPreference({ key, buttonId, statusId, read, write }) {
     button.disabled = true;
     try {
       const settings = await read();
+      if (settings.error) throw new Error(settings.error);
       checkbox.checked = settings[key] === true;
       checkbox.disabled = false;
       button.disabled = false;

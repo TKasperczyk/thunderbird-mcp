@@ -2,12 +2,22 @@
 
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
-const { loadCalendarRuntime, plain } = require("./helpers/calendar-runtime.cjs");
+const { loadCalendarRuntime, plain, assertNoWrites } = require("./helpers/calendar-runtime.cjs");
 
 const ids = { eventId: "event-1", calendarId: "calendar-1" };
 const recurrenceId = "2026-09-28T10:00:00.000Z";
 
 describe("Production occurrence updates and deletion", () => {
+  it("refuses to delete a task resolved by calendar item ID", async () => {
+    const runtime = loadCalendarRuntime();
+    const task = runtime.seedTask();
+    for (const id of [null, recurrenceId]) {
+      const result = await runtime.invoke("deleteEvent", { ...ids, eventId: task.id, recurrenceId: id });
+      assert.match(result.error, /Calendar item is not an event/);
+      assertNoWrites(runtime);
+    }
+  });
+
   for (const value of [undefined, null]) {
     it(`deletes a whole series when recurrenceId is ${String(value)}`, async () => {
       const runtime = loadCalendarRuntime();
@@ -314,6 +324,21 @@ describe("Calendar access restrictions cover the actual new handler paths", () =
 });
 
 describe("Production event/task review defaults and tool schemas", () => {
+  it("advertises nullable createEvent attendees and keeps JSON array coercion", () => {
+    const runtime = loadCalendarRuntime();
+    const tool = runtime.buildTools().find(tool => tool.name === "createEvent");
+    const schema = tool.inputSchema.properties.attendees;
+    assert.ok(schema.anyOf.some(variant => variant.type === "null"));
+    const args = { title: "Schema check", startDate: recurrenceId };
+    for (const input of [{}, { attendees: null }, { attendees: [] }]) {
+      assert.equal(runtime.validateToolArgs(tool.name, { ...args, ...input }).length, 0);
+    }
+    const coerced = runtime.coerceToolArgs(tool.name, { ...args, attendees: "[]" });
+    assert.deepEqual(plain(coerced.attendees), []);
+    assert.equal(runtime.validateToolArgs(tool.name, coerced).length, 0);
+    assert.match(runtime.validateToolArgs(tool.name, { ...args, attendees: [null] }).join(" "), /must not be null/);
+  });
+
   for (const [name, args] of [
     ["createEvent", { title: "Review me", startDate: "2026-09-28T10:00:00Z", calendarId: "calendar-1" }],
     ["createTask", { title: "Review me", dueDate: "2026-09-28", calendarId: "calendar-1" }],

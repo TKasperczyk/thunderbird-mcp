@@ -131,6 +131,7 @@ class CalendarItem {
     this.recurrenceInfo = null;
   }
 
+  isEvent() { return true; }
   get parentItem() { return this._parentItem || this; }
   set parentItem(item) { this._parentItem = item; }
   get recurrenceStartDate() { return this.startDate; }
@@ -194,6 +195,7 @@ class CalendarTodo extends CalendarItem {
     this.percentComplete = 0;
   }
 
+  isEvent() { return false; }
   get completedDate() { return this.getProperty("COMPLETED"); }
   set completedDate(value) { this.setProperty("COMPLETED", value); }
   get status() { return this.getProperty("STATUS"); }
