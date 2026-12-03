@@ -3,9 +3,9 @@
     "thunderbird-mcp@tkasperczyk.dev": {
       "updates": [
         {
-          "version": "0.10.0",
-          "update_link": "https://github.com/TKasperczyk/thunderbird-mcp/releases/download/v0.10.0/thunderbird-mcp-v0.10.0.xpi",
-          "update_hash": "sha256:638b7512d4f8b30d71b1547e10372ac537f046cc05d196a867e3871684c19f8c",
+          "version": "0.11.0",
+          "update_link": "https://github.com/TKasperczyk/thunderbird-mcp/releases/download/v0.11.0/thunderbird-mcp-v0.11.0.xpi",
+          "update_hash": "sha256:5a0d3798bd811096dbba959beaae18f738d916c5a4a5c73e36fa754c9a13629a",
           "applications": {
             "gecko": {
               "strict_min_version": "128.0",
