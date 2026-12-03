@@ -3881,6 +3881,62 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
       }
     }
 
+    // BEGIN LISTENER RESTART
+    async function restartListener(applyPref, logMessage) {
+      // Serialize settings changes through the entire restart, including
+      // failure cleanup, so another setter cannot bypass a pending stop.
+      const previousRestart = globalThis.__tbMcpRestartPromise;
+      const restartPromise = (async () => {
+        try { await previousRestart; } catch { /* previous restart failed */ }
+        if (serverLifecycle.shutdown) return { success: false, error: SERVER_START_CANCELLED };
+        // A failed start may still be stopping its listener. Follow any
+        // newer attempt another caller installs while we are waiting.
+        let startPromise;
+        do {
+          startPromise = globalThis.__tbMcpStartPromise;
+          if (startPromise) {
+            try { await startPromise; } catch { /* startup failed */ }
+          }
+          if (serverLifecycle.shutdown) return { success: false, error: SERVER_START_CANCELLED };
+        } while (globalThis.__tbMcpStartPromise &&
+                 globalThis.__tbMcpStartPromise !== startPromise);
+        if (applyPref() === false) return { success: true };
+        console.log(logMessage);
+
+        // Remove stale info before yielding so this stop cannot remove a
+        // newer attempt's connection file.
+        removeConnectionInfo();
+        if (globalThis.__tbMcpServer) {
+          const stopServer = globalThis.__tbMcpServer;
+          globalThis.__tbMcpServer = null;
+          stopConnectionInfoRefreshTimer();
+          // Wait for the socket close callback before rebinding the port.
+          try {
+            await new Promise((resolve) => {
+              try { stopServer.stop(resolve); } catch { resolve(); }
+            });
+          } catch { /* ignore */ }
+        }
+        if (serverLifecycle.shutdown) return { success: false, error: SERVER_START_CANCELLED };
+        // Only release the startup attempt this operation waited for.
+        if (globalThis.__tbMcpStartPromise === startPromise) {
+          globalThis.__tbMcpStartPromise = null;
+        }
+
+        console.log(`[MCP] Restarting server...`);
+        return await this.start();
+      })();
+      globalThis.__tbMcpRestartPromise = restartPromise;
+      try {
+        return await restartPromise;
+      } finally {
+        if (globalThis.__tbMcpRestartPromise === restartPromise) {
+          globalThis.__tbMcpRestartPromise = null;
+        }
+      }
+    }
+    // END LISTENER RESTART
+
     return {
       mcpServer: {
         // BEGIN SERVER LIFECYCLE
@@ -16478,6 +16534,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
         // END SERVER LIFECYCLE
 
+        // BEGIN CURRENT AUTH TOKEN API
         getCurrentAuthToken: async function() {
           let authToken = "";
           try {
@@ -16492,6 +16549,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
           }
           return { authToken };
         },
+        // END CURRENT AUTH TOKEN API
 
         // BEGIN OPTIONS ACCESS API
         getAccountAccessConfig: async function() {
@@ -16775,6 +16833,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
         },
         // END PRIVACY OPTIONS API
 
+        // BEGIN STABLE TOKEN OPTIONS
         getStableAuthToken: async function() {
           return { stableAuthToken: getStableAuthTokenPref() };
         },
@@ -16787,13 +16846,17 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
           if (stableAuthToken && !AUTH_TOKEN_PATTERN.test(stableAuthToken)) {
             return { error: "stableAuthToken must be empty or 64 lowercase hex characters" };
           }
-          if (stableAuthToken) {
-            Services.prefs.setStringPref(PREF_STABLE_AUTH_TOKEN, stableAuthToken);
-          } else {
-            try { Services.prefs.clearUserPref(PREF_STABLE_AUTH_TOKEN); } catch { /* ignore */ }
-          }
-          return { success: true, stableAuthToken };
+          const restarted = await restartListener.call(this, () => {
+            // Compare only after earlier restarts and startup settle. If
+            // startup failed, saving the same setting can retry the bind.
+            if (stableAuthToken === getStableAuthTokenPref() && globalThis.__tbMcpServer) return false;
+            if (stableAuthToken) Services.prefs.setStringPref(PREF_STABLE_AUTH_TOKEN, stableAuthToken);
+            else Services.prefs.clearUserPref(PREF_STABLE_AUTH_TOKEN);
+            return true;
+          }, "[MCP] Applying authentication token setting");
+          return restarted.success ? { success: true, stableAuthToken } : restarted;
         },
+        // END STABLE TOKEN OPTIONS
 
         generateAuthToken: async function() {
           return { authToken: generateAuthToken() };
@@ -16812,61 +16875,13 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
           if (typeof listenAll !== "boolean") {
             return { error: "listenAll must be a boolean" };
           }
-          // Serialize settings changes through the entire restart, including
-          // failure cleanup, so another setter cannot bypass a pending stop.
-          const previousRestart = globalThis.__tbMcpRestartPromise;
-          const restartPromise = (async () => {
-            try { await previousRestart; } catch { /* previous restart failed */ }
-            if (serverLifecycle.shutdown) return { success: false, error: SERVER_START_CANCELLED };
-            console.log(`[MCP] setListenAll called with: ${listenAll}`);
-            // A failed start may still be stopping its listener. Follow any
-            // newer attempt another caller installs while we are waiting.
-            let startPromise;
-            do {
-              startPromise = globalThis.__tbMcpStartPromise;
-              if (startPromise) {
-                try { await startPromise; } catch { /* startup failed */ }
-              }
-              if (serverLifecycle.shutdown) return { success: false, error: SERVER_START_CANCELLED };
-            } while (globalThis.__tbMcpStartPromise &&
-                     globalThis.__tbMcpStartPromise !== startPromise);
+          return await restartListener.call(this, () => {
             if (listenAll) {
               Services.prefs.setBoolPref(PREF_LISTEN_ALL, true);
             } else {
               try { Services.prefs.clearUserPref(PREF_LISTEN_ALL); } catch { /* ignore */ }
             }
-
-            // Remove stale info before yielding so this stop cannot remove a
-            // newer attempt's connection file.
-            removeConnectionInfo();
-            if (globalThis.__tbMcpServer) {
-              const stopServer = globalThis.__tbMcpServer;
-              globalThis.__tbMcpServer = null;
-              stopConnectionInfoRefreshTimer();
-              // Wait for the socket close callback before rebinding the port.
-              try {
-                await new Promise((resolve) => {
-                  try { stopServer.stop(resolve); } catch { resolve(); }
-                });
-              } catch { /* ignore */ }
-            }
-            if (serverLifecycle.shutdown) return { success: false, error: SERVER_START_CANCELLED };
-            // Only release the startup attempt this operation waited for.
-            if (globalThis.__tbMcpStartPromise === startPromise) {
-              globalThis.__tbMcpStartPromise = null;
-            }
-
-            console.log(`[MCP] Restarting server...`);
-            return await this.start();
-          })();
-          globalThis.__tbMcpRestartPromise = restartPromise;
-          try {
-            return await restartPromise;
-          } finally {
-            if (globalThis.__tbMcpRestartPromise === restartPromise) {
-              globalThis.__tbMcpRestartPromise = null;
-            }
-          }
+          }, `[MCP] setListenAll called with: ${listenAll}`);
         },
         // END LISTEN ALL SETTER
       }

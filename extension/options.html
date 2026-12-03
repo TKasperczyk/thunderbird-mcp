@@ -312,14 +312,14 @@
 <div class="section">
   <h2>Authentication</h2>
   <div class="token-row">
-    <label for="currentAuthToken">Current session token:</label>
+    <label for="currentAuthToken">Active token:</label>
     <input type="text" id="currentAuthToken" readonly placeholder="Not available">
     <button id="copyAuthTokenBtn" disabled>Copy</button>
     <span id="copyAuthTokenStatus" class="save-status"></span>
   </div>
   <p class="mode-note warning-note">
     Stable token mode keeps the same token across restarts. If the connection file leaks,
-    the token stays valid until you regenerate or clear it. Changes apply next time the MCP server starts.
+    the token stays valid until you regenerate or clear it. Saving or clearing a stable token restarts the MCP listener and updates the active token immediately.
     The stored stable token is cleared on uninstall only while the add-on is enabled (best effort).
     If you disable the add-on before uninstalling, regenerate the token before using it again.
   </p>

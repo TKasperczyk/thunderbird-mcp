@@ -170,11 +170,11 @@ async function saveStableAuthTokenValue(value, successMessage = "Saved.") {
   const stableAuthToken = value.trim();
   setStableAuthTokenStatus("Saving...");
   const result = await browser.mcpServer.setStableAuthToken(stableAuthToken);
+  await Promise.all([loadAuthenticationConfig(), loadServerInfo()]);
   if (result.error) {
     setStableAuthTokenStatus(result.error, true);
     return false;
   }
-  stableAuthTokenInput.value = result.stableAuthToken || "";
   setStableAuthTokenStatus(successMessage);
   return true;
 }
@@ -219,6 +219,8 @@ async function loadAuthenticationConfig() {
     updateStableAuthTokenControls();
     setStableAuthTokenStatus("");
   } catch (e) {
+    currentAuthTokenInput.value = "";
+    copyAuthTokenBtn.disabled = true;
     copyAuthTokenStatus.textContent = "Error loading token: " + e.message;
     copyAuthTokenStatus.className = "save-status error";
     setStableAuthTokenStatus("Error loading setting: " + e.message, true);

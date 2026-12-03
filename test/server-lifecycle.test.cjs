@@ -9,6 +9,7 @@ const { HTTPD_PORT, createHttpdHarness } = require("./helpers/httpd.cjs");
 const { loadPrivacyRuntime, getConstantDeclaration } = require("./helpers/privacy-access.cjs");
 const { createResourceLoader } = require("./helpers/resource-loader.cjs");
 const REFRESH_TIMER_TYPE = 1;
+const DEFAULT_STABLE_TOKEN = "a".repeat(64);
 const HTTP_ACTIVITY = { ACTIVITY_TYPE_HTTP_TRANSACTION: 2, ACTIVITY_SUBTYPE_RESPONSE_HEADER: 0x5004 };
 
 // The existing marker loaders cover individual helpers, not start/status.
@@ -29,7 +30,9 @@ function loadServerLifecycle(overrides = {}) {
 
   // Reuse the access harness's preference services and production helpers, but
   // leave initialization to the real getAPI-scope code below, before start().
-  const access = overrides.accessRuntime || loadPrivacyRuntime({ initialize: false });
+  const access = overrides.accessRuntime || loadPrivacyRuntime({
+    initialize: false, initial: { PREF_STABLE_AUTH_TOKEN: DEFAULT_STABLE_TOKEN },
+  });
 
   const state = {
     attempts: 0,
@@ -310,7 +313,8 @@ function loadServerLifecycle(overrides = {}) {
         },
       },
     },
-    getStableAuthTokenPref: () => "a".repeat(64),
+    AUTH_TOKEN_PATTERN: /^[0-9a-f]{64}$/,
+    getStableAuthTokenPref: () => access.Services.prefs.getStringPref(access.prefNames.PREF_STABLE_AUTH_TOKEN, ""),
     generateAuthToken() {
       if (state.nonceError) throw state.nonceError;
       return (++state.nonce).toString(16).padStart(64, "0");
@@ -375,6 +379,7 @@ function loadServerLifecycle(overrides = {}) {
      this.shutdown = function () { ${markedSnippet("SERVER SHUTDOWN")} };`,
     `this.getAPI = function () {
       ${markedSnippet("SERVER INSTANCE STATE")}
+      ${markedSnippet("LISTENER RESTART")}
       ${getConstantDeclaration("tools")}
       ${getConstantDeclaration("ALL_TOOL_NAMES")}
       ${markedSnippet("TOOL ACCESS STATE")}
@@ -382,6 +387,8 @@ function loadServerLifecycle(overrides = {}) {
         ${markedSnippet("SERVER LIFECYCLE")}
         ${markedSnippet("OPTIONS ACCESS API")}
         ${markedSnippet("LISTEN ALL SETTER")}
+        ${markedSnippet("STABLE TOKEN OPTIONS")}
+        ${markedSnippet("CURRENT AUTH TOKEN API")}
       };
     };
     this.api = this.getAPI();`,
@@ -1504,5 +1511,84 @@ describe("server startup lifecycle", () => {
     assert.deepEqual(state.connection, connection);
     assert.equal(state.attempts, 1);
     assert.equal((await api.getServerInfo()).running, true);
+  });
+});
+
+describe("live stable authentication token rotation", () => {
+  const TOKEN_A = DEFAULT_STABLE_TOKEN;
+  const TOKEN_B = "b".repeat(64);
+
+  function tokenStatus(state, token) {
+    return new Promise(resolve => {
+      let status;
+      state.servers.find(server => server.listening).handlers.get("/")({
+        method: "GET",
+        getHeader: () => `Bearer ${token}`,
+      }, {
+        processAsync() {},
+        setStatusLine(_version, code) { status = code; },
+        setHeader() {},
+        write() {},
+        finish() { resolve(status); },
+      });
+    });
+  }
+
+  it("rebinds with the saved token, rejects the old token, and regenerates when cleared", async () => {
+    const { api, state } = loadServerLifecycle({ accessRuntime: loadPrivacyRuntime({ initialize: false }) });
+    assert.equal((await api.start()).success, true);
+    const original = (await api.getCurrentAuthToken()).authToken;
+    assert.equal((await api.setStableAuthToken(TOKEN_A)).success, true);
+    assert.equal((await api.getCurrentAuthToken()).authToken, TOKEN_A);
+    assert.equal(await tokenStatus(state, TOKEN_A), 405, "authenticated GET reaches method validation");
+    assert.equal(await tokenStatus(state, original), 403);
+    assert.equal((await api.setStableAuthToken(TOKEN_A)).success, true);
+    assert.equal(state.connectionWrites.length, 2, "unchanged active setting does not rebind");
+
+    assert.equal((await api.setStableAuthToken("")).success, true);
+    const generated = (await api.getCurrentAuthToken()).authToken;
+    assert.match(generated, /^[a-f0-9]{64}$/);
+    assert.notEqual(generated, TOKEN_A);
+    assert.notEqual(generated, original);
+    assert.equal(await tokenStatus(state, TOKEN_A), 403);
+    assert.equal(await tokenStatus(state, generated), 405);
+    assert.equal((await api.getStableAuthToken()).stableAuthToken, "");
+  });
+
+  it("serializes the unchanged-token check behind the active startup and a pending A to B to A rotation", async () => {
+    const access = loadPrivacyRuntime({ initialize: false, initial: { PREF_STABLE_AUTH_TOKEN: TOKEN_A } });
+    const { api, state } = loadServerLifecycle({ accessRuntime: access, holdProbes: true, holdStops: true });
+    const startup = api.start();
+    const toB = api.setStableAuthToken(TOKEN_B);
+    const backToA = api.setStableAuthToken(TOKEN_A);
+    await new Promise(setImmediate);
+    assert.equal((await api.getStableAuthToken()).stableAuthToken, TOKEN_A);
+    assert.equal(state.pendingStops.length, 0);
+
+    state.holdProbes = false;
+    state.channels[0].respond();
+    assert.equal((await startup).success, true);
+    await new Promise(setImmediate);
+    assert.equal(state.pendingStops.length, 1);
+    state.pendingStops.shift()();
+    assert.equal((await toB).success, true);
+    await new Promise(setImmediate);
+    assert.equal(state.pendingStops.length, 1, "the queued return to A must stop the B listener");
+    state.pendingStops.shift()();
+    assert.equal((await backToA).success, true);
+    assert.deepEqual(state.connectionWrites.map(({ token }) => token), [TOKEN_A, TOKEN_B, TOKEN_A]);
+    assert.equal(await tokenStatus(state, TOKEN_B), 403);
+    assert.equal(await tokenStatus(state, TOKEN_A), 405);
+  });
+
+  it("can retry a saved token if the rebind failed", async () => {
+    const { api, state } = loadServerLifecycle();
+    assert.equal((await api.start()).success, true);
+    state.importError = new Error("temporary bind failure");
+    assert.equal((await api.setStableAuthToken(TOKEN_B)).success, false);
+    assert.equal((await api.getStableAuthToken()).stableAuthToken, TOKEN_B);
+    state.importError = null;
+    assert.equal((await api.setStableAuthToken(TOKEN_B)).success, true);
+    assert.equal((await api.getCurrentAuthToken()).authToken, TOKEN_B);
   });
 });
