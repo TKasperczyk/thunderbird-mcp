@@ -11,6 +11,7 @@ const { SEND_LATER_NOW, SEND_LATER_READY, SEND_LATER_HEADER_PARSER, makeSendLate
 
 const source = fs.readFileSync(path.resolve(__dirname, "../extension/mcp_server/api.js"), "utf8");
 const DRAFTS_URI = "imap://user@example.test/Drafts";
+const DEFAULT_FCC = "mailbox://nobody@Local%20Folders/Sent";
 const OLD_ID = "old-draft-id";
 const NEW_ID = "new-draft@example.test";
 const OLD_KEY = 1;
@@ -74,6 +75,7 @@ function loadDraftTools(options = {}) {
   const { headerParser, mimeConverter } = loadThunderbirdHeaderParser();
   const identity = Object.hasOwn(options, "identity") ? options.identity : {
     key: "identity-1", email: "sender@example.test", fullName: "Sender", draftFolder: DRAFTS_URI,
+    doFcc: true, fccFolderURI: DEFAULT_FCC,
   };
   const destination = options.destination || folder;
   const sandbox = {
@@ -765,7 +767,6 @@ describe("updateDraft", () => {
   });
 
   for (const [name, headers, error] of [
-    ["custom Fcc", ["Fcc: mailbox://local/Custom-Sent"], /Fcc/],
     ["Reply-To", ["Reply-To: reply@example.test"], /reply-to/i],
     ["disposition receipt", ["Disposition-Notification-To: receipts@example.test"], /disposition-notification-to/i],
     ["return receipt", ["Return-Receipt-To: receipts@example.test"], /return-receipt-to/i],
@@ -779,6 +780,38 @@ describe("updateDraft", () => {
       assertNoComposeSideEffects(h.calls);
     });
   }
+
+  for (const property of ["fccFolderURI", "fccFolder"]) {
+    it(`allows an ordinary draft with the identity's default Fcc from ${property}`, async () => {
+      const h = loadDraftTools({ raw: makeRawDraft(undefined, undefined, [`FCC: ${DEFAULT_FCC}`]) });
+      delete h.identity.fccFolderURI;
+      h.identity[property] = DEFAULT_FCC;
+      const result = await h.update({ subject: "Change" });
+      assert.equal(result.replaceVerified, true, result.error);
+      assert.equal(h.calls.sends[0][3].subject, "Change");
+    });
+  }
+
+  for (const [label, headers, doFcc] of [
+    ["a custom Sent folder", ["Fcc: mailbox://nobody@Local%20Folders/Custom-Sent"], true],
+    ["a no-copy override", ["Fcc: nocopy://"], true],
+    ["duplicate Fcc headers", [`Fcc: ${DEFAULT_FCC}`, `FCC: ${DEFAULT_FCC}`], true],
+    ["a non-empty Fcc with identity copying disabled", [`Fcc: ${DEFAULT_FCC}`], false],
+  ]) {
+    it(`refuses ${label}`, async () => {
+      const h = loadDraftTools({ raw: makeRawDraft(undefined, undefined, headers) });
+      h.identity.doFcc = doFcc;
+      assert.match((await h.update({ subject: "Change" })).error, /custom or multiple Fcc/);
+      assertNoComposeSideEffects(h.calls);
+      assert.deepEqual(h.calls.deletes, []);
+    });
+  }
+
+  it("allows an empty Fcc with identity copying disabled", async () => {
+    const h = loadDraftTools({ raw: makeRawDraft(undefined, undefined, ["Fcc:"]) });
+    h.identity.doFcc = false;
+    assert.equal((await h.update({ subject: "Change" })).replaceVerified, true);
+  });
 
   it("allows default Thunderbird draft settings", async () => {
     const h = loadDraftTools({ raw: makeRawDraft(undefined, undefined, [`${DRAFT_INFO}${Ci.nsIMsgCompSendFormat.Unset}; attachreminder=0`]) });

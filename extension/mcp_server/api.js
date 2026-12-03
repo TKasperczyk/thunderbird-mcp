@@ -13687,9 +13687,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             }
 
             // BEGIN DRAFT HELPERS
-            function getIdentityDraftFolderURI(identity) {
-              // ESR 128 uses draftFolder; newer Thunderbird uses draftsFolderURI.
-              for (const prop of ["draftsFolderURI", "draftFolder"]) {
+            function getIdentityFolderURI(identity, ...properties) {
+              for (const prop of properties) {
                 try {
                   const value = identity?.[prop];
                   const uri = typeof value === "string" ? value : value?.URI;
@@ -13699,6 +13698,10 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 }
               }
               return null;
+            }
+
+            function getIdentityDraftFolderURI(identity) {
+              return getIdentityFolderURI(identity, "draftsFolderURI", "draftFolder");
             }
 
             function isValidMessageIdList(value, maxCount) {
@@ -14309,17 +14312,12 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
                 const unsupportedHeader = ["reply-to", "disposition-notification-to", "return-receipt-to"]
                   .find(name => Object.hasOwn(headers, name));
-                const unpreservable = unsupportedHeader || (headers.fcc?.some(Boolean) && "Fcc") ||
+                const unpreservable = unsupportedHeader ||
                   (headers["x-mozilla-draft-info"]?.some(hasUnsupportedDraftInfo) && "X-Mozilla-Draft-Info");
                 if (unpreservable) {
                   return { error: `The draft has ${unpreservable} settings that updateDraft cannot preserve. Edit it in Thunderbird.` };
                 }
 
-                const { body: oldBody, attachments: existing } = readUpdatableDraftMime(root);
-                if (!root.parts.length && !/base64/i.test(header("content-transfer-encoding"))) {
-                  // The single-part extractor includes the final MIME line break.
-                  oldBody.text = oldBody.text.replace(/\r?\n$/, "");
-                }
                 const { body, isHtml, from } = fields;
                 const parseAddresses = value => MailServices.headerParser.parseEncodedHeaderW(value);
                 const old = {};
@@ -14356,6 +14354,20 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   return { error: "The stored From address differs from the identity's address. Supply from explicitly or edit the draft in Thunderbird." };
                 }
 
+                // Thunderbird stores the default Sent-folder URI in Fcc.
+                // Compare against the stored sender's identity so an explicit
+                // From change cannot hide a prior custom Fcc.
+                const fcc = header("fcc");
+                const defaultFcc = oldIdentity?.doFcc ? getIdentityFolderURI(oldIdentity, "fccFolderURI", "fccFolder") : "";
+                if (headers.fcc?.length > 1 || (fcc && (fcc.startsWith("nocopy://") || fcc !== defaultFcc))) {
+                  return { error: "The draft has custom or multiple Fcc settings that updateDraft cannot preserve. Edit it in Thunderbird." };
+                }
+
+                const { body: oldBody, attachments: existing } = readUpdatableDraftMime(root);
+                if (!root.parts.length && !/base64/i.test(header("content-transfer-encoding"))) {
+                  // The single-part extractor includes the final MIME line break.
+                  oldBody.text = oldBody.text.replace(/\r?\n$/, "");
+                }
                 const useHtml = isHtml ?? oldBody.isHtml;
                 let newBody = body ?? oldBody.text;
                 if (body == null && useHtml !== oldBody.isHtml) {
