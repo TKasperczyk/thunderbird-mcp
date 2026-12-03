@@ -24,7 +24,7 @@ const attachmentSnippets = [
 // validation.test.cjs makeOutboundMailRuntime and makeMockLocalFile, both
 // local to that suite. Reuse their in-memory XPCOM pattern in a small shared
 // fixture with real conversion, path policy, base64, and native descriptors.
-function makeDirectSendAttachments() {
+function makeDirectSendAttachments({ fileSizes = {} } = {}) {
   const calls = {
     fileAccesses: [],
     directoryAccesses: [],
@@ -65,7 +65,7 @@ function makeDirectSendAttachments() {
       },
       get fileSize() {
         calls.fileAccesses.push(["fileSize", this.path]);
-        return calls.tempFiles.get(this.path)?.length ?? 6;
+        return calls.tempFiles.get(this.path)?.length ?? fileSizes[this.path] ?? 6;
       },
       create(type) {
         assert.equal(type, 1);

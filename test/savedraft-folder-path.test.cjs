@@ -52,6 +52,7 @@ function loadSaveDraft(identity, options = {}) {
     setComposeIdentity: (p) => { p.identity = identity; return null; },
     resolveComposeFormat: () => ({ useHtml: false, format: 1 }),
     buildBodyWithSignature: body => body || "",
+    materializeAttachmentDescs: descs => descs,
     filePathsToAttachDescs: () => ({ descs: [], failed: [] }),
     getAccessibleFolder(uri) {
       lookups.push(uri);
@@ -68,6 +69,7 @@ function loadSaveDraft(identity, options = {}) {
 
   vm.createContext(sandbox);
   vm.runInContext([
+    snippet("OUTBOUND INLINE IMAGE HELPERS"), snippet("CUSTOM HEADER HELPERS"), snippet("OUTBOUND ATTACHMENT LIMITS"),
     snippet("MESSAGE ID LOOKUP HELPERS"),
     snippet("DRAFT HELPERS"),
     snippet("SAVE DRAFT TOOL"),

@@ -76,6 +76,7 @@ function loadSaveDraft(options = {}) {
       return body || "";
     },
     getAccessibleFolder: uri => ({ folder: { URI: uri } }),
+    materializeAttachmentDescs: descs => descs,
     filePathsToAttachDescs() {
       calls.attachments++;
       return { descs: [], failed: [] };
@@ -89,6 +90,7 @@ function loadSaveDraft(options = {}) {
 
   vm.createContext(sandbox);
   vm.runInContext([
+    snippet("OUTBOUND INLINE IMAGE HELPERS"), snippet("CUSTOM HEADER HELPERS"), snippet("OUTBOUND ATTACHMENT LIMITS"),
     snippet("TWO DIGIT PADDING"),
     snippet("DIRECT SEND ENCRYPTION GUARD"),
     snippet("MESSAGE ID LOOKUP HELPERS"),

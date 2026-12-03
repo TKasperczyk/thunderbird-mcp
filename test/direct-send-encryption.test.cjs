@@ -138,7 +138,6 @@ function loadEncryptionTools(options = {}) {
     filePathsToAttachDescs: attachments.convert,
     materializeAttachmentDescs: attachments.materialize,
     descsToMsgAttachments: attachments.toNative,
-    buildBodyWithSignature: body => body,
     getDirectQuoteContent: () => ({ body: "Original text" }),
     getReplyAllCcRecipients: () => "",
     rawMessageHasForwardableParts: () => false,
@@ -155,6 +154,7 @@ function loadEncryptionTools(options = {}) {
   };
   vm.createContext(sandbox);
   vm.runInContext([
+    snippet("OUTBOUND INLINE IMAGE HELPERS"), snippet("MIME CONTENT TYPE HELPER"), snippet("COMPOSE SIGNATURE HELPERS"), snippet("OUTBOUND ATTACHMENT LIMITS"),
     snippet("BOUNDED REFRESH HELPERS"), snippet("MESSAGE ID LOOKUP HELPERS"),
     snippet("TWO DIGIT PADDING"),
     snippet("COMPOSE IDENTITY HELPER"), snippet("COMPOSE FORMAT HELPER"),

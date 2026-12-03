@@ -210,7 +210,7 @@ describe('Tool result serialization', () => {
 
 describe('Bridge attachment tool routing', () => {
   it('routes each production attachment argument through bridge inlining', () => {
-    const fields = ['attachments', 'addAttachments'];
+    const fields = ['attachments', 'inlineImages', 'addAttachments'];
     for (const tool of loadToolSchema().buildTools()) {
       const attachmentFields = fields.filter(field => tool.inputSchema.properties[field]);
       assert.deepEqual(ATTACHMENT_TOOL_FIELDS.get(tool.name) || [], attachmentFields, tool.name);
@@ -243,6 +243,69 @@ describe('Bridge attachment path policy', () => {
       }
     );
     assert.deepEqual(args.attachments, [sensitivePath]);
+  });
+
+  it('preserves inline image metadata and only forwards image MIME guesses', async () => {
+    const png = path.join(root, 'photo.png');
+    const pdf = path.join(root, 'report.pdf');
+    for (const file of [png, pdf]) fs.writeFileSync(file, 'image fixture');
+    const args = { attachments: [pdf], inlineImages: [
+      { path: png, cid: 'logo' },
+      { path: pdf, cid: 'banner', name: 'banner.gif', contentType: 'image/gif' },
+      { path: pdf, cid: 'no-guess' },
+    ] };
+    await inlineAttachmentPaths(args, { fields: ['attachments', 'inlineImages'] });
+    const base64 = Buffer.from('image fixture').toString('base64');
+    assert.deepEqual(args.attachments, [{ name: 'report.pdf', contentType: 'application/pdf', base64 }]);
+    assert.deepEqual(args.inlineImages, [
+      { cid: 'logo', name: 'photo.png', contentType: 'image/png', base64 },
+      { cid: 'banner', name: 'banner.gif', contentType: 'image/gif', base64 },
+      { cid: 'no-guess', name: 'report.pdf', base64 },
+    ]);
+  });
+
+  it('rejects inlineImages strings and excess combined parts before touching the filesystem', async () => {
+    const options = {
+      fields: ['attachments', 'inlineImages'],
+      fsImpl: new Proxy({}, { get() { assert.fail('unexpected filesystem access'); } }),
+    };
+    for (const inlineImages of ['[]', '{"path":"photo.png"}', {}, null]) {
+      await assert.rejects(inlineAttachmentPaths({ inlineImages }, options), /inlineImages must be an array/);
+    }
+    const attachments = Array(20).fill('/photos/photo.png');
+    const inlineImages = [{ cid: 'photo', path: '/photos/photo.png' }];
+    await assert.rejects(inlineAttachmentPaths({ attachments, inlineImages }, options), /21 exceeds the 20/);
+  });
+
+  it('shares the byte budget across attachments and inline images before opening a file', async () => {
+    const fields = ['attachments', 'inlineImages'];
+    const size = 17 * 1024 * 1024;
+    const files = ['first.txt', 'second.txt', 'photo.png'].map(name => {
+      const file = path.join(root, name);
+      fs.writeFileSync(file, '');
+      fs.truncateSync(file, size);
+      return file;
+    });
+    const fsImpl = { ...fs, promises: { ...fs.promises, open() { assert.fail('unexpected file open'); } } };
+    const attachments = files.slice(0, 2);
+    const inlineImages = [{ cid: 'photo', path: files[2] }];
+    await assert.rejects(inlineAttachmentPaths({ attachments, inlineImages }, { fields, fsImpl }), /50 MB aggregate/);
+  });
+
+  it('checks inline image paths against the same sensitive-path and hard-link rules', async t => {
+    const options = { fields: ['attachments', 'inlineImages'] };
+    const check = file => inlineAttachmentPaths({ inlineImages: [{ cid: 'photo', path: file }] }, options);
+    await assert.rejects(check(path.join(root, '.ssh', 'id_rsa')), /Sensitive attachment path blocked/);
+    const file = path.join(root, 'photo.png');
+    const alias = path.join(root, 'alias.png');
+    fs.writeFileSync(file, 'linked image');
+    try {
+      fs.linkSync(file, alias);
+    } catch (error) {
+      if (['EPERM', 'EACCES', 'ENOTSUP', 'EXDEV'].includes(error.code)) return t.skip(`hard links unavailable: ${error.code}`);
+      throw error;
+    }
+    await assert.rejects(check(alias), /Attachment has multiple hard links/);
   });
 
   it('uses the same normalized deny-list rules for Windows paths', () => {

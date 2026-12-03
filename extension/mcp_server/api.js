@@ -1084,6 +1084,7 @@ const MAX_BASE64_SIZE = 25 * 1024 * 1024; // 25 MB limit for inline base64 data 
 const MAX_FILE_PATH_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 const MAX_TOTAL_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 const MAX_ATTACHMENTS_PER_MESSAGE = 20;
+const MAX_CUSTOM_HEADERS = 10;
 // END OUTBOUND ATTACHMENT LIMITS
 // Must be large enough to carry MAX_BASE64_SIZE plus JSON-RPC framing overhead.
 // The httpd.sys.mjs pre-buffer cap uses the same value.
@@ -2662,6 +2663,35 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
     function buildTools() {
       const getMessagesLimit = getConfiguredGetMessagesLimit();
       const fullRecipientsDescription = 'If true, return complete recipients and ccList. By default, each list shows the first 3 addresses plus "(+N more)". Matching uses full headers; getMessage and the header readers always return full lists.';
+      const inlineImagesSchema = {
+        type: "array",
+        maxItems: MAX_ATTACHMENTS_PER_MESSAGE,
+        description: "Images embedded in the HTML body. Use isHtml: true and reference each case-sensitive cid with an img src such as cid:logo@example.test. Shares the 20-part and 50 MiB decoded limits with attachments. Unavailable with skipReview: true. Re-supply inline images when replacing a draft.",
+        items: {
+          type: "object",
+          properties: {
+            cid: { type: "string", description: "Content-ID using ASCII letters, digits, dot, underscore, hyphen or @." },
+            name: { type: "string", description: "Image filename, defaulting to the path basename or cid." },
+            contentType: { type: "string", description: "Image MIME type, inferred from the filename if omitted." },
+            path: { type: "string", minLength: 1, description: "Absolute image file path." },
+            base64: { type: "string", contentEncoding: "base64" },
+          },
+          required: ["cid"],
+          oneOf: [{ type: "object", required: ["path"] }, { type: "object", required: ["base64"] }],
+          additionalProperties: false,
+        },
+      };
+      const customHeadersSchema = {
+        type: "array",
+        maxItems: MAX_CUSTOM_HEADERS,
+        description: "Extra X- headers. Names use ASCII letters, digits and hyphens and must be unique regardless of case. Thunderbird, Send Later, Enigmail and OpenPGP draft headers are reserved. Each line including the name, colon, space and printable ASCII value is limited to 998 characters.",
+        items: {
+          type: "object",
+          properties: { name: { type: "string" }, value: { type: "string" } },
+          required: ["name", "value"],
+          additionalProperties: false,
+        },
+      };
       const attendeeSchema = {
         type: "object",
         properties: {
@@ -2944,6 +2974,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             bcc: { type: "string", description: "BCC recipients (comma-separated)" },
             isHtml: { type: "boolean", description: "True for HTML, false for plain text; omitted/null follows the identity preference." },
             from: { type: "string", description: "Sender identity (email address or identity ID from listAccounts)" },
+            headers: customHeadersSchema,
+            inlineImages: inlineImagesSchema,
             skipReview: { type: "boolean", description: "Request direct sending without a compose window. Honored only when the user explicitly disables the default-on skipReview safety block (default: false)." },
             includeSignature: { type: "boolean", default: true, description: "Append the identity signature when skipReview is true (default: true). Set false if the body already includes it. Compose review windows use Thunderbird's signature preferences." },
             attachments: {
@@ -2992,6 +3024,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             bcc: { type: "string", description: "BCC recipients (comma-separated)" },
             isHtml: { type: "boolean", description: "Set to true if body contains HTML markup (default: false)" },
             from: { type: "string", description: "Sender identity (email address or identity ID from listAccounts)" },
+            headers: customHeadersSchema,
+            inlineImages: inlineImagesSchema,
             includeSignature: { type: "boolean", description: "Append the identity signature. Defaults to true for a new draft and false when replacing a draft, whose body may already include it. Set false for a body with its own signature, or true to append one explicitly." },
             inReplyTo: { type: "string", minLength: 5, maxLength: 998, description: "One bracketed Message-ID, e.g. <id@example.com>, at most 998 characters, without whitespace or control characters. Invalid input is rejected, never repaired. Sets In-Reply-To and defaults References to this ID. Subject and quoted text remain the caller's responsibility." },
             references: { type: "string", minLength: 5, maxLength: 16384, description: "Up to 100 bracketed Message-IDs separated by single ASCII spaces, oldest first; at most 998 characters per ID and 16384 total. No whitespace within IDs or control characters. Invalid input is rejected. Defaults to inReplyTo when omitted; may also be supplied independently." },
@@ -3285,7 +3319,10 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             cc: { type: "string", description: "CC recipients (comma-separated)" },
             bcc: { type: "string", description: "BCC recipients (comma-separated)" },
             from: { type: "string", description: "Sender identity (email address or identity ID from listAccounts)" },
+            headers: customHeadersSchema,
+            inlineImages: inlineImagesSchema,
             skipReview: { type: "boolean", description: "Request direct sending without a compose window. Honored only when the user explicitly disables the default-on skipReview safety block (default: false)." },
+            includeSignature: { type: "boolean", description: "Include the identity signature on direct sends (skipReview: true). If omitted, uses the identity preference for replies. Thunderbird controls review windows and drafts." },
             saveAsDraft: { type: "boolean", description: "Build a native reply, save it to the current compose identity's accessible Drafts-flagged folder, and close the window without sending (default: false). Requires saveDraft to be enabled; cannot be combined with skipReview. Protected or unverifiable originals require a review window, even with encrypted-message access enabled. A save timeout reports an uncertain outcome; check Drafts before retrying." },
             attachments: {
               type: "array",
@@ -3332,7 +3369,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             cc: { type: "string", description: "CC recipients (comma-separated)" },
             bcc: { type: "string", description: "BCC recipients (comma-separated)" },
             from: { type: "string", description: "Sender identity (email address or identity ID from listAccounts)" },
+            headers: customHeadersSchema,
             skipReview: { type: "boolean", description: "Request direct sending without a compose window. Honored only when the user explicitly disables the default-on skipReview safety block (default: false)." },
+            includeSignature: { type: "boolean", description: "Include the identity signature on direct sends (skipReview: true). If omitted, uses the identity preference for forwards. Thunderbird controls review windows and drafts." },
             attachments: {
               type: "array",
               maxItems: MAX_ATTACHMENTS_PER_MESSAGE,
@@ -5021,6 +5060,12 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
              * decoding, writing, or creating native attachments. The execution
              * wrapper below materializes only a completely accepted inspection.
              */
+            // BEGIN MIME CONTENT TYPE HELPER
+            function normalizeAttachmentContentType(contentType) {
+              return String(contentType || "").split(";", 1)[0].trim().toLowerCase();
+            }
+            // END MIME CONTENT TYPE HELPER
+
             // BEGIN OUTBOUND ATTACHMENT CONVERSION
             function inspectComposeAttachments(filePaths) {
               const descs = [];
@@ -5270,6 +5315,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   }
                   const desc = { url: Services.io.newFileURI(tmpFile).spec, name: entry.name || entry.filename, size: tmpFile.fileSize };
                   if (entry.contentType) desc.contentType = entry.contentType;
+                  if (entry.cid) desc.cid = entry.cid;
                   materialized.push(desc);
                 }
                 descsToMsgAttachments(materialized);
@@ -5293,6 +5339,130 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             }
             // END OUTBOUND ATTACHMENT CONVERSION
 
+            // BEGIN OUTBOUND INLINE IMAGE HELPERS
+            const OUTBOUND_IMAGE_TYPES = {
+              png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif",
+              webp: "image/webp", svg: "image/svg+xml", bmp: "image/bmp", ico: "image/x-icon",
+              tif: "image/tiff", tiff: "image/tiff", avif: "image/avif", heic: "image/heic",
+            };
+            const INLINE_IMAGE_REWRITE_ERROR = "inlineImages references exceed the 50 MiB base64-equivalent budget for expanded HTML. Reduce the image sizes or repeated references.";
+
+            // Match actual URL attributes, including unquoted values. Skip
+            // comments, raw-text elements and lookalikes inside other attributes.
+            const COMPOSE_HTML_TAG = /<!--[\s\S]*?(?:-->|$)|<(script|style|textarea|title)\b(?:[^"'<>]|"[^"]*"|'[^']*')*>[\s\S]*?(?:<\/\1\s*>|$)|<([a-z][a-z0-9:-]*)(?=[\s/>])((?:[^"'<>]|"[^"]*"|'[^']*')*)>/gi;
+            const COMPOSE_HTML_ATTRIBUTE = /([^\s"'<>/=]+)(\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+            const EMBEDDED_ATTRIBUTE = new Map([["img", "src"], ["a", "href"], ["body", "background"]]);
+
+            function mapInlineImageReferences(body, getUrl) {
+              return body.replace(COMPOSE_HTML_TAG, (tag, _rawText, tagName, attributes) => {
+                const expected = EMBEDDED_ATTRIBUTE.get(tagName?.toLowerCase());
+                if (!expected) return tag;
+                const updated = attributes.replace(COMPOSE_HTML_ATTRIBUTE, (attribute, name, assignment, doubleQuoted, singleQuoted, unquoted) => {
+                  if (name.toLowerCase() !== expected || !assignment) return attribute;
+                  const cid = /^cid:([A-Za-z0-9._@-]+)$/i.exec(doubleQuoted ?? singleQuoted ?? unquoted)?.[1];
+                  const url = cid && getUrl(cid);
+                  return url ? `${name}="${url}"` : attribute;
+                });
+                return updated === attributes ? tag : `<${tagName}${updated}>`;
+              });
+            }
+
+            function validateInlineImageMode(inlineImages, isHtml, skipReview) {
+              if (inlineImages === undefined) return false;
+              if (!Array.isArray(inlineImages)) throw new Error("inlineImages must be an array");
+              if (!inlineImages.length) return false;
+              if (skipReview) throw new Error("inlineImages cannot be used with skipReview: true. Open a review window or save a draft.");
+              if (isHtml !== true) throw new Error("inlineImages require isHtml: true");
+              return true;
+            }
+
+            function inspectOutboundParts(attachments, inlineImages, body, { rewriteBody = false } = {}) {
+              if (!inlineImages?.length) {
+                return { descs: filePathsToAttachDescs(attachments, { dryRun: true }).descs, images: [] };
+              }
+              const entries = Array.isArray(attachments) ? attachments : attachments == null ? [] : null;
+              if (!entries) throw new Error("attachments must be an array");
+              if (entries.length + inlineImages.length > MAX_ATTACHMENTS_PER_MESSAGE) {
+                throw new Error(`attachments and inlineImages share a ${MAX_ATTACHMENTS_PER_MESSAGE}-part limit`);
+              }
+              const seen = new Set();
+              const plans = inlineImages.map(image => {
+                if (!image || typeof image !== "object" || Array.isArray(image) ||
+                    Object.keys(image).some(key => !["cid", "name", "contentType", "path", "base64"].includes(key))) {
+                  throw new Error("Invalid inlineImages entry. Supply cid and either path or base64.");
+                }
+                const { cid, name, contentType, path, base64 } = image;
+                if (typeof cid !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._@-]{0,199}$/.test(cid)) {
+                  throw new Error("inlineImages entry has an invalid cid");
+                }
+                if (seen.has(cid)) throw new Error(`Duplicate inlineImages cid: ${cid}`);
+                seen.add(cid);
+                const validString = value => typeof value === "string" && value.trim();
+                if ((path === undefined) === (base64 === undefined) ||
+                    (path !== undefined && !validString(path)) || (base64 !== undefined && !validString(base64))) {
+                  throw new Error(`inlineImages cid:${cid} needs exactly one path or base64 value`);
+                }
+                if (name !== undefined && (typeof name !== "string" || !name.trim() || /\p{Cc}/u.test(name))) {
+                  throw new Error(`inlineImages cid:${cid} has an invalid name`);
+                }
+                const basename = path?.split(/[\\/]/).pop();
+                const imageName = name ?? (basename || cid);
+                const guess = filename => OUTBOUND_IMAGE_TYPES[filename?.match(/\.([a-z0-9]+)$/i)?.[1]?.toLowerCase()];
+                const type = contentType === undefined ? (guess(imageName) || guess(basename)) : normalizeAttachmentContentType(contentType);
+                if (!/^image\/[a-z0-9][a-z0-9.+-]*$/.test(type || "")) {
+                  throw new Error(`inlineImages cid:${cid} requires an image/* contentType or a recognizable image extension`);
+                }
+                return { cid, name: imageName, contentType: type, input: path ?? { name: imageName, contentType: type, base64 } };
+              });
+              const references = new Map();
+              mapInlineImageReferences(body || "", cid => {
+                if (seen.has(cid)) references.set(cid, (references.get(cid) || 0) + 1);
+              });
+              for (const cid of seen) {
+                if (!references.has(cid)) throw new Error(`inlineImages cid:${cid} must be referenced in the HTML body`);
+              }
+              // Inspect all parts together before decoding, reading image data or writing temp files.
+              const { descs } = filePathsToAttachDescs([...entries, ...plans.map(image => image.input)], { dryRun: true });
+              let expandedBytes = 0;
+              const images = descs.slice(entries.length).map((desc, index) => {
+                const { cid, name, contentType } = plans[index];
+                const imageDesc = { ...desc, cid, name, contentType };
+                if (rewriteBody) {
+                  const filename = encodeURIComponent(name).replace(/['()*]/g, char => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
+                  imageDesc.dataPrefix = `data:${contentType};filename=${filename};base64,`;
+                  expandedBytes += references.get(cid) * (imageDesc.dataPrefix.length + getBase64EncodedSize(desc.size));
+                  if (expandedBytes > getBase64EncodedSize(MAX_TOTAL_ATTACHMENT_BYTES)) throw new Error(INLINE_IMAGE_REWRITE_ERROR);
+                }
+                return imageDesc;
+              });
+              return { descs: descs.slice(0, entries.length), images };
+            }
+
+            function rewriteInlineImageUrls(body, images) {
+              if (!images.length) return body;
+              const urls = new Map();
+              for (const image of images) {
+                let base64 = image.inlineBase64;
+                if (!base64) {
+                  const file = Services.io.newURI(image.url).QueryInterface(Ci.nsIFileURL).file;
+                  const stream = Cc["@mozilla.org/network/file-input-stream;1"].createInstance(Ci.nsIFileInputStream);
+                  try {
+                    stream.init(file, -1, 0, 0);
+                    const bytes = readMessageStreamFully(stream, image.size);
+                    if (bytes.length !== image.size) throw new Error("image size changed after preflight");
+                    base64 = encodeByteStringToBase64(bytes);
+                  } catch (error) {
+                    throw new Error(`Could not read inlineImages cid:${image.cid}: ${error.message || error}`, { cause: error });
+                  } finally {
+                    try { stream.close(); } catch { /* The stream may not have opened. */ }
+                  }
+                }
+                urls.set(image.cid, image.dataPrefix + base64);
+              }
+              return mapInlineImageReferences(body, cid => urls.get(cid));
+            }
+            // END OUTBOUND INLINE IMAGE HELPERS
+
             /**
              * Converts attachment descriptors to nsIMsgAttachment objects.
              * Shared by the new-compose path (composeFields.addAttachment),
@@ -5314,6 +5484,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   att.name = desc.name;
                   if (desc.size != null) att.size = desc.size;
                   if (desc.contentType) att.contentType = desc.contentType;
+                  if (desc.cid) att.contentId = desc.cid;
                   desc.msgAttachment = att;
                   result.push(att);
                 } catch (e) {
@@ -5426,11 +5597,11 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             }
 
             // BEGIN COMPOSE HTML FRAGMENT
-            function formatBodyFragmentHtml(body, isHtml) {
+            function formatBodyFragmentHtml(body, isHtml, hasInlineImages = false) {
               const formatted = formatBodyHtml(body, isHtml);
               if (!isHtml) return formatted;
               if (!formatted) return "";
-              if (truncateHtmlForParsing(formatted).truncated) return escapeHtml(stripHtml(formatted)).replace(/\n/g, "<br>");
+              if (!hasInlineImages && truncateHtmlForParsing(formatted).truncated) return escapeHtml(stripHtml(formatted)).replace(/\n/g, "<br>");
 
               const needsParsing = /<(?:html|body|head)\b/i.test(formatted) || /\bmoz-signature\b/i.test(formatted);
               if (!needsParsing) return formatted;
@@ -5513,9 +5684,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               return !shouldMove;
             }
 
-            function insertReplyBodyIntoComposeWindow(composeWin, body, isHtml) {
+            function insertReplyBodyIntoComposeWindow(composeWin, body, isHtml, bodyFragment) {
               if (!composeWin || !body) return;
-              const fragment = formatBodyFragmentHtml(body, isHtml);
+              const fragment = bodyFragment ?? formatBodyFragmentHtml(body, isHtml);
               if (!fragment) return;
 
               const browser = typeof composeWin.getBrowser === "function" ? composeWin.getBrowser() : null;
@@ -5691,7 +5862,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               return header;
             }
 
-            async function openComposeWindowWithCustomizations(msgComposeParams, originalMsgURI, compType, identity, body, isHtml, to, cc, bcc, attachDescs, afterInsert, checkAccess) {
+            async function openComposeWindowWithCustomizations(msgComposeParams, originalMsgURI, compType, identity, body, isHtml, to, cc, bcc, attachDescs, afterInsert, checkAccess, customHeaders = [], bodyFragment) {
               const nativeOpen = shouldUseDirectComposeOpen(compType);
               let releaseOpen = null;
               let nativeOpenStarted = false;
@@ -5832,8 +6003,10 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
                           try {
                             checkAccess?.();
+                            // Native forward windows create their own compose fields.
+                            if (customHeaders.length) applyCustomHeaders(composeWin.gMsgCompose.compFields, customHeaders);
                             applyComposeRecipientOverrides(composeWin, identity, to, cc, bcc);
-                            insertReplyBodyIntoComposeWindow(composeWin, body, isHtml);
+                            insertReplyBodyIntoComposeWindow(composeWin, body, isHtml, bodyFragment);
                             addAttachmentsToComposeWindow(composeWin, attachDescs);
                             if (typeof afterInsert === "function") {
                               // The follow-up step owns its own timeout; stop the
@@ -5940,7 +6113,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
              * NS_ERROR_XPC_NOT_ENOUGH_ARGS, fall back to the legacy 18-arg call.
              */
             // BEGIN DIRECT SEND HELPER
-            function sendMessageDirectly(composeFields, identity, attachDescs, originalMsgURI, compType, deliverMode, bodyType, deadline = Infinity) {
+            function sendMessageDirectly(composeFields, identity, attachDescs, originalMsgURI, compType, deliverMode, bodyType, deadline = Infinity, embeddedImages = []) {
               if (!identity) {
                 return Promise.resolve({ error: "No identity available for direct send" });
               }
@@ -5955,6 +6128,11 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 let settled = false;
                 let creationFulfilled = false;
                 let copiedKey;
+                let gatheredEmbeddedImages = !embeddedImages.length;
+                const missingEmbeddedImages = () => ({
+                  error: "Thunderbird did not collect inlineImages while saving. Check Drafts before retrying.",
+                  saveOutcome: "uncertain",
+                });
                 const settle = (result) => {
                   if (!settled) {
                     settled = true;
@@ -5968,6 +6146,10 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 const timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
                 timer.initWithCallback({
                   notify() {
+                    if (!gatheredEmbeddedImages) {
+                      settle(missingEmbeddedImages());
+                      return;
+                    }
                     if (isDraft) {
                       settle({
                         error: creationFulfilled
@@ -5984,8 +6166,21 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 }, timeoutMs, Ci.nsITimer.TYPE_ONE_SHOT);
 
                 try {
-                  const msgSend = Cc["@mozilla.org/messengercompose/send;1"]
-                    .createInstance(Ci.nsIMsgSend);
+                  let msgSend;
+                  if (embeddedImages.length) {
+                    const { MessageSend } = ChromeUtils.importESModule("resource:///modules/MessageSend.sys.mjs");
+                    msgSend = new MessageSend();
+                    if (typeof msgSend._gatherEmbeddedAttachments !== "function") {
+                      throw new Error("This Thunderbird version cannot save windowless drafts with inlineImages (requires Thunderbird 128+).");
+                    }
+                    const embeddedAttachments = descsToMsgAttachments(embeddedImages);
+                    msgSend._gatherEmbeddedAttachments = () => {
+                      gatheredEmbeddedImages = true;
+                      return { embeddedAttachments, embeddedObjects: [] };
+                    };
+                  } else {
+                    msgSend = Cc["@mozilla.org/messengercompose/send;1"].createInstance(Ci.nsIMsgSend);
+                  }
 
                   // Populate sender fields from identity (normally done by compose window)
                   if (identity.email) {
@@ -6062,12 +6257,31 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                       if (mode === Ci.nsIMsgCompDeliverMode.Now) return;
                       timer.cancel();
                       if (Components.isSuccessCode(status)) {
-                        copySuccess({ success: true, message: "Saved" });
+                        if (gatheredEmbeddedImages) copySuccess({ success: true, message: "Saved" });
+                        else settle(missingEmbeddedImages());
                       } else {
                         settle({ error: `Save failed (status: 0x${status.toString(16)})` });
                       }
                     },
                   };
+
+                  if (embeddedImages.length) {
+                    // A JS-created MessageSend holds a plain JS listener, so
+                    // its XPConnect interface checks miss the copy callback.
+                    // Relay the native copy result while preserving recovery
+                    // and cleanup on the MessageSend instance.
+                    const notifyCopy = msgSend.notifyListenerOnStopCopy;
+                    if (typeof notifyCopy !== "function") {
+                      throw new Error("Thunderbird cannot confirm a windowless draft copy with inlineImages.");
+                    }
+                    msgSend.notifyListenerOnStopCopy = status => {
+                      notifyCopy.call(msgSend, status);
+                      if (Components.isSuccessCode(status)) {
+                        listener.setMessageKey(msgSend.messageKey);
+                        listener.onStopCopy(status);
+                      }
+                    };
+                  }
 
                   // Common args shared by both signatures (positions 1-10)
                   const commonArgs = [
@@ -6118,7 +6332,10 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     sendResult.then(
                       () => {
                         creationFulfilled = true;
-                        if (mode === Ci.nsIMsgCompDeliverMode.Later) {
+                        if (!gatheredEmbeddedImages) {
+                          timer.cancel();
+                          settle(missingEmbeddedImages());
+                        } else if (mode === Ci.nsIMsgCompDeliverMode.Later) {
                           timer.cancel();
                           copySuccess({ success: true });
                         }
@@ -6196,6 +6413,26 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 getComposeBase64Size(2 * bytes));
             }
 
+            const BASE64_APPLICATION_TYPES = new Set([
+              "application/octet-stream", "application/pdf", "application/zip", "application/gzip",
+              "application/x-gzip", "application/x-7z-compressed", "application/x-rar-compressed",
+              "application/vnd.rar", "application/x-tar", "application/x-bzip2", "application/x-xz",
+              "application/msword", "application/vnd.ms-excel", "application/vnd.ms-powerpoint",
+              "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+              "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+              "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+              "application/vnd.oasis.opendocument.text", "application/vnd.oasis.opendocument.spreadsheet",
+              "application/vnd.oasis.opendocument.presentation", "application/font-woff",
+            ]);
+            // MimeEncoder also treats these image formats as potentially textual.
+            const TEXTUAL_IMAGE_TYPE = /^image\/(?:svg\+xml|(?:x-)?xbm|x-(?:bitmap|p[bgp]m|portable-[a-z]+|xbitmap|xpixmap|xpm))$/;
+            function usesBase64Attachment(contentType) {
+              const type = normalizeAttachmentContentType(contentType);
+              return /^(?:audio|video)\//.test(type) ||
+                (type.startsWith("image/") && !TEXTUAL_IMAGE_TYPE.test(type)) ||
+                BASE64_APPLICATION_TYPES.has(type);
+            }
+
             function estimateComposeSize(plan) {
               const { identity, body, headers = [], attachments = [], useHtml = false } = plan;
               const inheritedRawBytes = Object.hasOwn(plan, "inheritedRawBytes") ? plan.inheritedRawBytes : 0;
@@ -6239,21 +6476,16 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               let bytes = COMPOSE_SIZE_FIXED_BYTES + 4 * getComposeTextSize(headerBytes);
               // Reserve an HTML part and its possible generated plain alternative.
               bytes += getComposeTextSize(textBytes(body) * (useHtml ? 3 : 1));
-              // The complete raw snapshot bounds inherited attachment bytes and
-              // headers before re-encoding. Gloda's allUserAttachments excludes
-              // attachments inside an attached message, so their bytes are not
-              // repeated. The final quote is measured in body above, including
-              // charset conversion, escaping and quote prefixes; applying those
-              // expansions to every raw attachment byte would double-count them.
+              // Only used when a forward has an attachment with an unknown decoded size.
               bytes += getComposeTextSize(validSize(inheritedRawBytes));
               for (const attachment of attachments) {
-                const size = validSize(attachment.size);
+                const size = validSize(attachment.size ?? (inheritedRawBytes ? 0 : undefined));
                 bytes += COMPOSE_SIZE_PART_BYTES;
                 bytes += 2 * getComposeTextSize(textBytes(attachment.name) + textBytes(attachment.contentType ?? "")
                   + textBytes(attachment.url ?? ""));
                 // Only a known binary type guarantees base64. Path/type inference
                 // and textual attachments need the QP worst case instead.
-                bytes += attachment.contentType === "application/octet-stream"
+                bytes += usesBase64Attachment(attachment.contentType)
                   ? getComposeBase64Size(size) : getComposeTextSize(size);
               }
               if (identity.attachVCard) {
@@ -6261,6 +6493,12 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 bytes += COMPOSE_SIZE_PART_BYTES + getComposeTextSize(textBytes(identity.escapedVCard));
               }
               return validSize(Math.ceil(bytes * COMPOSE_SIZE_MARGIN));
+            }
+
+            function assessMaterializedComposeSize(plan, materialized) {
+              const attachments = plan.attachments.map((desc, index) => index < materialized.length
+                ? { ...desc, size: materialized[index].size } : desc);
+              return assessComposeSize({ ...plan, attachments });
             }
 
             function assessComposeSize(plan) {
@@ -6859,19 +7097,11 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             }
 
             /**
-             * Builds the trailing signature fragment for a body we compose
-             * ourselves.
-             *
-             * Thunderbird inserts signatures from its compose window only
-             * (gMsgCompose reads htmlSigText/sig_file and honours sig_bottom).
-             * Neither saveDraft's nsIMsgSend nor skipReview's windowless
-             * nsIMsgCompose has an editor to insert a signature, so new mail
-             * and drafts append it here. New messages carry no quote, so
-             * sig_bottom does not apply: the signature always goes last.
-             *
-             * Returns "" when the identity has no signature.
+             * Builds the signature for a windowless compose body. A signature
+             * above a quote cannot contain the delimiter that marks everything
+             * below it as signature text for the recipient's mail client.
              */
-            function buildSignatureFragment(identity, useHtml, reviewSignature) {
+            function buildSignatureFragment(identity, useHtml, { reviewSignature, aboveQuote = false, hasBody = true } = {}) {
               const sig = getIdentitySignature(identity, reviewSignature);
               if (!sig) return "";
               // Do not follow resources in HTML signatures. Their contents (and
@@ -6881,22 +7111,26 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 reviewSignature.excluded = true;
               }
 
-              const asText = sig.isHtmlSig ? htmlSignatureToPlainText(sig.content) : sig.content;
+              let asText = sig.isHtmlSig ? htmlSignatureToPlainText(sig.content) : sig.content;
+              if (aboveQuote) asText = asText.replace(/^[ \t]*--[ \t]*(?:\r?\n|$)/gm, "");
               // Honor the identity's suppress_signature_separator preference.
               // Check every rendered-text line with our existing whitespace
               // leniency; Thunderbird checks raw source for HTML signatures.
-              const omitSeparator = identity.suppressSigSep === true || /^\s*--\s*$/m.test(asText);
+              const omitSeparator = aboveQuote || identity.suppressSigSep === true || /^\s*--\s*$/m.test(asText);
 
               if (useHtml) {
-                const sigHtml = sig.isHtmlSig
+                let sigHtml = sig.isHtmlSig
                   ? formatBodyHtml(unwrapHtmlDocument(sig.content), true)
-                  : formatBodyHtml(sig.content, false);
+                  : formatBodyHtml(asText, false);
+                if (aboveQuote && sig.isHtmlSig) {
+                  sigHtml = sigHtml.replace(/(^|>)[ \t]*--[ \t]*(?:<br\s*\/?\s*>|(?=<\/|$))/gi, "$1");
+                }
                 const separator = omitSeparator ? "" : "-- <br>";
-                return `<br><div class="moz-signature">${separator}${sigHtml}</div>`;
+                return `${hasBody ? "<br>" : ""}<div class="moz-signature">${separator}${sigHtml}</div>`;
               }
 
               const separator = omitSeparator ? "" : "-- \n";
-              return `\n\n${separator}${asText}`;
+              return `${hasBody ? "\n\n" : ""}${separator}${asText}`;
             }
 
             /**
@@ -6905,7 +7139,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
              * the compose-window paths.
              */
             function buildBodyWithSignature(body, identity, useHtml, isHtml, includeSignature = true, reviewSignature) {
-              const sigFragment = includeSignature ? buildSignatureFragment(identity, useHtml, reviewSignature) : "";
+              const sigFragment = includeSignature ? buildSignatureFragment(identity, useHtml, { reviewSignature }) : "";
 
               if (!useHtml) {
                 return (body || "") + sigFragment;
@@ -6919,6 +7153,57 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   : formatted + sigFragment;
               }
               return `<html><head><meta charset="UTF-8"></head><body>${formatted}${sigFragment}</body></html>`;
+            }
+            function readIdentitySignatureSetting(identity, property, legacyProperty, fallback) {
+              try {
+                const value = identity[property];
+                if (typeof value === typeof fallback) return value;
+                const legacy = identity[legacyProperty];
+                if (typeof legacy === typeof fallback) return legacy;
+              } catch { /* Older APIs may throw when a property is missing. */ }
+              return fallback;
+            }
+
+            function buildDirectQuotedBody({ body, isHtml, useHtml, identity, includeSignature, forward, msgHdr, originalBody }) {
+              const readSetting = (property, legacy, fallback) => readIdentitySignatureSetting(identity, property, legacy, fallback);
+              const sign = includeSignature ?? (forward
+                ? readSetting("sigOnForward", "sig_on_fwd", false)
+                : readSetting("sigOnReply", "sig_on_reply", true));
+              const aboveQuote = sign && readSetting("replyOnTop", "reply_on_top", 0) === 1 &&
+                !readSetting("sigBottom", "sig_bottom", true);
+              const date = msgHdr.date ? new Date(msgHdr.date / 1000).toLocaleString() : "";
+              const author = msgHdr.mime2DecodedAuthor || msgHdr.author || "";
+              const subject = msgHdr.mime2DecodedSubject || msgHdr.subject || "";
+              const recipients = msgHdr.mime2DecodedRecipients || msgHdr.recipients || "";
+              const intro = useHtml ? formatBodyHtml(isHtml ? unwrapHtmlDocument(body || "") : body, isHtml) : body || "";
+              const lineBreak = useHtml ? "<br>" : "\n";
+              const quoteAuthor = useHtml ? escapeHtml(author) : author;
+              const cite = useHtml && isHtml;
+              let quotedText = originalBody;
+              if (cite) {
+                quotedText = formatBodyHtml(originalBody, false);
+              } else if (!forward || useHtml) {
+                quotedText = originalBody.split("\n")
+                  .map(line => useHtml ? `&gt; ${escapeHtml(line)}` : `> ${line}`).join(lineBreak);
+              }
+              let quote;
+              if (forward) {
+                const header = ["-------- Forwarded Message --------",
+                  `Subject: ${useHtml ? escapeHtml(subject) : subject}`, `Date: ${date}`,
+                  `From: ${quoteAuthor}`, `To: ${useHtml ? escapeHtml(recipients) : recipients}`, "", ""].join(lineBreak);
+                quote = header + quotedText;
+                if (cite) quote = `<blockquote type="cite">${quote}</blockquote>`;
+              } else {
+                const attribution = `On ${date}, ${quoteAuthor} wrote:`;
+                quote = attribution + (cite ? `<blockquote type="cite">${quotedText}</blockquote>` : lineBreak + quotedText);
+              }
+              const sig = sign ? buildSignatureFragment(identity, useHtml, {
+                aboveQuote, hasBody: !aboveQuote || Boolean(intro),
+              }) : "";
+              const lead = intro + (aboveQuote ? sig : "");
+              const leadBeforeQuote = useHtml ? lead.replace(/(?:<br\s*\/?>){1,2}$/i, "") : lead;
+              const prepared = (leadBeforeQuote ? leadBeforeQuote + lineBreak.repeat(2) : "") + quote + (aboveQuote ? "" : sig);
+              return useHtml ? `<html><head><meta charset="UTF-8"></head><body>${prepared}</body></html>` : prepared;
             }
             // END COMPOSE SIGNATURE HELPERS
 
@@ -11879,10 +12164,6 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                                           return String(name || "").trim().toLowerCase();
                                         }
 
-                                        function normalizeAttachmentContentType(contentType) {
-                                          return ((String(contentType || "").split(";")[0] || "").trim().toLowerCase());
-                                        }
-
                                         function normalizeAttachmentContentId(contentId) {
                                           return String(contentId || "").trim().replace(/^<|>$/g, "").toLowerCase();
                                         }
@@ -13572,6 +13853,48 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
              *    with emojis/unicode even with <meta charset="UTF-8">
              */
             // BEGIN OUTBOUND MAIL TOOLS
+            // BEGIN CUSTOM HEADER HELPERS
+            const RESERVED_CUSTOM_HEADER = /^X-(?:Mozilla-|Send-Later(?:-|$)|Enigmail(?:-|$)|OpenPGP(?:-|$)|Identity-Key$|Account-Key$|Draft-Info$)/i;
+            const MAX_CUSTOM_HEADER_LINE_LENGTH = 998;
+
+            function resolveCustomHeaders(headers) {
+              if (headers == null) return [];
+              if (!Array.isArray(headers)) throw new Error("headers must be an array of { name, value } objects");
+              if (headers.length > MAX_CUSTOM_HEADERS) throw new Error(`headers accepts at most ${MAX_CUSTOM_HEADERS} entries`);
+              const seen = new Set();
+              return headers.map(header => {
+                if (!header || Object.keys(header).some(key => key !== "name" && key !== "value")) {
+                  throw new Error("Each header must contain only name and value");
+                }
+                const { name, value } = header;
+                if (typeof name !== "string" || !/^X-[A-Za-z0-9][A-Za-z0-9-]*$/i.test(name)) {
+                  throw new Error("Header names must start with X- followed by letters, digits or hyphens");
+                }
+                if (RESERVED_CUSTOM_HEADER.test(name)) {
+                  throw new Error(`Header ${name} is reserved for Thunderbird or its mail extensions`);
+                }
+                const normalizedName = name.toLowerCase();
+                if (seen.has(normalizedName)) throw new Error(`Header ${name} is given more than once`);
+                seen.add(normalizedName);
+                if (typeof value !== "string" || !value.trim() || /[^\x20-\x7e]/.test(value)) {
+                  throw new Error(`Header ${name} needs a non-empty value of printable ASCII characters on one line`);
+                }
+                if (name.length + 2 + value.length > MAX_CUSTOM_HEADER_LINE_LENGTH) {
+                  throw new Error(`Header ${name} exceeds the ${MAX_CUSTOM_HEADER_LINE_LENGTH}-character line limit`);
+                }
+                return { name, value };
+              });
+            }
+
+            function applyCustomHeaders(composeFields, headers) {
+              for (const { name, value } of headers) composeFields.setHeader(name, value);
+            }
+
+            function customHeaderLines(headers) {
+              return headers.map(({ name, value }) => `${name}: ${value}`);
+            }
+            // END CUSTOM HEADER HELPERS
+
             // BEGIN COMPOSE PREPARATION
             const SKIP_REVIEW_BLOCK_ERROR = "User preference blocks skipReview. Retry with skipReview: false (or omitted) to open the review window instead.";
 
@@ -13598,8 +13921,10 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             }
 
             function prepareCompose(args) {
-              const { body, isHtml, from, attachments, skipReview, includeSignature = true } = args;
+              const { body, isHtml, from, attachments, inlineImages, skipReview, includeSignature = true } = args;
+              validateInlineImageMode(inlineImages, isHtml, skipReview);
               if (skipReview && isSkipReviewBlocked()) return { error: SKIP_REVIEW_BLOCK_ERROR };
+              const customHeaders = resolveCustomHeaders(args.headers);
               const selected = {};
               const identityResult = setComposeIdentity(selected, from, null);
               if (identityResult?.error) return identityResult;
@@ -13614,24 +13939,27 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 return { error: "A direct send needs at least one recipient (to, cc or bcc), including enabled identity automatic Cc/Bcc. Use skipReview: false to open an empty review window." };
               }
               const { useHtml, format } = resolveComposeFormat(identity, isHtml, Ci.nsIMsgCompType.New);
-              const { descs } = filePathsToAttachDescs(attachments, { dryRun: true });
               // The window inserts its own signature. The direct path must build it here.
               const preparedBody = buildBodyWithSignature(body, identity, useHtml, isHtml,
                 skipReview ? includeSignature : false);
+              const { descs, images } = inspectOutboundParts(attachments, inlineImages, preparedBody, { rewriteBody: true });
               const reviewSignature = { attachments: [], excluded: false };
-              const size = assessComposeSize({ identity, useHtml, body: skipReview ? preparedBody
-                : buildBodyWithSignature(body, identity, useHtml, isHtml, true, reviewSignature),
-              headers: [...Object.values(recipients.headers), args.subject || ""], attachments: [...descs, ...reviewSignature.attachments] });
+              const size = assessComposeSize({
+                identity, useHtml,
+                body: skipReview ? preparedBody : buildBodyWithSignature(body, identity, useHtml, isHtml, true, reviewSignature),
+                headers: [...Object.values(recipients.headers), args.subject || "", ...customHeaderLines(customHeaders)],
+                attachments: [...descs, ...images, ...reviewSignature.attachments],
+              });
               if (reviewSignature.excluded) {
                 size.estimatedEncodedBytes = null;
                 size.warning = "The encoded size estimate excludes the identity signature because it could not be safely bounded read-only. Check the signature and message size in Thunderbird's review window.";
               }
-              return { identity, accountKey, recipients, useHtml, format, descs, body: preparedBody, size,
+              return { identity, accountKey, recipients, useHtml, format, descs, images, body: preparedBody, size, customHeaders,
                 ...(skipReview && size.warning ? { error: size.warning } : {}) };
             }
             // END COMPOSE PREPARATION
 
-            function composeMail(args, { dryRun = false } = {}) {
+            function composeMail(args, { dryRun = false, validationErrors = [] } = {}) {
               const report = {
                 wouldSucceed: false, blockers: [], warnings: [],
                 mode: args.skipReview ? "direct-send" : "review-window",
@@ -13641,18 +13969,20 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 estimatedEncodedBytes: null, warningThresholdBytes: null,
               };
               const refuse = error => dryRun ? { ...report, blockers: [error] } : { error };
+              if (validationErrors.length) return { ...report, blockers: validationErrors };
               try {
                 const plan = prepareCompose(args);
-                const { identity, accountKey, recipients, useHtml, format, descs, body, size } = plan;
+                const { identity, accountKey, recipients, useHtml, format, descs, images, body, size, customHeaders } = plan;
                 if (identity) Object.assign(report, {
                   resolvedIdentity: { id: identity.key, email: identity.email, name: identity.fullName || null },
                   isHtml: useHtml, recipients: recipients.counts,
-                  attachments: descs.map(({ name, size, contentType }) => ({ name, size, ...(contentType ? { contentType } : {}) })),
+                  attachments: [...descs, ...images].map(({ name, size, contentType }) => ({ name, size, ...(contentType ? { contentType } : {}) })),
                   estimatedEncodedBytes: size.estimatedEncodedBytes, warningThresholdBytes: size.warningThresholdBytes,
                   warnings: !args.skipReview && size.warning ? [size.warning] : [],
                 });
                 if (plan.error) return refuse(plan.error);
                 if (dryRun) return { ...report, wouldSucceed: true };
+                const preparedBody = rewriteInlineImageUrls(body, images);
                 const fileDescs = materializeAttachmentDescs(descs);
                 const msgComposeParams = Cc["@mozilla.org/messengercompose/composeparams;1"]
                   .createInstance(Ci.nsIMsgComposeParams);
@@ -13660,8 +13990,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   .createInstance(Ci.nsIMsgCompFields);
                 Object.assign(composeFields, {
                   to: args.to || "", cc: args.cc || "", bcc: args.bcc || "",
-                  subject: args.subject || "", body,
+                  subject: args.subject || "", body: preparedBody,
                 });
+                applyCustomHeaders(composeFields, customHeaders);
                 msgComposeParams.identity = identity;
                 msgComposeParams.type = Ci.nsIMsgCompType.New;
                 msgComposeParams.composeFields = composeFields;
@@ -13682,8 +14013,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               }
             }
 
-            function dryRunCompose(args) {
-              return composeMail(args, { dryRun: true });
+            function dryRunCompose(args, validationErrors) {
+              return composeMail(args, { dryRun: true, validationErrors });
             }
 
             // BEGIN DRAFT HELPERS
@@ -13862,10 +14193,10 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               return Promise.race([next, expiry]);
             }
 
-            function saveDraft(to, subject, body, cc, bcc, isHtml, from, attachments, inReplyTo, references, replaceMessageId, replaceFolderPath, includeSignature, sendAt) {
+            function saveDraft(to, subject, body, cc, bcc, isHtml, from, attachments, inReplyTo, references, replaceMessageId, replaceFolderPath, includeSignature, sendAt, headers, inlineImages) {
               return enqueueDraftWrite(deadline => saveDraftInternal({
                 to, subject, body, cc, bcc, isHtml, from, attachments, inReplyTo, references,
-                replaceMessageId, replaceFolderPath, includeSignature, sendAt,
+                replaceMessageId, replaceFolderPath, includeSignature, sendAt, headers, inlineImages,
               }, { deadline }));
             }
 
@@ -13993,9 +14324,11 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             // The caller holds the draft queue throughout this operation.
             async function saveDraftInternal({
               to, subject, body, cc, bcc, isHtml, from, attachments, inReplyTo, references,
-              replaceMessageId, replaceFolderPath, includeSignature, sendAt, keepHtmlBody,
+              replaceMessageId, replaceFolderPath, includeSignature, sendAt, keepHtmlBody, headers, inlineImages,
             }, { deadline, storedDraft, toolName = "saveDraft" }) {
               try {
+                const customHeaders = resolveCustomHeaders(headers);
+                validateInlineImageMode(inlineImages, isHtml);
                 if (inReplyTo !== undefined && !isValidMessageIdList(inReplyTo, 1)) {
                   return { error: "inReplyTo must be one bracketed Message-ID (<id@example.com>), at most 998 characters, without whitespace or control characters" };
                 }
@@ -14050,6 +14383,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   composeFields.references = inReplyTo;
                 }
                 if (references !== undefined) composeFields.references = references;
+                applyCustomHeaders(composeFields, customHeaders);
                 if (scheduled) {
                   composeFields.setHeader("X-Send-Later-Uuid", scheduled.uuid);
                   composeFields.setHeader("X-Send-Later-At", scheduled.header);
@@ -14097,7 +14431,10 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   ? body
                   : buildBodyWithSignature(body, msgComposeParams.identity, useHtml, isHtml, includeSignature ?? !draft);
 
-                const { descs: fileDescs } = filePathsToAttachDescs(attachments);
+                const { descs, images } = inspectOutboundParts(attachments, inlineImages, composeFields.body);
+                const materialized = materializeAttachmentDescs([...descs, ...images]);
+                const fileDescs = materialized.slice(0, descs.length);
+                const embeddedImages = materialized.slice(descs.length);
 
                 let scheduleWarning;
                 if (scheduled && draft) {
@@ -14121,7 +14458,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   msgComposeParams.type,
                   Ci.nsIMsgCompDeliverMode.SaveAsDraft,
                   useHtml ? "text/html" : "text/plain",
-                  deadline
+                  deadline, embeddedImages
                 );
                 if (!result.success) {
                   if (scheduleWarning && (!scheduled || result.saveOutcome === "uncertain")) result.warning = scheduleWarning;
@@ -14426,8 +14763,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
              * to Drafts and closes the window instead of leaving it open.
              */
 	            // BEGIN REPLY TOOL
-	            async function replyToMessage(messageId, folderPath, body, replyAll, isHtml, to, cc, bcc, from, attachments, skipReview, saveAsDraft) {
+	            async function replyToMessage(messageId, folderPath, body, replyAll, isHtml, to, cc, bcc, from, attachments, skipReview, saveAsDraft, includeSignature, headers, inlineImages) {
 	              try {
+	                const hasInlineImages = validateInlineImageMode(inlineImages, isHtml, skipReview);
 	                if (skipReview && saveAsDraft) {
 	                  return { error: "saveAsDraft cannot be combined with skipReview" };
 	                }
@@ -14437,6 +14775,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 	                if (skipReview && isSkipReviewBlocked()) {
 	                  return { error: "User preference blocks skipReview. Retry with skipReview: false (or omitted) to open the review window instead." };
 	                }
+	                const customHeaders = resolveCustomHeaders(headers);
 	                const found = await findMessage(messageId, folderPath);
 	                if (found.error) {
 	                  return found;
@@ -14478,19 +14817,28 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 	                if (directOriginal && Date.now() >= directOriginal.deadline) {
                       return { error: saveAsDraft ? DRAFT_ORIGINAL_ERROR : DIRECT_SEND_ORIGINAL_ERROR };
                     }
-	                const { descs: inspectedDescs } = filePathsToAttachDescs(attachments, { dryRun: true });
+	                const fragment = hasInlineImages
+	                  ? formatBodyFragmentHtml(body, isHtml, true) : body;
+	                const { descs: inspectedDescs, images } = inspectOutboundParts(attachments, inlineImages, fragment, { rewriteBody: true });
+	                const bodyFragment = images.length ? rewriteInlineImageUrls(fragment, images) : undefined;
+	                const identity = selectedIdentity.identity;
+	                const { useHtml, format } = resolveComposeFormat(identity, isHtml, compType);
 	                let preparedAccountKey;
 	                let sizePlan;
 	                if (skipReview) {
 	                  preparedAccountKey = getComposeAccountKey(selectedIdentity.identity);
-	                  const { useHtml } = resolveComposeFormat(selectedIdentity.identity, isHtml, compType);
+	                  const preparedBody = buildDirectQuotedBody({
+	                    body, isHtml, useHtml, identity, includeSignature, forward: false, msgHdr,
+	                    originalBody: directOriginal.quoted.body,
+	                  });
 	                  sizePlan = {
 	                    identity: selectedIdentity.identity, useHtml,
-	                    body: buildBodyWithSignature(body, selectedIdentity.identity, useHtml, isHtml, false),
+	                    body: preparedBody,
 	                    headers: [to || "", cc || "", bcc || "", msgHdr.messageId || "",
 	                      msgHdr.subject || "", msgHdr.mime2DecodedSubject || "", msgHdr.author || "",
-	                      msgHdr.mime2DecodedAuthor || "", msgHdr.recipients || "", msgHdr.mime2DecodedRecipients || "", msgHdr.ccList || ""],
-	                    attachments: inspectedDescs, inheritedRawBytes: directOriginal.rawBytes,
+	                      msgHdr.mime2DecodedAuthor || "", msgHdr.recipients || "", msgHdr.mime2DecodedRecipients || "", msgHdr.ccList || "",
+	                      ...customHeaderLines(customHeaders)],
+	                    attachments: inspectedDescs,
 	                  };
 	                  const size = assessComposeSize(sizePlan);
 	                  if (size.warning) return { error: size.warning };
@@ -14512,11 +14860,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 	                    msgComposeParams.origMsgHdr = msgHdr;
 	                  } catch {}
 
-	                  // Resolve compose mode against caller intent + identity pref.
-	                  // The skipReview branch reads useHtml below to shape the body.
-	                  const { useHtml: replyUseHtml, format: replyFormat } =
-	                    resolveComposeFormat(msgComposeParams.identity, isHtml, compType);
-	                  msgComposeParams.format = replyFormat;
+	                  msgComposeParams.format = format;
 
 	                  // Pass through only the fields the caller explicitly provided.
 	                  // Any field left undefined is filled in by Thunderbird's native
@@ -14528,7 +14872,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 	                  const reviewCc = cc;
 
 	                  if (skipReview) {
-	                    const originalBody = directOriginal.quoted.body;
+	                    applyCustomHeaders(composeFields, customHeaders);
 	                    if (replyAll) {
 	                      composeFields.to = to || msgHdr.author;
 	                      if (cc) {
@@ -14549,35 +14893,15 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 	                    composeFields.references = parentId;
 	                    composeFields.setHeader("In-Reply-To", parentId);
 
-	                    const dateStr = msgHdr.date ? new Date(msgHdr.date / 1000).toLocaleString() : "";
-	                    const author = msgHdr.mime2DecodedAuthor || msgHdr.author || "";
-
-	                    // Quoting and signature placement run in the compose window's
-	                    // editor, so direct send uses a hand-built quoted body. The shape
-	                    // matches the resolved compose mode -- shipping an HTML envelope
-	                    // for a plain-format send would otherwise render as literal
-	                    // markup in the recipient's mail client.
-	                    if (replyUseHtml) {
-	                      const quotedLines = originalBody.split('\n').map(line =>
-	                        `&gt; ${escapeHtml(line)}`
-	                      ).join('<br>');
-	                      const quotedHtml = escapeHtml(originalBody).replace(/\n/g, '<br>');
-	                      const quoteBlock = isHtml
-	                        ? `<br><br>On ${dateStr}, ${escapeHtml(author)} wrote:<blockquote type="cite">${quotedHtml}</blockquote>`
-	                        : `<br><br>On ${dateStr}, ${escapeHtml(author)} wrote:<br>${quotedLines}`;
-	                      composeFields.body = `<html><head><meta charset="UTF-8"></head><body>${formatBodyHtml(body, isHtml)}${quoteBlock}</body></html>`;
-	                    } else {
-	                      const quotedLines = originalBody.split('\n').map(line => `> ${line}`).join('\n');
-	                      composeFields.body = `${body || ""}\n\nOn ${dateStr}, ${author} wrote:\n${quotedLines}`;
-	                    }
-
-	                    // On success Thunderbird marks the original replied.
-	                    const size = assessComposeSize({ ...sizePlan, body: composeFields.body });
+	                    composeFields.body = sizePlan.body;
+	                    const materialized = materializeAttachmentDescs(fileDescs);
+	                    const size = assessMaterializedComposeSize(sizePlan, materialized);
 	                    if (size.warning) {
 	                      resolve({ error: size.warning });
 	                      return;
 	                    }
-	                    sendThroughCompose(msgComposeParams, materializeAttachmentDescs(fileDescs), replyUseHtml, preparedAccountKey).then(result => {
+	                    // On success Thunderbird marks the original replied.
+	                    sendThroughCompose(msgComposeParams, materialized, useHtml, preparedAccountKey).then(result => {
 	                      if (result.success) {
 	                        let msg = "Reply sent";
 	                        result.message = msg;
@@ -14608,13 +14932,22 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 	                      reviewCc,
 	                      bcc,
 	                      fileDescs,
-	                      saveAsDraft
-	                        ? (composeWin) => {
+                          (composeWin) => {
+                            if (saveAsDraft) {
                               try { checkOriginalAccess(); } catch (error) { return { error: error.message }; }
                               return saveComposeWindowAsDraft(composeWin, checkOriginalAccess);
                             }
-	                        : undefined,
-                          saveAsDraft ? checkOriginalAccess : undefined
+                            const doc = composeWin.getBrowser?.()?.contentDocument;
+                            if (doc?.querySelector?.("div.moz-cite-prefix") && !doc.querySelector('blockquote[type="cite"]')) {
+                              return {
+                                success: true,
+                                warning: "Thunderbird added a reply attribution but omitted the original message quote. Check the reply in Thunderbird before sending.",
+                              };
+                            }
+                            return { success: true };
+                          },
+                          saveAsDraft ? checkOriginalAccess : undefined,
+                          customHeaders, bodyFragment
 	                    ).then(result => {
 	                      if (saveAsDraft) {
                             try { checkOriginalAccess(); } catch (error) {
@@ -14659,11 +14992,39 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
              * Thunderbird sets the subject, References and $Forwarded disposition.
              */
             // BEGIN FORWARD TOOL
-            async function forwardMessage(messageId, folderPath, to, body, isHtml, cc, bcc, from, attachments, skipReview) {
+            function getForwardAttachmentDescs({ mime, rawBytes }) {
+              const descs = [];
+              const attachments = mime?.allUserAttachments;
+              let inheritedRawBytes = 0;
+              for (const att of attachments || []) {
+                if (!att) {
+                  inheritedRawBytes = rawBytes;
+                  continue;
+                }
+                if (isExternalAttachment(att)) {
+                  throw new Error("Direct forward cannot include an external attachment link, because its content is not stored in the message. Use skipReview: false to review in Thunderbird.");
+                }
+                const url = att.url;
+                const fetchRefusal = getSystemPrincipalFetchRefusal(url);
+                if (fetchRefusal) {
+                  throw new Error(`Direct forward cannot include this attachment: ${fetchRefusal}. Use skipReview: false to review in Thunderbird.`);
+                }
+                const desc = { url, name: att.name, contentType: att.contentType };
+                let size;
+                try { size = att.size; } catch { /* Use the raw snapshot for unreadable sizes. */ }
+                if (Number.isSafeInteger(size) && size >= 0) desc.size = size;
+                else inheritedRawBytes = rawBytes;
+                descs.push(desc);
+              }
+              return { descs, inheritedRawBytes };
+            }
+
+            async function forwardMessage(messageId, folderPath, to, body, isHtml, cc, bcc, from, attachments, skipReview, includeSignature, headers) {
               try {
                 if (skipReview && isSkipReviewBlocked()) {
                   return { error: "User preference blocks skipReview. Retry with skipReview: false (or omitted) to open the review window instead." };
                 }
+                const customHeaders = resolveCustomHeaders(headers);
                 const found = await findMessage(messageId, folderPath);
                 if (found.error) return found;
                 const { msgHdr, folder } = found;
@@ -14704,24 +15065,33 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   if (error) return { error };
                 }
                 if (directOriginal && Date.now() >= directOriginal.deadline) return { error: DIRECT_SEND_ORIGINAL_ERROR };
-                const { descs: inspectedDescs } = filePathsToAttachDescs(attachments, { dryRun: true });
+                const { descs: fileDescs } = filePathsToAttachDescs(attachments, { dryRun: skipReview });
+                const identity = selectedIdentity.identity;
+                const { useHtml, format } = resolveComposeFormat(identity, isHtml, compType);
+                let originalDescs = [];
+                let inheritedRawBytes = 0;
                 let preparedAccountKey;
                 let sizePlan;
                 if (skipReview) {
                   preparedAccountKey = getComposeAccountKey(selectedIdentity.identity);
-                  const { useHtml } = resolveComposeFormat(selectedIdentity.identity, isHtml, compType);
+                  ({ descs: originalDescs, inheritedRawBytes } = getForwardAttachmentDescs(directOriginal));
+                  const preparedBody = buildDirectQuotedBody({
+                    body, isHtml, useHtml, identity, includeSignature, forward: true, msgHdr,
+                    originalBody: directOriginal.quoted.body,
+                  });
                   sizePlan = {
                     identity: selectedIdentity.identity, useHtml,
-                    body: buildBodyWithSignature(body, selectedIdentity.identity, useHtml, isHtml, false),
+                    body: preparedBody,
                     headers: [to || "", cc || "", bcc || "", msgHdr.messageId || "",
                       msgHdr.subject || "", msgHdr.mime2DecodedSubject || "", msgHdr.author || "",
-                      msgHdr.mime2DecodedAuthor || "", msgHdr.recipients || "", msgHdr.mime2DecodedRecipients || "", msgHdr.ccList || ""],
-                    attachments: inspectedDescs, inheritedRawBytes: directOriginal.rawBytes,
+                      msgHdr.mime2DecodedAuthor || "", msgHdr.recipients || "", msgHdr.mime2DecodedRecipients || "", msgHdr.ccList || "",
+                      ...customHeaderLines(customHeaders)],
+                    attachments: [...fileDescs, ...originalDescs],
+                    ...(inheritedRawBytes ? { inheritedRawBytes } : {}),
                   };
                   const size = assessComposeSize(sizePlan);
                   if (size.warning) return { error: size.warning };
                 }
-                const fileDescs = skipReview ? inspectedDescs : materializeAttachmentDescs(inspectedDescs);
                 return await new Promise((resolve) => {
                   const msgComposeParams = Cc["@mozilla.org/messengercompose/composeparams;1"]
                     .createInstance(Ci.nsIMsgComposeParams);
@@ -14738,101 +15108,25 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     msgComposeParams.origMsgHdr = msgHdr;
                   } catch {}
 
-                  // ForwardInline only passes the format flag through when it is
-                  // Default or OppositeOfDefault -- HTML/PlainText are ignored and
-                  // the identity's compose pref always wins. resolveComposeFormat
-                  // returns OppositeOfDefault when the caller's explicit isHtml
-                  // conflicts with the identity pref so we can still force the
-                  // intended editor mode.
-                  const { useHtml: fwdUseHtml, format: fwdFormat } =
-                    resolveComposeFormat(msgComposeParams.identity, isHtml, compType);
-                  msgComposeParams.format = fwdFormat;
+                  msgComposeParams.format = format;
 
                   if (skipReview) {
-                    const { mime: aMimeMsg, quoted } = directOriginal;
-                    const originalBody = quoted.body;
-
+                    applyCustomHeaders(composeFields, customHeaders);
                     composeFields.to = to;
                     composeFields.cc = cc || "";
                     composeFields.bcc = bcc || "";
 
                     // nsIMsgCompose.initialize sets the "Fwd:" subject and References from msgHdr.
-                    const origSubject = msgHdr.mime2DecodedSubject || msgHdr.subject || "";
-
-                    const dateStr = msgHdr.date ? new Date(msgHdr.date / 1000).toLocaleString() : "";
-                    const fwdAuthor = msgHdr.mime2DecodedAuthor || msgHdr.author || "";
-                    const fwdRecipients = msgHdr.mime2DecodedRecipients || msgHdr.recipients || "";
-
-                    // Forward body population runs in the compose window, so
-                    // direct send hand-builds the forward block. The shape matches the
-                    // resolved compose mode -- shipping an HTML envelope for a
-                    // plain-format send would render as literal markup in the
-                    // recipient's mail client.
-                    if (fwdUseHtml) {
-                      const fwdHeaderHtml =
-                        `-------- Forwarded Message --------<br>` +
-                        `Subject: ${escapeHtml(origSubject)}<br>` +
-                        `Date: ${dateStr}<br>` +
-                        `From: ${escapeHtml(fwdAuthor)}<br>` +
-                        `To: ${escapeHtml(fwdRecipients)}<br><br>`;
-                      const quotedHtml = escapeHtml(originalBody).replace(/\n/g, '<br>');
-                      const quotedLinesHtml = originalBody.split('\n').map(line =>
-                        `&gt; ${escapeHtml(line)}`
-                      ).join('<br>');
-                      const forwardBlock = isHtml
-                        ? `<blockquote type="cite">${fwdHeaderHtml}${quotedHtml}</blockquote>`
-                        : `${fwdHeaderHtml}${quotedLinesHtml}`;
-                      const introHtml = body ? formatBodyHtml(body, isHtml) + '<br><br>' : "";
-                      composeFields.body = `<html><head><meta charset="UTF-8"></head><body>${introHtml}${forwardBlock}</body></html>`;
-                    } else {
-                      const fwdHeader =
-                        `-------- Forwarded Message --------\n` +
-                        `Subject: ${origSubject}\n` +
-                        `Date: ${dateStr}\n` +
-                        `From: ${fwdAuthor}\n` +
-                        `To: ${fwdRecipients}\n\n`;
-                      composeFields.body = `${body ? body + '\n\n' : ''}${fwdHeader}${originalBody}`;
-                    }
-
-                    // Original attachments must be stored in the message and pass
-                    // the same URL policy used when reading attachments.
-                    if (aMimeMsg && aMimeMsg.allUserAttachments) {
-                      for (const att of aMimeMsg.allUserAttachments) {
-                        if (isExternalAttachment(att)) {
-                          resolve({ error: "Direct forward cannot include an external attachment link, because its content is not stored in the message. Use skipReview: false to review in Thunderbird." });
-                          return;
-                        }
-                        const fetchRefusal = getSystemPrincipalFetchRefusal(att?.url);
-                        if (fetchRefusal) {
-                          resolve({ error: `Direct forward cannot include this attachment: ${fetchRefusal}. Use skipReview: false to review in Thunderbird.` });
-                          return;
-                        }
-                      }
-                    }
-
-                    const origDescs = [];
-                    if (aMimeMsg && aMimeMsg.allUserAttachments) {
-                      for (const att of aMimeMsg.allUserAttachments) {
-                        try {
-                          origDescs.push({ url: att.url, name: att.name, contentType: att.contentType });
-                        } catch {
-                          // Skip unreadable original attachments
-                        }
-                      }
-                    }
-
-                    // Original payload bytes are already covered by the raw
-                    // snapshot. Count each emitted part's new metadata/boundary
-                    // separately, including provider URLs used as Content-Location.
-                    const size = assessComposeSize({ ...sizePlan, body: composeFields.body,
-                      attachments: [...fileDescs, ...origDescs.map(desc => ({ ...desc, size: 0 }))] });
+                    composeFields.body = sizePlan.body;
+                    const materialized = materializeAttachmentDescs(fileDescs);
+                    const size = assessMaterializedComposeSize(sizePlan, materialized);
                     if (size.warning) {
                       resolve({ error: size.warning });
                       return;
                     }
-                    const allDescs = [...origDescs, ...materializeAttachmentDescs(fileDescs)];
+                    const allDescs = [...originalDescs, ...materialized];
                     // On success Thunderbird marks the original forwarded.
-                    sendThroughCompose(msgComposeParams, allDescs, fwdUseHtml, preparedAccountKey).then(result => {
+                    sendThroughCompose(msgComposeParams, allDescs, useHtml, preparedAccountKey).then(result => {
                       if (result.success) {
                         let msg = `Forward sent with ${allDescs.length} attachment(s)`;
                         result.message = msg;
@@ -14863,7 +15157,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     to,
                     cc,
                     bcc,
-                    fileDescs
+                    fileDescs, undefined, undefined, customHeaders
                   ).then(result => {
                     if (result.success) {
                       let msg = "Forward window opened";
@@ -17084,7 +17378,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             // END TOOL SCHEMA VALIDATOR
 
             // BEGIN TOOL CALL DISPATCH
-            function validateToolArgs(name, args) {
+            function validateToolArgs(name, args, dryRunBlockers) {
               const tool = buildTools().find(t => t.name === name);
               const schema = tool?.inputSchema;
               if (!schema) return [`Unknown tool: ${name}`];
@@ -17110,6 +17404,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   continue;
                 }
                 if (value === undefined || value === null) continue;
+                const issues = dryRunBlockers && name === "dryRunCompose" && (key === "headers" || key === "inlineImages")
+                  ? dryRunBlockers : errors;
 
                 // minItems/maxItems sit outside validateAgainstSchema (which covers
                 // type/items/object/integer/oneOf/enum); keep the array-length bounds
@@ -17117,14 +17413,14 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 // array is rejected before its items are walked.
                 if (propSchema.type === "array" && Array.isArray(value)) {
                   if (propSchema.minItems !== undefined && value.length < propSchema.minItems) {
-                    errors.push(`Parameter '${key}' must contain at least ${propSchema.minItems} item(s)`);
+                    issues.push(`Parameter '${key}' must contain at least ${propSchema.minItems} item(s)`);
                   }
                   if (propSchema.maxItems !== undefined && value.length > propSchema.maxItems) {
-                    errors.push(`Parameter '${key}' must contain at most ${propSchema.maxItems} item(s)`);
+                    issues.push(`Parameter '${key}' must contain at most ${propSchema.maxItems} item(s)`);
                     continue;
                   }
                 }
-                validateAgainstSchema(value, propSchema, key, errors);
+                validateAgainstSchema(value, propSchema, key, issues);
               }
 
               return errors;
@@ -17162,7 +17458,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   if (value.trim() === "") continue;
                   const n = Number(value);
                   if (Number.isFinite(n) && Number.isInteger(n)) args[key] = n;
-                } else if (expected === "array" && typeof value === "string") {
+                } else if (expected === "array" && typeof value === "string" && key !== "inlineImages") {
                   try {
                     const parsed = JSON.parse(value);
                     if (Array.isArray(parsed)) args[key] = parsed;
@@ -17241,13 +17537,13 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 case "sendMail":
                   return await composeMail(args);
                 case "saveDraft":
-                  return await saveDraft(args.to, args.subject, args.body, args.cc, args.bcc, args.isHtml, args.from, args.attachments, args.inReplyTo, args.references, args.replaceMessageId, args.replaceFolderPath, args.includeSignature, args.sendAt);
+                  return await saveDraft(args.to, args.subject, args.body, args.cc, args.bcc, args.isHtml, args.from, args.attachments, args.inReplyTo, args.references, args.replaceMessageId, args.replaceFolderPath, args.includeSignature, args.sendAt, args.headers, args.inlineImages);
                 case "updateDraft":
                   return await updateDraft(args.messageId, args.folderPath, args);
                 case "replyToMessage":
-                  return await replyToMessage(args.messageId, args.folderPath, args.body, args.replyAll, args.isHtml, args.to, args.cc, args.bcc, args.from, args.attachments, args.skipReview, args.saveAsDraft);
+                  return await replyToMessage(args.messageId, args.folderPath, args.body, args.replyAll, args.isHtml, args.to, args.cc, args.bcc, args.from, args.attachments, args.skipReview, args.saveAsDraft, args.includeSignature, args.headers, args.inlineImages);
                 case "forwardMessage":
-                  return await forwardMessage(args.messageId, args.folderPath, args.to, args.body, args.isHtml, args.cc, args.bcc, args.from, args.attachments, args.skipReview);
+                  return await forwardMessage(args.messageId, args.folderPath, args.to, args.body, args.isHtml, args.cc, args.bcc, args.from, args.attachments, args.skipReview, args.includeSignature, args.headers);
                 case "getRecentMessages":
                   return getRecentMessages(args.folderPath, args.daysBack, args.maxResults, args.offset, args.unreadOnly, args.flaggedOnly, args.includeSubfolders, args.fullRecipients);
                 case "displayMessage":
@@ -17448,12 +17744,14 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                       }
                       {
                         const toolArgs = coerceToolArgs(params.name, params.arguments || {});
-                        const validationErrors = validateToolArgs(params.name, toolArgs);
+                        const blockers = [];
+                        const validationErrors = validateToolArgs(params.name, toolArgs, blockers);
                         if (validationErrors.length > 0) {
                           throw new Error(`Invalid parameters for '${params.name}': ${validationErrors.join("; ")}`);
                         }
                         result = {
-                          content: buildToolResultContent(await callTool(params.name, toolArgs))
+                          content: buildToolResultContent(blockers.length
+                            ? dryRunCompose(toolArgs, blockers) : await callTool(params.name, toolArgs))
                         };
                       }
                       break;

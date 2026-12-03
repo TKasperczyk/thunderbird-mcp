@@ -131,7 +131,6 @@ function loadSend(options = {}) {
     findMessage: () => ({ msgHdr: hdr, folder }),
     filePathsToAttachDescs: () => ({ descs: [] }),
     materializeAttachmentDescs: descs => descs,
-    buildBodyWithSignature: body => body || "",
     setComposeIdentity(params) { params.identity = identity; },
     resolveComposeFormat: () => ({ useHtml: false, format: 0 }),
     PREF_ALLOW_ENCRYPTED_MESSAGES: "encrypted",
@@ -140,6 +139,7 @@ function loadSend(options = {}) {
   };
   vm.createContext(sandbox);
   vm.runInContext([
+    snippet("OUTBOUND INLINE IMAGE HELPERS"), snippet("CUSTOM HEADER HELPERS"), snippet("COMPOSE SIGNATURE HELPERS"), snippet("OUTBOUND ATTACHMENT LIMITS"),
     snippet("DIRECT SEND ENCRYPTION GUARD"), snippet("DIRECT SEND ORIGINAL GUARD"),
     snippet("DIRECT SEND HELPER"), snippet("COMPOSE SEND HELPER"),
     snippet("REPLY TOOL"), snippet("FORWARD TOOL"),

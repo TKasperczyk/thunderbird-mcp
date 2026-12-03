@@ -156,7 +156,7 @@ describe('bridge request outcomes', () => {
     const inlined = [{ name: 'report.pdf', base64: 'QQ==' }];
     const { runtime, requests } = loadRequests({
       inlineAttachmentPaths: async (args, options) => {
-        assert.equal(options.field, field);
+        assert.deepEqual([...options.fields], [field]);
         assert.deepEqual(args[field], original);
         args[field] = inlined;
       },
@@ -168,6 +168,35 @@ describe('bridge request outcomes', () => {
     assert.deepEqual(JSON.parse(requests[0].data).params.arguments, { [field]: inlined, removeAttachments: ['old.txt'] });
     finishResponse(requests[0]);
     await pending;
+  });
+
+  it('runs one combined inlining preflight and refuses oversized serialized image requests before HTTP', async () => {
+    const inputImages = [{ cid: 'image', path: '/documents/image.png' }];
+    let conversions = 0;
+    const { runtime, requests } = loadRequests({
+      inlineAttachmentPaths: async (args, { fields }) => {
+        conversions++;
+        assert.deepEqual([...fields], ['attachments', 'inlineImages']);
+        assert.deepEqual(args.inlineImages, inputImages);
+        const base64 = 'AAAA'.repeat(Math.ceil(13 * 1024 * 1024 / 3));
+        args.attachments = [{ name: 'document.txt', base64 }];
+        args.inlineImages = [{ name: 'image.png', cid: 'image', base64 }];
+      },
+    });
+    const result = await runtime.forwardToThunderbird(toolCall('sendMail', {
+      attachments: ['/documents/document.txt'], inlineImages: inputImages,
+    }));
+    assert.equal(conversions, 1);
+    assert.equal(result.error.code, -32602);
+    assert.match(result.error.message, /32 MiB JSON limit/);
+    assert.equal(requests.length, 0);
+  });
+
+  it('measures serialized request bytes as UTF-8 before HTTP', async () => {
+    const { runtime, requests } = loadRequests();
+    const result = await runtime.forwardToThunderbird(toolCall('sendMail', { body: 'é'.repeat(16 * 1024 * 1024) }));
+    assert.match(result.error.message, /32 MiB JSON limit/);
+    assert.equal(requests.length, 0);
   });
 
   it('returns attachment refusals without sending an HTTP request', async () => {

@@ -857,14 +857,11 @@ function isSensitiveFilePath(attachmentPath, { windows = false, exportRoots = []
   return false;
 }
 
-// Tools whose `attachments` array may contain string file paths that this
-// bridge resolves on the host filesystem before forwarding. Needed because the
-// Thunderbird snap (and other sandboxed installs) cannot see arbitrary host
-// paths like /data/... or the host's /tmp; passing those paths through to the
-// extension fails when file.exists() returns false inside the sandbox. Reading
-// on the bridge side and shipping inline base64 sidesteps the sandbox entirely.
+// Resolve local paths on the host for Thunderbird installations that cannot
+// access the same paths (e.g. Snap and Flatpak).
 const ATTACHMENT_TOOL_FIELDS = new Map([
-  ...['sendMail', 'saveDraft', 'replyToMessage', 'forwardMessage', 'dryRunCompose'].map(name => [name, ['attachments']]),
+  ...['sendMail', 'saveDraft', 'replyToMessage', 'dryRunCompose'].map(name => [name, ['attachments', 'inlineImages']]),
+  ['forwardMessage', ['attachments']],
   ['updateDraft', ['addAttachments']],
 ]);
 // END BRIDGE ATTACHMENT POLICY
@@ -1132,18 +1129,45 @@ async function readAttachmentFromPath(fileInfo, context) {
   }
 }
 
-// Replace every string entry in `args.attachments` (= file path) with an
-// inline { name, contentType, base64 } object read off the host filesystem.
-// Inline objects pass through unchanged. All paths and message-wide limits are
-// preflighted before the first read, then files are read sequentially so a
-// caller cannot force many large buffers to be resident at once.
+// Inspect all supplied fields before reading any payloads, then use the same
+// verified path reader for regular attachments and inline images.
 async function inlineAttachmentPaths(args, options = {}) {
-  const { field = 'attachments' } = options;
-  const attachments = args?.[field];
-  if (attachments == null) return;
-  if (!Array.isArray(attachments)) {
-    throw new Error(`${field} must be an array, not a JSON-encoded string or another value`);
+  const { fields = [options.field || 'attachments'] } = options;
+  const parts = [];
+  const resolvedFields = new Map();
+  for (const field of fields) {
+    const entries = args?.[field];
+    if (entries === undefined || (entries === null && field !== 'inlineImages')) continue;
+    if (!Array.isArray(entries)) {
+      throw new Error(`${field} must be an array, not a JSON-encoded string or another value`);
+    }
+    const count = parts.length + entries.length;
+    if (count > MAX_ATTACHMENTS_PER_MESSAGE) {
+      throw new Error(`Attachment count ${count} exceeds the ${MAX_ATTACHMENTS_PER_MESSAGE} attachment limit`);
+    }
+    const resolved = [...entries];
+    resolvedFields.set(field, resolved);
+    entries.forEach((entry, index) => {
+      const isImage = field === 'inlineImages';
+      let filePath;
+      if (isImage) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+          throw new Error('inlineImages entries must be objects with cid and either path or base64');
+        }
+        if (Object.hasOwn(entry, 'path')) {
+          if (typeof entry.path !== 'string' || !entry.path || Object.hasOwn(entry, 'base64') || Object.hasOwn(entry, 'content')) {
+            throw new Error('inlineImages entries must supply exactly one path or base64 value');
+          }
+          filePath = entry.path;
+        }
+      } else if (typeof entry === 'string') {
+        filePath = entry;
+      }
+      parts.push({ resolved, index, entry, isImage, filePath });
+    });
   }
+  if (!parts.length) return;
+
   const context = createDiscoveryContext(options);
   let exportRoots;
   context.attachmentPolicy = {
@@ -1155,47 +1179,49 @@ async function inlineAttachmentPaths(args, options = {}) {
     exportRoots: () => (exportRoots ||= getAttachmentExportRoots(context)),
   };
 
-  if (attachments.length > MAX_ATTACHMENTS_PER_MESSAGE) {
-    throw new Error(
-      `Attachment count ${attachments.length} exceeds the ` +
-      `${MAX_ATTACHMENTS_PER_MESSAGE} attachment limit`
-    );
-  }
-
-  const fileInfoByIndex = new Map();
   const refused = [];
   let totalAttachmentBytes = 0;
-  for (let index = 0; index < attachments.length; index++) {
-    const entry = attachments[index];
-    if (typeof entry !== 'string') continue;
-
+  for (const part of parts) {
+    const { entry, filePath, isImage } = part;
     try {
-      const fileInfo = await inspectAttachmentPath(entry, context);
-      if (fileInfo.stat.size > MAX_TOTAL_ATTACHMENT_BYTES - totalAttachmentBytes) {
+      let size = 0;
+      if (filePath !== undefined) {
+        const fileInfo = await inspectAttachmentPath(filePath, context);
+        const identityStat = await statAttachmentForIdentity(fileInfo, context);
+        part.fileInfo = { ...fileInfo, identityStat };
+        size = fileInfo.stat.size;
+      } else {
+        const base64 = entry?.base64 || (!isImage && entry?.content);
+        if (typeof base64 === 'string') size = Buffer.byteLength(base64, 'base64');
+      }
+      if (size > MAX_TOTAL_ATTACHMENT_BYTES - totalAttachmentBytes) {
+        const label = filePath ?? entry?.name ?? entry?.cid ?? 'inline part';
         throw new Error(
-          `Attachment aggregate too large at ${entry}: exceeds the ` +
+          `Attachment aggregate too large at ${label}: exceeds the ` +
           `${MAX_TOTAL_ATTACHMENT_BYTES / 1024 / 1024} MB aggregate attachment limit`
         );
       }
-      const identityStat = await statAttachmentForIdentity(fileInfo, context);
-      totalAttachmentBytes += fileInfo.stat.size;
-      fileInfoByIndex.set(index, { ...fileInfo, identityStat });
+      totalAttachmentBytes += size;
     } catch (error) {
       refused.push(error.message);
     }
   }
   if (refused.length) throw new Error(`Attachments refused: ${refused.join('; ')}`);
 
-  const resolved = [];
-  for (let index = 0; index < attachments.length; index++) {
-    const entry = attachments[index];
-    resolved.push(
-      typeof entry === 'string'
-        ? await readAttachmentFromPath(fileInfoByIndex.get(index), context)
-        : entry
-    );
+  for (const { resolved, index, entry, isImage, fileInfo } of parts) {
+    if (!fileInfo) continue;
+    const inline = await readAttachmentFromPath(fileInfo, context);
+    if (isImage) {
+      const { name, contentType } = inline;
+      const imageType = entry.contentType ?? (contentType.startsWith('image/') ? contentType : undefined);
+      inline.cid = entry.cid;
+      inline.name = entry.name ?? name;
+      if (imageType === undefined) delete inline.contentType;
+      else inline.contentType = imageType;
+    }
+    resolved[index] = inline;
   }
-  args[field] = resolved;
+  for (const [field, entries] of resolvedFields) args[field] = entries;
 }
 
 /**
@@ -1338,6 +1364,8 @@ async function handleMessage(line) {
 }
 
 // BEGIN BRIDGE HTTP REQUEST HELPERS
+// Same limit as the extension's API and HTTP parser.
+const MAX_REQUEST_BYTES = 32 * 1024 * 1024;
 const REQUEST_TIMEOUT = 30000;
 const MAIL_OPERATION_TIMEOUT = 150000;
 // Whole message reads (including batches) have a 120 s extension deadline.
@@ -1548,7 +1576,7 @@ async function forwardToThunderbird(message) {
   let rediscoveryAttempted = false;
 
   const attachmentFields = message.method === 'tools/call'
-    ? ATTACHMENT_TOOL_FIELDS.get(message.params?.name)?.filter(field => message.params.arguments?.[field] != null)
+    ? ATTACHMENT_TOOL_FIELDS.get(message.params?.name)?.filter(field => Object.hasOwn(message.params.arguments ?? {}, field))
     : undefined;
   while (connInfo) {
     let requestMessage = message;
@@ -1561,15 +1589,19 @@ async function forwardToThunderbird(message) {
           .flatMap(candidate => normalizeAttachmentProfileRoots(candidate.profileRoots, process.platform === 'win32'));
         const args = { ...message.params.arguments };
         // Keep the original paths for revalidation if discovery changes on retry.
-        for (const field of attachmentFields) {
-          await inlineAttachmentPaths(args, { profileRoots, field });
-        }
+        await inlineAttachmentPaths(args, { profileRoots, fields: attachmentFields });
         requestMessage = { ...message, params: { ...message.params, arguments: args } };
       } catch (e) {
         return { jsonrpc: '2.0', id: message.id, error: { code: -32602, message: e.message } };
       }
     }
     const postData = JSON.stringify(requestMessage);
+    if (Buffer.byteLength(postData, 'utf8') > MAX_REQUEST_BYTES) {
+      return {
+        jsonrpc: '2.0', id: message.id,
+        error: { code: -32602, message: 'Thunderbird request exceeds the 32 MiB JSON limit. Reduce the body or attachments and inline images (about 24 MiB raw combined, before JSON overhead).' },
+      };
+    }
     try {
       const response = await tryAllHosts(THUNDERBIRD_HOSTS, postData, connInfo.port, connInfo.token, policy);
       if (!isJsonRpcResponse(response, message.id)) {

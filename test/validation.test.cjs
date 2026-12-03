@@ -63,6 +63,8 @@ function loadProductionAttachmentValidation(overrides = {}, transform = code => 
     getMarkedApiSnippet('// BEGIN TOOL SCHEMA BUILDER', '// END TOOL SCHEMA BUILDER'),
     getMarkedApiSnippet('// BEGIN TOOL SCHEMA VALIDATOR', '// END TOOL SCHEMA VALIDATOR'),
     getMarkedApiSnippet('// BEGIN OUTBOUND ATTACHMENT CONVERSION', '// END OUTBOUND ATTACHMENT CONVERSION'),
+    getMarkedApiSnippet('// BEGIN OUTBOUND INLINE IMAGE HELPERS', '// END OUTBOUND INLINE IMAGE HELPERS'),
+    getMarkedApiSnippet('// BEGIN MIME CONTENT TYPE HELPER', '// END MIME CONTENT TYPE HELPER'),
     getMarkedApiSnippet('// BEGIN ATTACHMENT EXPORT DIRECTORY', '// END ATTACHMENT EXPORT DIRECTORY'),
     getMarkedApiSnippet('// BEGIN COMPOSE ACCOUNT KEY', '// END COMPOSE ACCOUNT KEY'),
     getMarkedApiSnippet('// BEGIN COMPOSE SIZE GUARD', '// END COMPOSE SIZE GUARD'),
@@ -1946,6 +1948,7 @@ function makeOutboundMailRuntime(options = {}) {
     setComposeIdentity(params) { params.identity = { key: 'sender' }; },
     resolveComposeFormat: () => ({ useHtml: false, format: 0 }),
     buildBodyWithSignature: body => body || '',
+    buildDirectQuotedBody: ({ body }) => body || '',
     findMessage: () => ({ msgHdr: {}, folder: { server: {}, getUriForMsg: () => 'message://fixture' } }),
     getDirectQuoteContent: () => ({ body: 'Original text' }),
     sendMessageDirectly(_fields, _identity, _descs, _uri, _type, mode) {
@@ -2367,7 +2370,9 @@ describe('saveDraft dedicated scheduling schema', () => {
   });
 
   it('rejects raw header writing, caller UUIDs, and a saveDraft skipReview shortcut', () => {
-    for (const [name, value] of [['headers', { 'X-Send-Later-At': 'tomorrow' }], ['uuid', 'caller-instance'], ['skipReview', true]]) {
+    const raw = { headers: { 'X-Send-Later-At': 'tomorrow' } };
+    assert.match(runtime.validateToolArgs('saveDraft', raw)[0], /headers.*must be an array/);
+    for (const [name, value] of [['uuid', 'caller-instance'], ['skipReview', true]]) {
       assert.match(runtime.validateToolArgs('saveDraft', { [name]: value })[0], /Unknown parameter/);
     }
   });
@@ -2833,6 +2838,24 @@ describe('Shared compose preparation through production dispatch', () => {
       assert.equal(name === 'sendMail' ? result.error : result.blockers[0], 'fixture validation: checked');
     }
     assert.deepEqual(JSON.parse(JSON.stringify(seen)), Array(2).fill({ description: 'checked', count: 2 }));
+    assert.equal(state.writes + state.native + state.params + state.fields + state.sent + state.windows, 0);
+  });
+
+  it('returns structured dry-run blockers for malformed header and inline image fields', async () => {
+    const { state } = makeOutboundMailRuntime({ dispatch: true });
+    for (const [extra, expected] of [
+      [{ headers: { 'X-Send-Later-At': 'tomorrow' } }, /headers.*must be an array/],
+      [{ inlineImages: '[]' }, /inlineImages.*must be an array/],
+      [{ inlineImages: [{ cid: 'logo', content: 'QQ==' }] }, /Unknown parameter: inlineImages.*content/],
+    ]) {
+      const response = await dispatchHttpBody(state, JSON.stringify({
+        jsonrpc: '2.0', id: 1, method: 'tools/call',
+        params: { name: 'dryRunCompose', arguments: { ...args, ...extra } },
+      }));
+      const result = JSON.parse(response.result.content[0].text);
+      assert.equal(result.wouldSucceed, false);
+      assert.ok(result.blockers.some(issue => expected.test(issue)), JSON.stringify(result.blockers));
+    }
     assert.equal(state.writes + state.native + state.params + state.fields + state.sent + state.windows, 0);
   });
 

@@ -192,11 +192,12 @@ function loadDraftTools(options = {}) {
       calls.bodies.push({ body, selectedIdentity, useHtml, isHtml, includeSignature });
       return body || "";
     },
-    filePathsToAttachDescs(attachments, { dryRun = false } = {}) {
+    materializeAttachmentDescs: descs => descs,
+    filePathsToAttachDescs(attachments = [], { dryRun = false } = {}) {
       calls.attachments.push(attachments);
       if (options.attachmentError) throw new Error(options.attachmentError);
       return {
-        descs: dryRun ? attachments.map(a => typeof a === "string" ? { name: path.basename(a) } : a) : attachments || [],
+        descs: dryRun ? (attachments || []).map(a => typeof a === "string" ? { name: path.basename(a) } : a) : attachments || [],
         failed: [],
       };
     },
@@ -204,6 +205,7 @@ function loadDraftTools(options = {}) {
   };
   vm.createContext(sandbox);
   vm.runInContext([
+    snippet("OUTBOUND INLINE IMAGE HELPERS"), snippet("CUSTOM HEADER HELPERS"), snippet("OUTBOUND ATTACHMENT LIMITS"),
     snippet("TWO DIGIT PADDING"), snippet("DIRECT SEND ENCRYPTION GUARD"),
     snippet("MESSAGE ID LOOKUP HELPERS"), snippet("INLINE ATTACHMENT BASE64 HELPERS"),
     snippet("INLINE IMAGE CONTENT HELPERS"), snippet("MESSAGE TEXT CONVERSION"),

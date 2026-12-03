@@ -81,7 +81,6 @@ function loadReply(options = {}) {
     findMessage() { calls.finds++; return access.original ? { msgHdr: { folder }, folder, location: { folderPath: folder.URI, key: 0, id: "original@example.test" } }
       : { error: "Original account access denied" }; },
     materializeAttachmentDescs: descs => descs,
-    buildBodyWithSignature: body => body || "",
     filePathsToAttachDescs(attachments) {
       if (attachmentError) throw new Error(attachmentError);
       return { descs: attachments || [] };
@@ -144,6 +143,7 @@ function loadReply(options = {}) {
   vm.createContext(sandbox);
   vm.runInContext([
     source.match(/^const PREF_ALLOW_ENCRYPTED_MESSAGES = .+;$/m)[0],
+    snippet("OUTBOUND INLINE IMAGE HELPERS"), snippet("CUSTOM HEADER HELPERS"), snippet("MIME CONTENT TYPE HELPER"), snippet("COMPOSE SIGNATURE HELPERS"), snippet("OUTBOUND ATTACHMENT LIMITS"),
     snippet("COMPOSE ACCOUNT KEY"), snippet("COMPOSE SIZE GUARD"), snippet("INLINE IMAGE CONTENT HELPERS"),
     snippet("PRIVACY PREFERENCE HELPERS"), snippet("MCP TEXT SANITIZATION"),
     snippet("MESSAGE TEXT CONVERSION"), snippet("RAW MIME PARSING HELPERS"),
@@ -263,7 +263,7 @@ describe("replyToMessage saveAsDraft", () => {
     const result = await reply({ saveAsDraft: undefined });
     assert.equal(result.message, "Reply window opened");
     assert.equal(calls.opens.length, 1);
-    assert.equal(calls.opens[0][10], undefined);
+    assert.equal(typeof calls.opens[0][10], "function");
     assert.equal(calls.saves, 0);
     assert.equal(calls.mime.length, 0);
     assert.equal(calls.lookups.length, 0);
