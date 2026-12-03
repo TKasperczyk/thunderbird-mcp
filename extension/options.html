@@ -351,9 +351,10 @@
   <p class="mode-note">
     This setting is enabled by default. While enabled, MCP clients requesting
     <code>skipReview: true</code> on sendMail, replyToMessage, forwardMessage,
-    createEvent, or createTask are rejected; the review window or dialog remains
-    available. Scheduling delivery through Send Later with <code>saveDraft</code>
-    and <code>sendAt</code> is also rejected; plain drafts remain available.
+    or createTask are rejected. Event creation requires review unless the
+    calendar option below applies. Scheduling delivery through Send Later with
+    <code>saveDraft</code> and <code>sendAt</code> is also rejected; plain drafts
+    remain available.
     Re-enabling this block does not cancel already scheduled drafts.
     Adding event attendees is blocked. Events with attendees other
     than the calendar user are read-only through MCP: updates and deletions,
@@ -376,13 +377,31 @@
     <li>
       <label>
         <input type="checkbox" id="blockSkipReview">
-        <span>Block <code>skipReview</code> (default) -- require review for mail, events, and tasks</span>
+        <span>Block <code>skipReview</code> (default)</span>
       </label>
     </li>
   </ul>
   <div class="save-row">
     <button id="saveSkipReviewBtn" disabled>Save</button>
     <span id="saveSkipReviewStatus" class="save-status"></span>
+  </div>
+  <h3>Calendar Safety</h3>
+  <p class="mode-note">
+    Off by default. While Block <code>skipReview</code> is on, this option lets
+    MCP clients use <code>skipReview: true</code> only with attendee-free
+    <code>createEvent</code> calls.
+  </p>
+  <ul class="account-list">
+    <li>
+      <label>
+        <input type="checkbox" id="allowSkipReviewAttendeeFreeEvents" disabled>
+        <span>Allow attendee-free events to skip review</span>
+      </label>
+    </li>
+  </ul>
+  <div class="save-row">
+    <button id="saveAttendeeFreeEventsBtn" disabled>Save</button>
+    <span id="saveAttendeeFreeEventsStatus" class="save-status" role="status"></span>
   </div>
 </div>
 

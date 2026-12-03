@@ -10,6 +10,188 @@ const attendee = { email: "alice@example.com", name: "Alice", role: "optional" }
 const existingAttendee = { id: "mailto:old@example.com", participationStatus: "ACCEPTED", role: "REQ-PARTICIPANT" };
 const recurrenceId = "2026-09-28T10:00:00.000Z";
 
+describe("Event review saves through Thunderbird's transaction manager", () => {
+  it("adds on first save and modifies on the next save, forwarding the notification choice and listener", async () => {
+    const runtime = loadCalendarRuntime({ blockSkipReview: false });
+    const result = await runtime.invoke("createEvent", { ...createArgs, attendees: [attendee] });
+    assert.equal(result.success, true, result.error);
+    const { calendarEvent, onOk } = runtime.calls.dialogs[0];
+    const listener = { onTransactionComplete() {} };
+    const notifyAttendees = { responseMode: 1 };
+    const skipNotification = { responseMode: 0 };
+    onOk(calendarEvent, runtime.calendar, calendarEvent.clone(), listener, notifyAttendees);
+    const savedItem = Object.assign(calendarEvent.clone(), { id: updateArgs.eventId });
+    const secondSave = savedItem.clone();
+    onOk(secondSave, runtime.calendar, savedItem, listener, skipNotification);
+
+    assert.equal(runtime.calls.transactions.length, 2);
+    for (const [index, expected] of [
+      [0, ["add", calendarEvent, runtime.calendar, null, listener, notifyAttendees]],
+      [1, ["modify", secondSave, runtime.calendar, savedItem, listener, skipNotification]],
+    ]) {
+      const actual = runtime.calls.transactions[index];
+      assert.equal(actual.length, expected.length);
+      expected.forEach((value, argument) => assert.equal(actual[argument], value));
+    }
+    assert.equal(runtime.calls.adds.length, 0);
+    assert.equal(runtime.calls.modifies.length, 0);
+  });
+
+  it("refuses to open review with supplied attendees when the transaction manager is missing", async () => {
+    const runtime = loadCalendarRuntime({ blockSkipReview: false });
+    delete runtime.window.doTransaction;
+    const result = await runtime.invoke("createEvent", { ...createArgs, attendees: [attendee] });
+    assert.match(result.error, /calendar transaction manager is unavailable/i);
+    assertNoWrites(runtime);
+  });
+
+  it("refuses a fallback save if attendees were added during review", async () => {
+    const runtime = loadCalendarRuntime();
+    delete runtime.window.doTransaction;
+    const result = await runtime.invoke("createEvent", { ...createArgs });
+    assert.equal(result.success, true, result.error);
+    const { calendarEvent, onOk } = runtime.calls.dialogs[0];
+    calendarEvent.addAttendee(runtime.makeAttendee(existingAttendee));
+    assert.throws(() => onOk(calendarEvent, runtime.calendar), /calendar transaction manager is unavailable/i);
+    assert.equal(runtime.calls.adds.length, 0);
+  });
+
+  it("adds once and then modifies when saving twice through the attendee-free fallback", async () => {
+    const runtime = loadCalendarRuntime();
+    delete runtime.window.doTransaction;
+    const { addItem, modifyItem } = runtime.calendar;
+    function store(item) {
+      const saved = Object.assign(item.clone(), { id: item.id ?? `saved-${runtime.calls.adds.length}` });
+      runtime.items.set(saved.id, saved);
+      return saved;
+    }
+    runtime.calendar.addItem = async item => store(await addItem(item));
+    runtime.calendar.modifyItem = async (item, previous) => store(await modifyItem(item, previous));
+
+    const result = await runtime.invoke("createEvent", { ...createArgs });
+    assert.equal(result.success, true, result.error);
+    const { calendarEvent, onOk } = runtime.calls.dialogs[0];
+    const completions = [];
+    let dialogItem = calendarEvent;
+    const listener = {
+      onTransactionComplete(savedItem, previous) {
+        completions.push({ savedItem, previous });
+        dialogItem = savedItem;
+      },
+    };
+
+    await onOk(dialogItem, runtime.calendar, calendarEvent.clone(), listener);
+    const firstSave = dialogItem;
+    assert.ok(firstSave.id);
+    assert.equal(completions[0].previous, null);
+    assert.equal(runtime.items.get(firstSave.id), firstSave);
+
+    const newTitle = "Renamed after first save";
+    const editedItem = Object.assign(firstSave.clone(), { title: newTitle });
+    await onOk(editedItem, runtime.calendar, firstSave, listener);
+
+    assert.deepEqual(runtime.calls.adds, [calendarEvent]);
+    assert.equal(runtime.calls.modifies.length, 1);
+    assert.equal(runtime.calls.modifies[0].item, editedItem);
+    assert.equal(runtime.calls.modifies[0].previous, firstSave);
+    assert.equal(completions.length, 2);
+    assert.equal(completions[1].previous, firstSave);
+    assert.equal(dialogItem, runtime.items.get(firstSave.id));
+    assert.notEqual(dialogItem, editedItem, "the listener receives the provider's saved item");
+    assert.equal(runtime.items.size, 1);
+    assert.equal(dialogItem.title, newTitle);
+  });
+
+  it("refuses a fallback modification that would remove attendees from a saved event", async () => {
+    const runtime = loadCalendarRuntime();
+    delete runtime.window.doTransaction;
+    const result = await runtime.invoke("createEvent", { ...createArgs });
+    assert.equal(result.success, true, result.error);
+    const savedItem = runtime.seedEvent({ attendees: [existingAttendee] });
+    const editedItem = Object.assign(savedItem.clone(), { attendees: [] });
+    const { onOk } = runtime.calls.dialogs[0];
+    assert.throws(() => onOk(editedItem, runtime.calendar, savedItem), /calendar transaction manager is unavailable/i);
+    assert.equal(runtime.calls.modifies.length, 0);
+  });
+});
+
+describe("Attendee-free event review opt-in", () => {
+  for (const [label, value] of [
+    ["unset", undefined], ["off", false], ["on", true], ["corrupt", "true"],
+    ["unreadable", new Error("Cannot read calendar preference")],
+  ]) {
+    it(`allows review for attendee-free events and honors direct creation only with the opt-in enabled (${label})`, async () => {
+      const runtime = loadCalendarRuntime();
+      const pref = runtime.prefNames.PREF_ALLOW_SKIP_REVIEW_ATTENDEE_FREE_EVENTS;
+      if (value !== undefined) runtime.prefValues.set(pref, value);
+      const allowed = value === true;
+      const settings = await runtime.options.getAllowSkipReviewAttendeeFreeEvents();
+      assert.equal(settings.allowSkipReviewAttendeeFreeEvents, allowed);
+      assert.equal(Boolean(settings.error), value !== undefined && typeof value !== "boolean");
+
+      const attendeeFreeInputs = [{}, { attendees: null }, { attendees: [] }];
+      for (const input of attendeeFreeInputs) {
+        const reviewed = await runtime.invoke("createEvent", { ...createArgs, ...input, skipReview: false });
+        assert.equal(reviewed.success, true, reviewed.error);
+        const direct = await runtime.invoke("createEvent", { ...createArgs, ...input, skipReview: true });
+        if (allowed) {
+          assert.equal(direct.success, true, direct.error);
+        } else {
+          assert.match(direct.error, /User preference blocks skipReview/);
+        }
+      }
+      assert.equal(runtime.calls.dialogs.length, attendeeFreeInputs.length);
+      assert.equal(runtime.calls.adds.length, allowed ? attendeeFreeInputs.length : 0);
+    });
+  }
+
+  it("keeps supplied attendees blocked in both modes and keeps existing meetings read-only", async () => {
+    const runtime = loadCalendarRuntime({ blockSkipReview: true });
+    await runtime.options.setAllowSkipReviewAttendeeFreeEvents(true);
+    for (const skipReview of [false, true]) {
+      const result = await runtime.invoke("createEvent", { ...createArgs, skipReview, attendees: [attendee] });
+      assert.match(result.error, /blocks adding attendees/);
+    }
+
+    runtime.seedEvent({ attendees: [existingAttendee] });
+    const update = await runtime.invoke("updateEvent", { ...updateArgs, title: "Blocked edit" });
+    const deletion = await runtime.invoke("deleteEvent", { ...updateArgs });
+    assert.match(update.error, /read-only/);
+    assert.match(deletion.error, /read-only/);
+    assertNoWrites(runtime);
+  });
+
+  it("allows direct creation with or without attendees when Block skipReview is off", async () => {
+    const runtime = loadCalendarRuntime({ blockSkipReview: false });
+    await runtime.options.setAllowSkipReviewAttendeeFreeEvents(false);
+    delete runtime.window.doTransaction;
+    for (const attendees of [[], [attendee]]) {
+      const result = await runtime.invoke("createEvent", { ...createArgs, skipReview: true, attendees });
+      assert.equal(result.success, true, result.error);
+      assert.equal(runtime.calls.adds.at(-1).getAttendees().length, attendees.length);
+    }
+    assert.equal(runtime.calls.dialogs.length, 0);
+  });
+
+  it("keeps direct sends, replies, forwards, and task creation blocked with the event opt-in enabled", async () => {
+    const runtime = loadCalendarRuntime();
+    await runtime.options.setAllowSkipReviewAttendeeFreeEvents(true);
+    const body = "Test body";
+    const to = attendee.email;
+    const message = { messageId: "test-message", folderPath: "test@example.com/Inbox" };
+    for (const [tool, args] of [
+      ["sendMail", { to, subject: "Test email", body }],
+      ["replyToMessage", { ...message, body }],
+      ["forwardMessage", { ...message, to }],
+      ["createTask", { title: "Test task" }],
+    ]) {
+      const result = await runtime.invoke(tool, { ...args, skipReview: true });
+      assert.match(result.error, /User preference blocks skipReview/, tool);
+    }
+    assertNoWrites(runtime);
+  });
+});
+
 describe("Attendee writes use the production Block skipReview preference", () => {
   for (const [label, options] of [
     ["default", {}], ["enabled", { blockSkipReview: true }],

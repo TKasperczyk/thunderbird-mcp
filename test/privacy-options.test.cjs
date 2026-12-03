@@ -5,6 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { loadCalendarRuntime } = require("./helpers/calendar-runtime.cjs");
 const { loadContactRuntime } = require("./helpers/contact-runtime.cjs");
 const { loadPrivacyRuntime } = require("./helpers/privacy-access.cjs");
 
@@ -110,6 +111,7 @@ function loadOptions(overrides = {}, apiOverrides = {}) {
     allowEncryptedMessages: "input", allowAllCalendars: "input", allowAllAddressBooks: "input",
     savePrivacyBtn: "button", savePrivacyStatus: "span",
     allowContactWrites: "input", saveContactWritesBtn: "button", saveContactWritesStatus: "span",
+    allowSkipReviewAttendeeFreeEvents: "input", saveAttendeeFreeEventsBtn: "button", saveAttendeeFreeEventsStatus: "span",
   })) {
     elements[id] = document.createElement(tagName);
     elements[id].id = id;
@@ -170,8 +172,7 @@ function loadOptions(overrides = {}, apiOverrides = {}) {
       return structuredClone(state.privacyResult);
     },
   };
-  // Reuse this DOM/listener harness for persistence checks with the production
-  // contact preference API; ordinary UI error tests keep their boundary mocks.
+  // Persistence checks can use a production preference API in place of its boundary mock.
   const sandbox = { ...elements, document, browser: { mcpServer: { ...api, ...apiOverrides } } };
   vm.createContext(sandbox);
   vm.runInContext(fs.readFileSync(path.resolve(__dirname, "../extension/tool-access.js"), "utf8"), sandbox);
@@ -179,8 +180,11 @@ function loadOptions(overrides = {}, apiOverrides = {}) {
     markedOptionsSnippet("OPTIONS ACCESS STATE"),
     markedOptionsSnippet("OPTIONS ACCOUNT ACCESS"),
     markedOptionsSnippet("OPTIONS TOOL ACCESS"),
+    markedOptionsSnippet("OPTIONS OPT-IN PREFERENCE"),
+    markedOptionsSnippet("OPTIONS ATTENDEE-FREE EVENTS"),
     markedOptionsSnippet("OPTIONS CONTACT WRITES"),
     markedOptionsSnippet("OPTIONS PRIVACY SETTINGS"),
+    "Object.assign(this, { loadAttendeeFreeEventsPref, loadContactWritesPref });",
   ].join("\n"), sandbox);
   return {
     ...elements, document, state, calls,
@@ -188,6 +192,7 @@ function loadOptions(overrides = {}, apiOverrides = {}) {
     loadToolAccess: sandbox.loadToolAccess,
     loadPrivacySettings: sandbox.loadPrivacySettings,
     loadContactWritesPref: sandbox.loadContactWritesPref,
+    loadAttendeeFreeEventsPref: sandbox.loadAttendeeFreeEventsPref,
   };
 }
 
@@ -331,6 +336,67 @@ describe("Options tool access", () => {
     assert.equal(ui.saveToolsBtn.disabled, false);
     await ui.saveToolsBtn.fire("click");
     assert.deepEqual(ui.calls.tools, [{ disabledTools: ["getMessage"], getMessagesLimit: 7 }]);
+  });
+});
+
+describe("Options attendee-free event review preference", () => {
+  it("loads the default, saves consent, and revokes consent through the production API", async () => {
+    const runtime = loadCalendarRuntime();
+    const first = loadOptions({}, runtime.options);
+    await first.loadAttendeeFreeEventsPref();
+    assert.equal(first.allowSkipReviewAttendeeFreeEvents.checked, false);
+    assert.equal(first.saveAttendeeFreeEventsBtn.disabled, false);
+
+    first.allowSkipReviewAttendeeFreeEvents.checked = true;
+    await first.saveAttendeeFreeEventsBtn.fire("click");
+    const successMessage = "Saved.";
+    assert.equal(first.saveAttendeeFreeEventsStatus.textContent, successMessage);
+    assert.equal((await runtime.options.getAllowSkipReviewAttendeeFreeEvents()).allowSkipReviewAttendeeFreeEvents, true);
+
+    const reopened = loadOptions({}, runtime.options);
+    await reopened.loadAttendeeFreeEventsPref();
+    assert.equal(reopened.allowSkipReviewAttendeeFreeEvents.checked, true);
+    reopened.allowSkipReviewAttendeeFreeEvents.checked = false;
+    await reopened.saveAttendeeFreeEventsBtn.fire("click");
+    assert.equal(reopened.saveAttendeeFreeEventsStatus.textContent, successMessage);
+    assert.equal((await runtime.options.getAllowSkipReviewAttendeeFreeEvents()).allowSkipReviewAttendeeFreeEvents, false);
+    assert.equal(runtime.prefValues.has(runtime.prefNames.PREF_BLOCK_SKIPREVIEW), false);
+  });
+
+  it("rejects non-boolean writes through the production API", async () => {
+    const runtime = loadCalendarRuntime();
+    for (const value of ["true", 1, null, undefined]) {
+      const result = await runtime.options.setAllowSkipReviewAttendeeFreeEvents(value);
+      assert.match(result.error, /must be a boolean/);
+    }
+    assert.equal(runtime.prefValues.has(runtime.prefNames.PREF_ALLOW_SKIP_REVIEW_ATTENDEE_FREE_EVENTS), false);
+  });
+
+  it("keeps the checkbox and Save disabled when Options cannot load the setting", async () => {
+    const ui = loadOptions({}, {
+      async getAllowSkipReviewAttendeeFreeEvents() { throw new Error("Cannot load setting"); },
+    });
+    await ui.loadAttendeeFreeEventsPref();
+    assert.equal(ui.allowSkipReviewAttendeeFreeEvents.checked, false);
+    assert.equal(ui.allowSkipReviewAttendeeFreeEvents.disabled, true);
+    assert.equal(ui.saveAttendeeFreeEventsBtn.disabled, true);
+    assert.match(ui.saveAttendeeFreeEventsStatus.textContent, /Cannot load setting/);
+    assert.equal(ui.saveAttendeeFreeEventsStatus.className, "save-status error");
+  });
+
+  it("reports invalid or unreadable preferences from the production API in Options", async () => {
+    for (const value of ["true", new Error("Cannot read preference")]) {
+      const runtime = loadCalendarRuntime();
+      const pref = runtime.prefNames.PREF_ALLOW_SKIP_REVIEW_ATTENDEE_FREE_EVENTS;
+      runtime.prefValues.set(pref, value);
+      const ui = loadOptions({}, runtime.options);
+      await ui.loadAttendeeFreeEventsPref();
+      assert.equal(ui.allowSkipReviewAttendeeFreeEvents.checked, false);
+      assert.equal(ui.allowSkipReviewAttendeeFreeEvents.disabled, true);
+      assert.equal(ui.saveAttendeeFreeEventsBtn.disabled, true);
+      assert.match(ui.saveAttendeeFreeEventsStatus.textContent, /attendee-free event review preference is invalid or unreadable/);
+      assert.equal(ui.saveAttendeeFreeEventsStatus.className, "save-status error");
+    }
   });
 });
 

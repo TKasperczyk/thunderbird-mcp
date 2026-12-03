@@ -1472,6 +1472,7 @@ const PREF_DISABLED_TOOLS = "extensions.thunderbird-mcp.disabledTools";
 const PREF_TOOL_ACCESS_STATE = "extensions.thunderbird-mcp.toolAccessState";
 const PREF_TOOL_ACCESS_CUSTOMIZED = "extensions.thunderbird-mcp.toolAccessCustomized";
 const PREF_BLOCK_SKIPREVIEW = "extensions.thunderbird-mcp.blockSkipReview";
+const PREF_ALLOW_SKIP_REVIEW_ATTENDEE_FREE_EVENTS = "extensions.thunderbird-mcp.allowSkipReviewAttendeeFreeEvents";
 const PREF_STABLE_AUTH_TOKEN = "extensions.thunderbird-mcp.stableAuthToken";
 const PREF_GET_MESSAGES_LIMIT = "extensions.thunderbird-mcp.getMessagesLimit";
 const PREF_LISTEN_ALL = "extensions.thunderbird-mcp.listenAll";
@@ -2441,6 +2442,23 @@ function readAccessListPref(prefName) {
 function isPrivacyOptInEnabled(prefName) {
   try { return Services.prefs.getBoolPref(prefName, false) === true; } catch { return false; }
 }
+
+function readAttendeeFreeEventsOptIn() {
+  const prefName = PREF_ALLOW_SKIP_REVIEW_ATTENDEE_FREE_EVENTS;
+  try {
+    const type = Services.prefs.getPrefType(prefName);
+    if (type === Ci.nsIPrefBranch.PREF_INVALID || type === Ci.nsIPrefBranch.PREF_BOOL) {
+      const enabled = Services.prefs.getBoolPref(prefName, false);
+      if (typeof enabled === "boolean") return { allowSkipReviewAttendeeFreeEvents: enabled };
+    }
+  } catch {
+    // Keep review required when the preference cannot be read.
+  }
+  return {
+    allowSkipReviewAttendeeFreeEvents: false,
+    error: "The attendee-free event review preference is invalid or unreadable.",
+  };
+}
 // BEGIN CONTACT WRITE GATE
 // Contact writes are persistent, reach every writable address book and have no
 // review step, so a prompt-injected client could repoint a trusted contact at an
@@ -2924,7 +2942,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
         name: "createEvent",
         group: "calendar", crud: "create",
         title: "Create Event",
-        description: "Create a calendar event through a review dialog, optionally with an RRULE recurrence and DISPLAY reminders at or before the start. Direct creation and non-empty attendees require disabling the default-on Block skipReview setting. Calendar servers may send invitations without review.",
+        description: "Create a calendar event through a review dialog, optionally with an RRULE recurrence and DISPLAY reminders at or before the start. Saving from the dialog uses Thunderbird's iTIP transaction manager and respects the attendee notification choice. The default-on Block skipReview setting prohibits caller-supplied attendees even with review. The separate, default-off Allow attendee-free events to skip review option permits direct creation only when there are no attendees.",
         inputSchema: {
           type: "object",
           properties: {
@@ -2941,8 +2959,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             onlineMeeting: { type: "boolean", description: "If true, generates a Microsoft Teams meeting link via Exchange (OWL/Office 365 accounts only). After creation, OWL embeds the join URL in the event description and exposes it via listEvents (onlineMeetingURL). No-op on non-OWL backends." },
             recurrence: { type: "string", description: "Single iCalendar RRULE (e.g. 'FREQ=WEEKLY;BYDAY=MO,TU' or 'RRULE:FREQ=DAILY;COUNT=10'). Optional case-insensitive RRULE: prefix. Control characters, malformed rules, SECONDLY/MINUTELY, and HOURLY on all-day events are rejected. Validated with Thunderbird's recurrence parser." },
             reminders: { type: "array", items: { type: "integer", minimum: 0, maximum: MAX_REMINDER_MINUTES }, maxItems: MAX_REMINDERS, description: `DISPLAY alarms relative to START, as whole minutes before it (0 = at the start). At most ${MAX_REMINDERS} entries, each 0–${MAX_REMINDER_MINUTES}; duplicates are removed and values sorted largest first. The calendar's declared alarm count and DISPLAY support are enforced. Omitted/null/[] adds none.` },
-            attendees: { type: "array", items: attendeeSchema, description: "Attendees to invite. A non-empty list requires disabling Block skipReview, even when opening a review dialog: Exchange/Owl or CalDAV can email the event title/description without review. Omit, use null, or [] for no attendees. Organizer is initialized from the calendar identity; a missing calendar organizerId may be set." },
-            skipReview: { type: "boolean", description: "Request direct creation without a review dialog. Honored only when the user explicitly disables the default-on skipReview safety block (default: false)." },
+            attendees: { anyOf: [{ type: "array", items: attendeeSchema }, { type: "null" }], description: "Attendees to invite. A non-empty list requires disabling Block skipReview, even when opening a review dialog: Exchange/Owl or CalDAV can email the event title/description without review. Omit, use null, or [] for no attendees. Organizer is initialized from the calendar identity; a missing calendar organizerId may be set." },
+            skipReview: { type: "boolean", description: "Request direct creation without a review dialog (default: false). Requires Block skipReview to be off or Allow attendee-free events to skip review to be on with attendees omitted, null, or empty. Direct creation calls the calendar provider and bypasses Thunderbird's iTIP transaction manager. CalDAV or Exchange may notify attendees independently. Local calendars using iMIP send no Thunderbird invitations on this path." },
           },
           required: ["title", "startDate"],
         },
@@ -2967,7 +2985,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
         name: "updateEvent",
         group: "calendar", crud: "update",
         title: "Update Event",
-        description: "Update an event or recurring series; pass recurrenceId to change one occurrence. Reminders replace only DISPLAY alarms relative to START at or before it; other alarms are retained. Series reminder changes preserve modified occurrences' own reminders unless recurrence is also replaced or cleared. While Block skipReview is on (default), events with attendees other than the calendar user are read-only: all updates, even with attendees omitted, are rejected. Checks the series and selected occurrence, or all exceptions for a series update. Adding attendees also requires disabling the setting; calendar servers may email updates without review.",
+        description: "Update an event or recurring series; pass recurrenceId to change one occurrence. Reminders replace only DISPLAY alarms relative to START at or before it; other alarms are retained. Series reminder changes preserve modified occurrences' own reminders unless recurrence is also replaced or cleared. While Block skipReview is on (default), events with attendees other than the calendar user are read-only: all updates, even with attendees omitted, are rejected. Checks the series and selected occurrence, or all exceptions for a series update. Adding attendees also requires disabling the setting. Updates call the calendar provider directly and bypass Thunderbird's iTIP transaction manager. CalDAV or Exchange may notify attendees independently. Local calendars using iMIP send no Thunderbird invitations or updates on this path.",
         inputSchema: {
           type: "object",
           properties: {
@@ -4413,8 +4431,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
             /**
              * Check if the user has disabled the skipReview shortcut.
-             * When true, send/reply/forward/createEvent/createTask tools must open
-             * the review window/dialog even if the caller passed skipReview: true.
+             * When true, direct sends and task creation without review are
+             * blocked. Attendee-free event creation has a separate opt-in.
              * Scheduled saveDraft delivery (sendAt) is also blocked.
              * Adding calendar attendees is blocked, and meetings with other
              * attendees are read-only: any write can send without review.
@@ -7433,6 +7451,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
             // BEGIN CALENDAR TOOLS
             const ATTENDEE_REVIEW_ERROR = 'The "Block skipReview" setting in Thunderbird MCP Options makes events with attendees other than the calendar user read-only through MCP and blocks adding attendees. Updates and deletions can send invitations or cancellations without review. Disable that setting to allow these writes.';
+            const EVENT_INVITATION_SAVE_ERROR = "Thunderbird's calendar transaction manager is unavailable. Use Thunderbird's native event editor to save events with attendees.";
             const MAX_EVENT_ATTENDEES = 100;
             const MAX_EVENT_OCCURRENCES = 501;
             const MAX_EVENT_EXPANSION = 5000;
@@ -7680,17 +7699,21 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               if (reminderResult.minutes.length > 0 && !CalAlarm) {
                 return { error: "Reminders are not available in this Thunderbird version" };
               }
-              if (attendees != null) {
-                if (!Array.isArray(attendees)) return { error: "attendees must be an array" };
-                if (attendees.length > 0 && isSkipReviewBlocked()) return { error: ATTENDEE_REVIEW_ERROR };
-              }
-              if (skipReview && isSkipReviewBlocked()) {
-                return { error: "User preference blocks skipReview. Retry with skipReview: false (or omitted) to open the review dialog instead." };
+              if (attendees != null && !Array.isArray(attendees)) return { error: "attendees must be an array" };
+              const hasAttendees = attendees?.length > 0;
+              if (isSkipReviewBlocked()) {
+                if (hasAttendees) return { error: ATTENDEE_REVIEW_ERROR };
+                if (skipReview && !readAttendeeFreeEventsOptIn().allowSkipReviewAttendeeFreeEvents) {
+                  return { error: "User preference blocks skipReview. Retry with skipReview: false (or omitted) to open the review dialog instead." };
+                }
               }
               try {
                 const win = Services.wm.getMostRecentWindow("mail:3pane");
                 if (!win && !skipReview) {
                   return { error: "No Thunderbird window found" };
+                }
+                if (!skipReview && hasAttendees && typeof win.doTransaction !== "function") {
+                  return { error: EVENT_INVITATION_SAVE_ERROR };
                 }
 
                 const startJs = new Date(startDate);
@@ -7793,7 +7816,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     return { error: `Invalid recurrence rule: ${re.toString()}` };
                   }
                 }
-                if (attendees && attendees.length > 0) {
+                if (hasAttendees) {
                   for (const entry of attendees) event.addAttendee(buildAttendee(entry));
                 }
                 // Find target calendar
@@ -7828,8 +7851,17 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   calendar: targetCalendar,
                   mode: "new",
                   inTab: false,
-                  onOk(item, calendar) {
-                    calendar.addItem(item);
+                  onOk(item, calendar, originalItem, listener, extResponse = null) {
+                    const isModification = !!item.id;
+                    const previous = isModification ? originalItem : null;
+                    if (typeof win.doTransaction === "function") {
+                      return win.doTransaction(isModification ? "modify" : "add", item, calendar, previous, listener, extResponse);
+                    }
+                    if (item.getAttendees().length > 0 || previous?.getAttendees().length > 0) {
+                      throw new Error(EVENT_INVITATION_SAVE_ERROR);
+                    }
+                    const save = isModification ? calendar.modifyItem(item, previous) : calendar.addItem(item);
+                    return save.then(savedItem => listener?.onTransactionComplete?.(savedItem, previous));
                   },
                 };
 
@@ -8774,6 +8806,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   item = all.find(i => i.id === eventId) || null;
                 }
                 if (!item) return { error: `Event not found: ${eventId}` };
+                if (!item.isEvent?.()) return { error: `Calendar item is not an event: ${eventId}` };
 
                 if (recurrenceId != null) {
                   if (!item.recurrenceInfo) {
@@ -15946,7 +15979,10 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 if (value === undefined || value === null) continue;
                 const propSchema = Object.prototype.hasOwnProperty.call(props, key) ? props[key] : undefined;
                 if (!propSchema) continue;
-                const expected = propSchema.type;
+                const variants = propSchema.anyOf;
+                const expected = propSchema.type ?? (variants?.length === 2 && variants.some(variant => variant.type === "null")
+                  ? variants.find(variant => variant.type !== "null")?.type
+                  : undefined);
                 if (expected === "boolean" && typeof value === "string") {
                   if (value === "true") args[key] = true;
                   else if (value === "false") args[key] = false;
@@ -16678,6 +16714,20 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
           Services.prefs.setBoolPref(PREF_BLOCK_SKIPREVIEW, blockSkipReview);
           return { success: true, blockSkipReview };
         },
+
+        // BEGIN ATTENDEE-FREE EVENT PREFERENCE METHODS
+        getAllowSkipReviewAttendeeFreeEvents: async function() {
+          return readAttendeeFreeEventsOptIn();
+        },
+
+        setAllowSkipReviewAttendeeFreeEvents: async function(allowSkipReviewAttendeeFreeEvents) {
+          if (typeof allowSkipReviewAttendeeFreeEvents !== "boolean") {
+            return { error: "allowSkipReviewAttendeeFreeEvents must be a boolean" };
+          }
+          Services.prefs.setBoolPref(PREF_ALLOW_SKIP_REVIEW_ATTENDEE_FREE_EVENTS, allowSkipReviewAttendeeFreeEvents);
+          return { success: true, allowSkipReviewAttendeeFreeEvents };
+        },
+        // END ATTENDEE-FREE EVENT PREFERENCE METHODS
 
         // BEGIN FILTER SEND PREFERENCE METHODS
         getAllowFilterSendActions: async function() {
