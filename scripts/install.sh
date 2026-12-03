@@ -19,6 +19,10 @@ for arg in "$@"; do
     --print-profile)
         PRINT_PROFILE=1
         ;;
+    *)
+        printf 'Error: Unrecognized argument: %s\n' "$arg" >&2
+        exit 2
+        ;;
     esac
 done
 
@@ -67,25 +71,8 @@ linux_profile_dirs() {
     done
 }
 
-platform_profile_roots() {
-    case "$(uname -s)" in
-    Darwin)
-        printf '%s\n' \
-            "$HOME/Library/Thunderbird/Profiles" \
-            "$HOME/Library/Application Support/Thunderbird/Profiles"
-        ;;
-    Linux)
-        linux_profile_dirs
-        ;;
-    *)
-        echo "Error: Unsupported platform: $(uname -s)" >&2
-        exit 1
-        ;;
-    esac
-}
-
 platform_profile_config_dirs() {
-    case "$(uname -s)" in
+    case "$1" in
     Darwin)
         printf '%s\n' \
             "$HOME/Library/Thunderbird" \
@@ -95,7 +82,7 @@ platform_profile_config_dirs() {
         linux_profile_dirs
         ;;
     *)
-        echo "Error: Unsupported platform: $(uname -s)" >&2
+        echo "Error: Unsupported platform: $1" >&2
         exit 1
         ;;
     esac
@@ -119,18 +106,6 @@ resolve_profile_path() {
     else
         echo "$profile_path"
     fi
-}
-
-find_profiles_from_ini() {
-    local config_dir
-    local ini_file
-
-    while IFS= read -r config_dir; do
-        ini_file="$config_dir/profiles.ini"
-        if [[ -f "$ini_file" ]]; then
-            parse_profiles_ini "$config_dir" "$ini_file"
-        fi
-    done < <(platform_profile_config_dirs)
 }
 
 parse_profiles_ini() {
@@ -201,28 +176,20 @@ parse_profiles_ini() {
 }
 
 find_profile_dirs() {
-    local roots=()
-    local root
-    local profile
-    local ini_profiles=()
+    local platform config_dir ini_file ini_profiles root profile
+    platform="$(uname -s)"
 
-    while IFS= read -r profile; do
-        if [[ -z "$profile" ]]; then
+    while IFS= read -r config_dir; do
+        ini_file="$config_dir/profiles.ini"
+        if [[ -f "$ini_file" ]] && ini_profiles="$(parse_profiles_ini "$config_dir" "$ini_file")" && [[ -n "$ini_profiles" ]]; then
+            printf '%s\n' "$ini_profiles"
             continue
         fi
-        ini_profiles+=("$profile")
-    done < <(find_profiles_from_ini)
 
-    if [[ "${#ini_profiles[@]}" -gt 0 ]]; then
-        printf '%s\n' "${ini_profiles[@]}"
-        return
-    fi
-
-    while IFS= read -r root; do
-        roots+=("$root")
-    done < <(platform_profile_roots)
-
-    for root in "${roots[@]}"; do
+        root="$config_dir"
+        if [[ "$platform" == "Darwin" ]]; then
+            root="$config_dir/Profiles"
+        fi
         if [[ ! -d "$root" ]]; then
             continue
         fi
@@ -230,7 +197,7 @@ find_profile_dirs() {
         while IFS= read -r profile; do
             emit_profile_if_valid "$profile"
         done < <(
-            find "$root" \
+            find -H "$root" \
                 -maxdepth 1 \
                 -type d \
                 \( -name "*.default-release" -o -name "*.default" \) |
@@ -240,7 +207,7 @@ find_profile_dirs() {
         while IFS= read -r profile; do
             emit_profile_if_valid "$profile"
         done < <(
-            find "$root" \
+            find -H "$root" \
                 -maxdepth 1 \
                 -type d \
                 ! -path "$root" \
@@ -248,7 +215,7 @@ find_profile_dirs() {
                 ! -name "*.default" |
                 sort
         )
-    done
+    done < <(platform_profile_config_dirs "$platform")
 }
 
 profile_is_available() {

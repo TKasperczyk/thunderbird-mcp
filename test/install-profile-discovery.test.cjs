@@ -91,6 +91,54 @@ describe("Installer profile discovery", { skip: process.platform !== "linux" }, 
     assert.doesNotMatch(result.stderr, /500-dev/);
   });
 
+  it("applies profiles.ini precedence per root and deduplicates the combined profiles", () => {
+    const olderConfig = path.join(snapRoot, "9", modernRoot);
+    const listed = makeProfile(olderConfig, "listed.default");
+    const unlisted = makeProfile(olderConfig, "unlisted.default");
+    writeProfilesIni(olderConfig, listed);
+    const latestRevision = path.join(snapRoot, "100");
+    const latestProfile = makeProfile(path.join(latestRevision, modernRoot));
+    const current = path.join(snapRoot, "current");
+    fs.symlinkSync(latestRevision, current);
+
+    const result = runInstaller(printProfile, 1);
+    assertProfilePrinted(result, path.join(current, modernRoot, path.basename(latestProfile)));
+    assert.match(result.stderr, /Found 2 Thunderbird profiles/);
+    assert.ok(result.stderr.includes(listed), result.stderr);
+    assert.ok(!result.stderr.includes(unlisted), result.stderr);
+  });
+
+  it("falls back within a root whose profiles.ini has no usable profiles", () => {
+    const config = path.join(home, legacyRoot);
+    const profile = makeProfile(config);
+    writeProfilesIni(config, path.join(config, "missing.default"));
+    assertProfilePrinted(runInstaller(), profile);
+  });
+
+  for (const [configRoot, profileName] of [
+    [legacyRoot, "preferred.default"],
+    [path.join("snap", "thunderbird", "current", modernRoot), "custom.profile"],
+  ]) {
+    it(`scans fallback profiles in symlinked ${configRoot}`, () => {
+      const target = path.join(root, "profile data");
+      makeProfile(target, profileName);
+      const alias = path.join(home, configRoot);
+      fs.mkdirSync(path.dirname(alias), { recursive: true });
+      fs.symlinkSync(target, alias);
+      assertProfilePrinted(runInstaller(), path.join(alias, profileName));
+    });
+  }
+
+  it("rejects an unknown argument before building or discovering profiles", () => {
+    const typo = "--dryrun";
+    fs.writeFileSync(path.join(scriptsDir, "build.sh"), "#!/bin/bash\nexit 99\n", { mode: 0o700 });
+
+    const result = runInstaller(typo);
+    assert.equal(result.status, 2);
+    assert.equal(result.stdout, "");
+    assert.equal(result.stderr, `Error: Unrecognized argument: ${typo}\n`);
+  });
+
   for (const [label, configRoot] of [
     ["traditional", legacyRoot],
     ["legacy Snap common", path.join("snap", "thunderbird", "common", legacyRoot)],
