@@ -9584,6 +9584,28 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             const MESSAGE_STREAM_DEADLINE_ERROR = "message read deadline exceeded";
             const MESSAGE_STREAM_ZERO_ERROR = "Message has zero size - cannot read raw source";
             const MESSAGE_READ_STOPPED_ERROR = "Message read stopped";
+            // A remote message with no complete local copy whose message service
+            // could not deliver it (offline, server error, provider failure).
+            const MESSAGE_BODY_UNAVAILABLE_ERROR = "Message body is not available offline and could not be downloaded from the server";
+            function messageBodyUnavailableError(cause) {
+              const error = new Error(MESSAGE_BODY_UNAVAILABLE_ERROR, { cause });
+              error.isBodyUnavailable = true;
+              return error;
+            }
+            const LOCAL_SERVER_TYPES = ["none", "pop3", "movemail", "rss"];
+            function isRemoteMessageStore(folder) {
+              const type = folder?.server?.type;
+              return !!type && !LOCAL_SERVER_TYPES.includes(type);
+            }
+
+            // Owl prepends a mailbox envelope line to its cached copy. The mbox
+            // store can escape it to ">From " and leave the size one byte short,
+            // inside the final CRLF. Repair these storage artifacts only.
+            const MBOX_ENVELOPE_LINE_RE = /^>*From [^\r\n]*(?:\r\n|\n)/;
+            function normalizeStoredMessageCopy(raw) {
+              raw = raw.replace(MBOX_ENVELOPE_LINE_RE, "");
+              return raw.endsWith("\r") ? raw + "\n" : raw;
+            }
 
             // Reads a message stream fully, looping on stream.available() to handle
             // mbox-stored messages where msgHdr.offlineMessageSize/messageSize can
@@ -9625,12 +9647,30 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               return raw;
             }
 
+            // Owl bounds getLocalMsgStream to offlineMessageSize. The older
+            // getMsgInputStream can run into neighboring Owl messages, so use it
+            // only if the bounded API is absent or hits the 128/140 folder stub.
+            function openStoredMessageStream(msgHdr) {
+              const folder = msgHdr.folder;
+              if (typeof folder.getLocalMsgStream === "function") {
+                try {
+                  return folder.getLocalMsgStream(msgHdr);
+                } catch (error) {
+                  const notImplemented = typeof Cr === "undefined" ? undefined : Cr.NS_ERROR_NOT_IMPLEMENTED;
+                  const isStub = notImplemented !== undefined && (error === notImplemented || error?.result === notImplemented);
+                  const isStubMessage = error?.result === undefined && error?.message === "NS_ERROR_NOT_IMPLEMENTED";
+                  if (!isStub && !isStubMessage) throw error;
+                }
+              }
+              return folder.getMsgInputStream(msgHdr, {});
+            }
+
             // Reads the stored message within RAW_MESSAGE_MAX_BYTES. Throws on
             // read failure or overflow.
             function readBoundedRawMessage(msgHdr, deadline, maxBytes = RAW_MESSAGE_MAX_BYTES) {
               let stream = null;
               try {
-                stream = msgHdr.folder.getMsgInputStream(msgHdr, {});
+                stream = openStoredMessageStream(msgHdr);
                 return readMessageStreamFully(stream, Math.min(maxBytes, RAW_MESSAGE_MAX_BYTES), deadline);
               } finally {
                 if (stream) try { stream.close(); } catch { /* ignore */ }
@@ -9647,6 +9687,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               if (error?.isStreamSizeLimit) return `message too large (> ${RAW_MESSAGE_MAX_BYTES} bytes)`;
               if (error?.message === MESSAGE_STREAM_DEADLINE_ERROR) return MESSAGE_STREAM_DEADLINE_ERROR;
               if (error?.message === MESSAGE_STREAM_ZERO_ERROR) return MESSAGE_STREAM_ZERO_ERROR;
+              if (error?.isBodyUnavailable) return MESSAGE_BODY_UNAVAILABLE_ERROR;
               return fallback;
             }
 
@@ -9658,15 +9699,17 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             }
 
             /**
-             * Reads a message's complete raw source. An IMAP message's local copy
-             * is complete only once Thunderbird flags it Offline; before that the
-             * store can hold a prefix of it (observed: a 15.2 MB message read back
-             * as 7.9 MB without any error), so such messages are streamed from the
-             * server, the way the direct-send preflight retrieves uncached
-             * originals. Rejects on failure, timeout, or more than
-             * RAW_MESSAGE_MAX_BYTES. Bulk callers may impose a smaller maxBytes
-             * and forbid server fallback with allowDownload:false. A Partial
-             * local copy cannot establish completeness for those callers.
+             * Reads a message's complete raw source. A remote message's local copy
+             * (IMAP, or an add-on provider such as Owl, which keeps the same Offline
+             * flag and offline store) is complete only once Thunderbird flags it
+             * Offline; before that the store can hold a prefix of it (observed: a
+             * 15.2 MB IMAP message read back as 7.9 MB without any error) or nothing
+             * at all (an Owl message never opened in Thunderbird), so such messages
+             * are streamed from the server through their message service, the way
+             * the direct-send preflight retrieves uncached originals. Rejects on failure,
+             * timeout, or more than RAW_MESSAGE_MAX_BYTES. Bulk callers may impose a
+             * smaller maxBytes and forbid server fallback with allowDownload:false.
+             * A Partial local copy cannot establish completeness for those callers.
              */
             function readCompleteRawMessage(msgHdr, {
               deadline = Date.now() + MESSAGE_READ_TIMEOUT_MS, checkAccess = () => {}, pending,
@@ -9677,23 +9720,23 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 checkAccess();
                 if (Date.now() >= deadline) throw new Error(MESSAGE_STREAM_DEADLINE_ERROR);
               };
-              const isImap = msgHdr.folder?.server?.type === "imap";
+              const isRemote = isRemoteMessageStore(msgHdr.folder);
               try {
                 check();
                 if (!allowDownload && ((msgHdr.flags & Ci.nsMsgMessageFlags.Partial) ||
-                    (isImap && !(msgHdr.flags & Ci.nsMsgMessageFlags.Offline)))) {
+                    (isRemote && !(msgHdr.flags & Ci.nsMsgMessageFlags.Offline)))) {
                   throw new Error("Complete local message unavailable");
                 }
-                if (!isImap || (msgHdr.flags & Ci.nsMsgMessageFlags.Offline)) {
+                if (!isRemote || (msgHdr.flags & Ci.nsMsgMessageFlags.Offline)) {
                   let raw;
                   try {
-                    raw = readBoundedRawMessage(msgHdr, deadline, maxBytes);
+                    raw = normalizeStoredMessageCopy(readBoundedRawMessage(msgHdr, deadline, maxBytes));
                     if (!raw) throw new Error(MESSAGE_STREAM_ZERO_ERROR);
                   } catch (error) {
                     check();
                     // A stale Offline flag may hide a missing local store. Size
                     // failures are final, even when the server could be retried.
-                    if (!allowDownload || !isImap || error?.isStreamSizeLimit || error?.message === MESSAGE_STREAM_DEADLINE_ERROR) throw error;
+                    if (!allowDownload || !isRemote || error?.isStreamSizeLimit || error?.message === MESSAGE_STREAM_DEADLINE_ERROR) throw error;
                   }
                   check();
                   if (raw) return Promise.resolve(raw);
@@ -9727,55 +9770,68 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   timer.initWithCallback({ notify: cancel }, Math.max(1, deadline - Date.now()), Ci.nsITimer.TYPE_ONE_SHOT);
                   if (settled) return;
                   check();
-                  const msgURI = msgHdr.folder.getUriForMsg(msgHdr);
-                  const service = MailServices.messageServiceFromURI(msgURI);
+                  let msgURI, service;
+                  try {
+                    msgURI = msgHdr.folder.getUriForMsg(msgHdr);
+                    service = MailServices.messageServiceFromURI(msgURI);
+                  } catch (error) {
+                    settle(messageBodyUnavailableError(error));
+                    return;
+                  }
                   if (settled) return;
                   check();
-                  service.streamMessage(msgURI, {
-                    QueryInterface: ChromeUtils.generateQI(["nsIStreamListener"]),
-                    onStartRequest(startedRequest) {
-                      if (settled) {
-                        try { startedRequest.cancel(Cr.NS_BINDING_ABORTED); } catch {}
-                        return;
-                      }
-                      request = startedRequest;
-                      try { check(); } catch (error) { settle(error); }
-                    },
-                    onDataAvailable(_request, stream, _offset, count) {
-                      if (settled) return;
-                      try {
-                        check();
-                        if (count > maxBytes - raw.length) {
-                          const error = new Error(`message too large (> ${maxBytes} bytes)`);
-                          error.isStreamSizeLimit = true;
-                          throw error;
+                  try {
+                    service.streamMessage(msgURI, {
+                      QueryInterface: ChromeUtils.generateQI(["nsIStreamListener"]),
+                      onStartRequest(startedRequest) {
+                        if (settled) {
+                          try { startedRequest.cancel(Cr.NS_BINDING_ABORTED); } catch {}
+                          return;
                         }
-                        while (count > 0) {
+                        request = startedRequest;
+                        try { check(); } catch (error) { settle(error); }
+                      },
+                      onDataAvailable(_request, stream, _offset, count) {
+                        if (settled) return;
+                        try {
                           check();
-                          const length = Math.min(count, MESSAGE_STREAM_READ_CHUNK_BYTES);
-                          const bytes = NetUtil.readInputStreamToString(stream, length);
-                          if (bytes.length !== length) throw new Error("message stream read made no progress");
-                          check();
-                          raw += bytes;
-                          count -= length;
+                          if (count > maxBytes - raw.length) {
+                            const error = new Error(`message too large (> ${maxBytes} bytes)`);
+                            error.isStreamSizeLimit = true;
+                            throw error;
+                          }
+                          while (count > 0) {
+                            check();
+                            const length = Math.min(count, MESSAGE_STREAM_READ_CHUNK_BYTES);
+                            const bytes = NetUtil.readInputStreamToString(stream, length);
+                            if (bytes.length !== length) throw new Error("message stream read made no progress");
+                            check();
+                            raw += bytes;
+                            count -= length;
+                          }
+                        } catch (e) {
+                          settle(e);
                         }
-                      } catch (e) {
-                        settle(e);
-                      }
-                    },
-                    onStopRequest(_request, status) {
-                      if (settled) return;
-                      try {
-                        check();
-                        if (!Components.isSuccessCode(status)) throw new Error(`raw message fetch failed (status 0x${status.toString(16)})`);
-                        if (!raw) throw new Error(MESSAGE_STREAM_ZERO_ERROR);
-                        request = null;
-                        settle(null);
-                      } catch (error) {
-                        settle(error);
-                      }
-                    },
-                  }, null, null, false, "", false);
+                      },
+                      onStopRequest(_request, status) {
+                        if (settled) return;
+                        try {
+                          check();
+                          if (!Components.isSuccessCode(status)) {
+                            throw messageBodyUnavailableError(new Error(`raw message fetch failed (status 0x${status.toString(16)})`));
+                          }
+                          if (!raw) throw new Error(MESSAGE_STREAM_ZERO_ERROR);
+                          request = null;
+                          settle(null);
+                        } catch (error) {
+                          settle(error);
+                        }
+                      },
+                    }, null, null, false, "", false);
+                  } catch (error) {
+                    // A synchronous refusal by the message service.
+                    settle(messageBodyUnavailableError(error));
+                  }
                 } catch (e) {
                   settle(e);
                 }
@@ -11778,9 +11834,6 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 	            }
 
             // BEGIN ATTACHMENT SEARCH TOOL
-            // Server types that store mail locally; every other type is remote.
-            const LOCAL_SERVER_TYPES = ["none", "pop3", "movemail", "rss"];
-
             // Searched getMessageReadAccessError/finishSearchResults: use their
             // access + key/ID checks, without findMessage's fallback folder scan.
             // The visitor is synchronous so no native handle enters an awaiting
@@ -11798,7 +11851,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     (candidate.signed && !isPrivacyOptInEnabled(PREF_ALLOW_ENCRYPTED_MESSAGES))) {
                   return { withheld: true };
                 }
-                if (!LOCAL_SERVER_TYPES.includes(resolved.folder.server?.type) && !(hdr.flags & Ci.nsMsgMessageFlags.Offline)) {
+                if (isRemoteMessageStore(resolved.folder) && !(hdr.flags & Ci.nsMsgMessageFlags.Offline)) {
                   return { notOffline: true };
                 }
                 if (hdr.flags & Ci.nsMsgMessageFlags.Partial) return { failed: true };
@@ -12051,10 +12104,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   if (f > 0) await new Promise(resolve => Services.tm.dispatchToMainThread(resolve));
                   if (searchTimeExpired(scan)) break;
                   const folder = folders[f];
-                  // Remote unless the server keeps its mail locally; remote messages
-                  // are only readable here when they have an offline copy.
-                  const serverType = folder.server && folder.server.type;
-                  const isRemote = !LOCAL_SERVER_TYPES.includes(serverType);
+                  const isRemote = isRemoteMessageStore(folder);
                   let scannedHere = 0;
                   let candidatesHere = 0;
                   const outcome = await scanFolderCooperatively(folder, scan, (hdr) => {
@@ -12367,6 +12417,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             // BEGIN DIRECT SEND ORIGINAL GUARD
             const DIRECT_SEND_ORIGINAL_ERROR = `Direct reply/forward of encrypted messages is blocked, including protected or unknown MIME content. ${DIRECT_SEND_REVIEW_INSTRUCTION}`;
             const DIRECT_SEND_RAW_ERROR = `${DIRECT_SEND_ORIGINAL_ERROR} The complete original could not be retrieved within the direct-send limits. You can also make the folder available offline and retry.`;
+            const DRAFT_REVIEW_OPTION = "use saveAsDraft: false and skipReview: false to review in Thunderbird";
+            const DRAFT_ORIGINAL_ERROR = `Automatic drafting of encrypted messages is blocked, including protected or unknown MIME content. Drafts are saved unencrypted. Please ${DRAFT_REVIEW_OPTION}.`;
+            const DRAFT_RAW_ERROR = `Automatic drafting needs the complete original message, which could not be read within the drafting limits (for example too large, too slow to download, or unreadable in the local store). Retry, or ${DRAFT_REVIEW_OPTION}.`;
             // Leaves room for the 120s sender within the bridge's 150s mail timeout.
             const DIRECT_SEND_PREFLIGHT_TIMEOUT_MS = 15000;
 
@@ -12406,13 +12459,14 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             // examineEncryptedParts disabled. Prove the stored MIME is clear
             // before invoking it. Reuse the strict raw checks to reject names
             // and syntax that libmime could interpret as protected content.
-            function getDirectSendOriginal(msgHdr, checkAccess = () => {}) {
+            function getDirectSendOriginal(msgHdr, checkAccess = () => {}, saveAsDraft = false) {
+              const originalError = saveAsDraft ? DRAFT_ORIGINAL_ERROR : DIRECT_SEND_ORIGINAL_ERROR;
               return new Promise(resolve => {
                 const deadline = Date.now() + DIRECT_SEND_PREFLIGHT_TIMEOUT_MS;
                 let settled = false;
                 let timer = null;
                 const pending = new Set();
-                let failure = DIRECT_SEND_RAW_ERROR;
+                let failure = saveAsDraft ? DRAFT_RAW_ERROR : DIRECT_SEND_RAW_ERROR;
                 // Reuse the send helper's settle-once timer pattern. Gloda has
                 // no public cancellation handle, so ignore every late callback.
                 const settle = result => {
@@ -12436,23 +12490,23 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     return false;
                   }
                 };
-                // Both local reads and raw-only IMAP retrieval feed the same
+                // Both local reads and raw-only server retrieval feed the same
                 // existing classification and structured checks.
                 const inspectRaw = raw => {
                   if (!canContinue()) return;
-                  failure = DIRECT_SEND_ORIGINAL_ERROR;
+                  failure = originalError;
                   try {
                     if (settled || Date.now() >= deadline ||
                         classifyRawMessageEncryption(raw, 0, { signedRaw: true, rejectTruncatedHtml: true }) !== "clear" ||
                         Date.now() >= deadline) {
-                      settle({ error: DIRECT_SEND_ORIGINAL_ERROR });
+                      settle({ error: originalError });
                       return;
                     }
                     const { MsgHdrToMimeMessage } = ChromeUtils.importESModule(
                       "resource:///modules/gloda/MimeMessage.sys.mjs"
                     );
                     if (!canContinue()) {
-                      settle({ error: DIRECT_SEND_ORIGINAL_ERROR });
+                      settle({ error: originalError });
                       return;
                     }
                     // An uncached original may still need downloading for Gloda.
@@ -12461,18 +12515,18 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                       if (!canContinue()) return;
                       try {
                         if (!isDirectSendMimeComplete(mime, deadline)) {
-                          settle({ error: DIRECT_SEND_ORIGINAL_ERROR });
+                          settle({ error: originalError });
                           return;
                         }
                         const quoted = getDirectQuoteContent(msgHdr, mime, false, { raw, deadline });
                         if (!quoted || typeof quoted.body !== "string" ||
                             !isDirectSendMimeComplete({ body: quoted.body }, deadline)) {
-                          settle({ error: DIRECT_SEND_ORIGINAL_ERROR });
+                          settle({ error: originalError });
                           return;
                         }
                         settle({ mime, quoted, deadline, rawBytes: raw.length });
                       } catch {
-                        settle({ error: DIRECT_SEND_ORIGINAL_ERROR });
+                        settle({ error: originalError });
                       }
                     }, true, { examineEncryptedParts: false, saneBodySize: false });
                   } catch {
@@ -12487,7 +12541,17 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   if (!canContinue()) return;
                   readCompleteRawMessage(msgHdr, { deadline, checkAccess, pending })
                     .then(inspectRaw)
-                    .catch(() => settle({ error: failure }));
+                    .catch(error => {
+                      if (error?.isBodyUnavailable) {
+                        const action = saveAsDraft ? "Automatic drafting" : "Direct reply/forward";
+                        const review = saveAsDraft
+                          ? `Retry when Thunderbird can reach the server, or ${DRAFT_REVIEW_OPTION}.`
+                          : DIRECT_SEND_REVIEW_INSTRUCTION;
+                        settle({ error: `${action} needs the complete original message. ${error.message}. ${review}` });
+                      } else {
+                        settle({ error: failure });
+                      }
+                    });
                 } catch {
                   settle({ error: failure });
                 }
@@ -13231,20 +13295,17 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                         if (identityError) throw new Error(identityError);
                       }
                     };
-	                const directOriginal = skipReview || saveAsDraft ? await getDirectSendOriginal(msgHdr, checkOriginalAccess) : null;
-	                if (directOriginal?.error) {
-                      if (saveAsDraft && [DIRECT_SEND_ORIGINAL_ERROR, DIRECT_SEND_RAW_ERROR].includes(directOriginal.error)) {
-                        return { error: "Automatic drafting of encrypted messages is blocked, including protected or unknown MIME content. Drafts are saved unencrypted. Use saveAsDraft: false and skipReview: false to review in Thunderbird." };
-                      }
-                      return directOriginal;
-                    }
+	                const directOriginal = skipReview || saveAsDraft ? await getDirectSendOriginal(msgHdr, checkOriginalAccess, saveAsDraft) : null;
+	                if (directOriginal?.error) return directOriginal;
                     if (directOriginal) checkOriginalAccess();
 	                if (skipReview) {
 	                  // MIME reading can yield to preference changes. Recheck before allocation.
 	                  const error = getDirectSendIdentityError(selectedIdentity.identity);
 	                  if (error) return { error };
 	                }
-	                if (directOriginal && Date.now() >= directOriginal.deadline) return { error: DIRECT_SEND_ORIGINAL_ERROR };
+	                if (directOriginal && Date.now() >= directOriginal.deadline) {
+                      return { error: saveAsDraft ? DRAFT_ORIGINAL_ERROR : DIRECT_SEND_ORIGINAL_ERROR };
+                    }
 	                const { descs: inspectedDescs } = filePathsToAttachDescs(attachments, { dryRun: true });
 	                let preparedAccountKey;
 	                let sizePlan;
