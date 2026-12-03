@@ -7,11 +7,17 @@
  */
 
 const http = require('http');
+const net = require('net');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
 
-const THUNDERBIRD_HOSTS = ['127.0.0.1'];
+const LOOPBACK_HOST = '127.0.0.1';
+const HOST_ENV = 'THUNDERBIRD_MCP_HOST';
+const CONNECTION_FILE_ENV = 'THUNDERBIRD_MCP_CONNECTION_FILE';
+const INLINE_ONLY_ENV = 'THUNDERBIRD_MCP_INLINE_ATTACHMENTS_ONLY';
+const SAVE_ROOT_ENV = 'THUNDERBIRD_MCP_SAVE_ROOT';
+const LEGACY_SAVE_ENV = 'THUNDERBIRD_MCP_SAVE_MESSAGE';
 const CONNECTION_RETRY_DELAY_MS = 1000;
 const CONNECTION_MAX_RETRIES = 5;
 const CONNECTION_CACHE_TTL_MS = 5000; // 5 seconds
@@ -72,7 +78,48 @@ function isValidAuthToken(token) {
   return typeof token === 'string' && AUTH_TOKEN_PATTERN.test(token);
 }
 
+function normalizeThunderbirdHost(value) {
+  const host = value?.trim();
+  if (!host) return undefined;
+  const bracketed = host.startsWith('[') && host.endsWith(']');
+  const bareHost = bracketed ? host.slice(1, -1) : host;
+  const ipVersion = net.isIP(bareHost);
+  // Keep the Host-header spelling in sync with HOST_REGEX in extension/httpd.sys.mjs.
+  // Require a dialable IP literal in addition to the parser's lexical checks.
+  if (ipVersion === 6 && /^[a-f0-9:]+$/i.test(bareHost)) return bareHost;
+  if (!bracketed && (ipVersion === 4 ||
+      /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)*[a-z](?:[a-z0-9-]*[a-z0-9])?\.?$/i.test(host))) return host;
+  throw new Error(`Invalid ${HOST_ENV}: expected a hostname or IPv4 or IPv6 address without a port or zone ID`);
+}
+
+function readBridgeConnectionConfig(env = process.env) {
+  const host = normalizeThunderbirdHost(env[HOST_ENV]);
+  const connectionFile = env[CONNECTION_FILE_ENV];
+  if (host && !connectionFile?.trim()) {
+    throw new Error(`${HOST_ENV} requires a pinned ${CONNECTION_FILE_ENV}`);
+  }
+  return { host, connectionFile };
+}
+
+function readEnvFlag(env, name, warn) {
+  const value = env[name];
+  if (value === '1' || value === 'true') return true;
+  if (value) warn(`Ignoring invalid ${name}; use 1 or true to enable it.`);
+  return false;
+}
+
+function readBridgeConfig(env = process.env, warn = console.error) {
+  const connection = readBridgeConnectionConfig(env);
+  const inlineOnly = readEnvFlag(env, INLINE_ONLY_ENV, warn);
+  const saveRoot = readSaveRoot(env);
+  if (!saveRoot && env[LEGACY_SAVE_ENV]) {
+    warn(`${LEGACY_SAVE_ENV} has no effect; set ${SAVE_ROOT_ENV} to enable saveMessage.`);
+  }
+  return { ...connection, inlineOnly, saveRoot };
+}
+
 let cachedConnectionInfo = null;
+let cachedConnectionFile;
 let connectionCacheExpiry = 0;
 let lastDiscoveryAttempts = [];
 // Full set of valid connection candidates from the last discovery, in priority
@@ -441,14 +488,13 @@ function buildCandidateGroups(options = {}) {
   const context = createDiscoveryContext(options);
   const groups = [];
 
-  if (context.env.THUNDERBIRD_MCP_CONNECTION_FILE) {
+  const connectionFile = Object.hasOwn(options, 'connectionFile')
+    ? options.connectionFile : context.env[CONNECTION_FILE_ENV];
+  if (connectionFile) {
     groups.push({
       notes: [],
       candidates: [
-        makeCandidate(
-          'THUNDERBIRD_MCP_CONNECTION_FILE',
-          context.env.THUNDERBIRD_MCP_CONNECTION_FILE
-        )
+        makeCandidate(CONNECTION_FILE_ENV, connectionFile)
       ],
       stopOnFailure: true,
       context,
@@ -929,7 +975,7 @@ function attachmentError(action, filePath, error) {
   return new Error(`Attachment ${action} failed (${error?.code || 'unknown'}): ${filePath}`, { cause: error });
 }
 
-function validateAttachmentStat(filePath, stat) {
+function validateAttachmentStat(filePath, stat, maxBytes) {
   if (stat.isSymbolicLink()) {
     throw new Error(`Attachment path is a symlink and is not allowed: ${filePath}`);
   }
@@ -942,10 +988,10 @@ function validateAttachmentStat(filePath, stat) {
   if (!Number.isSafeInteger(stat.size) || stat.size < 0) {
     throw new Error(`Attachment has an invalid file size: ${filePath}`);
   }
-  if (stat.size > MAX_ATTACHMENT_BYTES) {
+  if (stat.size > maxBytes) {
     throw new Error(
       `Attachment too large: ${filePath} is ${stat.size} bytes ` +
-      `(limit ${MAX_ATTACHMENT_BYTES} bytes / ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB raw before base64)`
+      `(limit ${maxBytes} bytes / ${maxBytes / 1024 / 1024} MB raw)`
     );
   }
 }
@@ -975,6 +1021,21 @@ function getAttachmentExportRoots(context) {
   return [...new Set([...roots, ...canonicalRoots])];
 }
 
+function createAttachmentContext(options) {
+  const context = createDiscoveryContext(options);
+  let exportRoots;
+  context.maxAttachmentBytes = options.maxAttachmentBytes ?? MAX_ATTACHMENT_BYTES;
+  context.attachmentPolicy = {
+    windows: context.platform === 'win32',
+    // Conservatively cover case-insensitive macOS volumes.
+    profileCaseInsensitive: ['win32', 'darwin'].includes(context.platform),
+    profileRoots: options.profileRoots,
+    // Resolve trusted roots only after lexical network/credential checks pass.
+    exportRoots: () => (exportRoots ||= getAttachmentExportRoots(context)),
+  };
+  return context;
+}
+
 async function inspectAttachmentPath(filePath, context) {
   const { fsImpl, pathImpl, attachmentPolicy } = context;
   // Check both the supplied path and its lexical normalization before any
@@ -991,7 +1052,7 @@ async function inspectAttachmentPath(filePath, context) {
   } catch (e) {
     throw attachmentError('lstat', filePath, e);
   }
-  validateAttachmentStat(filePath, stat);
+  validateAttachmentStat(filePath, stat, context.maxAttachmentBytes);
   let realPath;
   try {
     realPath = realpathNative(fsImpl, filePath);
@@ -1032,14 +1093,14 @@ async function openAttachment({ filePath, realPath }, { fsImpl }) {
   }
 }
 
-async function statAttachmentHandle(handle, filePath) {
+async function statAttachmentHandle(handle, filePath, context) {
   let stat;
   try {
     stat = await handle.stat();
   } catch (e) {
     throw attachmentError('fstat', filePath, e);
   }
-  validateAttachmentStat(filePath, stat);
+  validateAttachmentStat(filePath, stat, context.maxAttachmentBytes);
   return stat;
 }
 
@@ -1051,7 +1112,7 @@ async function statAttachmentForIdentity(fileInfo, context) {
   // both parts of the identity even when both path stats omit the serial.
   const handle = await openAttachment(fileInfo, context);
   try {
-    const identityStat = await statAttachmentHandle(handle, filePath);
+    const identityStat = await statAttachmentHandle(handle, filePath, context);
     if (identityStat.dev === 0 || stat.ino === 0 || stat.ino !== identityStat.ino || stat.size !== identityStat.size) {
       throw new Error(`Attachment changed after validation: ${filePath}`);
     }
@@ -1087,7 +1148,7 @@ async function readFileHandleExactly(handle, filePath, size) {
 // with O_NOFOLLOW where available and comparing the opened file to the lstat
 // snapshot prevents a path swap from redirecting the read to a symlink/other
 // inode between policy validation and I/O.
-async function readAttachmentFromPath(fileInfo, context) {
+async function readVerifiedAttachment(fileInfo, context) {
   const { fsImpl, pathImpl, platform, procRoot, attachmentPolicy } = context;
   const { filePath, stat: preflightStat, identityStat } = fileInfo;
   const freshInfo = await inspectAttachmentPath(filePath, context);
@@ -1097,7 +1158,7 @@ async function readAttachmentFromPath(fileInfo, context) {
 
   const handle = await openAttachment(freshInfo, context);
   try {
-    const openedStat = await statAttachmentHandle(handle, filePath);
+    const openedStat = await statAttachmentHandle(handle, filePath, context);
     if (!sameFile(identityStat, openedStat) || freshInfo.stat.size !== openedStat.size) {
       throw new Error(`Attachment changed after validation: ${filePath}`);
     }
@@ -1118,12 +1179,7 @@ async function readAttachmentFromPath(fileInfo, context) {
         throw new Error(`Attachment export path is redirected: ${filePath}`);
       }
     }
-    const buffer = await readFileHandleExactly(handle, filePath, openedStat.size);
-    return {
-      name: path.basename(filePath),
-      contentType: guessContentType(filePath),
-      base64: buffer.toString('base64')
-    };
+    return await readFileHandleExactly(handle, filePath, openedStat.size);
   } finally {
     await handle.close();
   }
@@ -1132,7 +1188,7 @@ async function readAttachmentFromPath(fileInfo, context) {
 // Inspect all supplied fields before reading any payloads, then use the same
 // verified path reader for regular attachments and inline images.
 async function inlineAttachmentPaths(args, options = {}) {
-  const { fields = [options.field || 'attachments'] } = options;
+  const { fields = [options.field || 'attachments'], inlineOnly = false } = options;
   const parts = [];
   const resolvedFields = new Map();
   for (const field of fields) {
@@ -1150,6 +1206,11 @@ async function inlineAttachmentPaths(args, options = {}) {
     entries.forEach((entry, index) => {
       const isImage = field === 'inlineImages';
       let filePath;
+      if (inlineOnly && (isImage
+        ? entry && Object.hasOwn(entry, 'path')
+        : typeof entry === 'string')) {
+        throw new Error(`${field} requires inline base64 because ${INLINE_ONLY_ENV} is enabled; file paths are refused`);
+      }
       if (isImage) {
         if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
           throw new Error('inlineImages entries must be objects with cid and either path or base64');
@@ -1166,18 +1227,9 @@ async function inlineAttachmentPaths(args, options = {}) {
       parts.push({ resolved, index, entry, isImage, filePath });
     });
   }
-  if (!parts.length) return;
+  if (!parts.length || inlineOnly) return;
 
-  const context = createDiscoveryContext(options);
-  let exportRoots;
-  context.attachmentPolicy = {
-    windows: context.platform === 'win32',
-    // Conservatively cover case-insensitive macOS volumes.
-    profileCaseInsensitive: ['win32', 'darwin'].includes(context.platform),
-    profileRoots: options.profileRoots,
-    // Resolve trusted roots only after lexical network/credential checks pass.
-    exportRoots: () => (exportRoots ||= getAttachmentExportRoots(context)),
-  };
+  const context = createAttachmentContext(options);
 
   const refused = [];
   let totalAttachmentBytes = 0;
@@ -1210,7 +1262,12 @@ async function inlineAttachmentPaths(args, options = {}) {
 
   for (const { resolved, index, entry, isImage, fileInfo } of parts) {
     if (!fileInfo) continue;
-    const inline = await readAttachmentFromPath(fileInfo, context);
+    const bytes = await readVerifiedAttachment(fileInfo, context);
+    const inline = {
+      name: path.basename(fileInfo.filePath),
+      contentType: guessContentType(fileInfo.filePath),
+      base64: bytes.toString('base64'),
+    };
     if (isImage) {
       const { name, contentType } = inline;
       const imageType = entry.contentType ?? (contentType.startsWith('image/') ? contentType : undefined);
@@ -1224,6 +1281,355 @@ async function inlineAttachmentPaths(args, options = {}) {
   for (const [field, entries] of resolvedFields) args[field] = entries;
 }
 
+const SAVE_MESSAGE_TOOL = {
+  name: 'saveMessage',
+  description: 'Save a message as an .eml and optionally export loose attachments into the configured directory on the bridge machine.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      messageId: { type: 'string', description: 'Message ID from searchMessages or getRecentMessages.' },
+      folderPath: { type: 'string', description: 'Folder URI containing the message.' },
+      destDir: { type: 'string', description: 'Destination inside THUNDERBIRD_MCP_SAVE_ROOT. Created if needed.' },
+      saveEml: { type: 'boolean', description: 'Save the raw message as an .eml (default true).' },
+      saveAttachments: { type: 'boolean', description: 'Save loose attachments from Thunderbird’s shared export directory (default false).' },
+      emlFilename: { type: 'string', description: 'Override the filename derived from the subject or message ID.' },
+      overwrite: { type: 'boolean', description: 'Replace existing files (default false).' },
+    },
+    required: ['messageId', 'folderPath', 'destDir'],
+  },
+};
+
+function inlineOnlySchema(field, schema) {
+  const items = schema?.items;
+  const branches = items?.oneOf;
+  if (schema?.type !== 'array' || !Array.isArray(branches) || branches.length !== 2) return schema;
+  if (field === 'inlineImages') {
+    if (items.type !== 'object' || items.required?.length !== 1 || items.required[0] !== 'cid' ||
+        !items.properties?.cid || !items.properties?.base64 || !items.properties?.path ||
+        !['path', 'base64'].every(key => branches.some(branch =>
+          branch?.type === 'object' && branch.required?.length === 1 && branch.required[0] === key &&
+          Object.keys(branch).length === 2))) return schema;
+    const { path: _path, ...properties } = items.properties;
+    const { oneOf: _oneOf, ...image } = items;
+    return { ...schema, items: { ...image, properties, required: ['cid', 'base64'] } };
+  }
+  const inline = branches.find(branch => branch?.type === 'object' && branch.properties?.base64);
+  if (!inline || Object.keys(items).length !== 1 || !branches.some(branch => branch?.type === 'string')) return schema;
+  const description = field === 'addAttachments'
+    ? 'Inline base64 attachments replace existing attachments with the same name.'
+    : 'Supply attachments as inline objects containing base64 file bytes.';
+  return { ...schema, description, items: inline };
+}
+
+function postprocessToolList(response, { inlineOnly, saveRoot }) {
+  const tools = response?.result?.tools;
+  if (!Array.isArray(tools)) return response;
+  const advertiseSave = saveRoot && tools.some(tool => tool?.name === 'getMessage') &&
+    !tools.some(tool => tool?.name === SAVE_MESSAGE_TOOL.name);
+  if (!inlineOnly && !advertiseSave) return response;
+  const listed = inlineOnly ? tools.map(tool => {
+    const fields = ATTACHMENT_TOOL_FIELDS.get(tool?.name);
+    const properties = tool?.inputSchema?.properties;
+    if (!fields || !properties) return tool;
+    let updated;
+    for (const field of fields) {
+      const schema = inlineOnlySchema(field, properties[field]);
+      if (schema !== properties[field]) {
+        updated ??= { ...properties };
+        updated[field] = schema;
+      }
+    }
+    return updated ? { ...tool, inputSchema: { ...tool.inputSchema, properties: updated } } : tool;
+  }) : [...tools];
+  if (advertiseSave) listed.push(SAVE_MESSAGE_TOOL);
+  return { ...response, result: { ...response.result, tools: listed } };
+}
+
+const SAVE_DIR_MODE = 0o700;
+const SAVE_FILE_MODE = 0o600;
+const EML_EXTENSION = '.eml';
+const SAVE_PATH_PROBE = 'message.eml';
+// Protect project instruction files even inside an accidentally broad save root.
+const PROJECT_INSTRUCTION_FILE = /(?:^|\/)(?:agents|claude|gemini)\.md(?:\/|$)/i;
+const NETWORK_PATH_PREFIX = /^[/\\]{2}/;
+
+function isSensitiveSavePath(target, policy) {
+  return isSensitiveFilePath(target, policy) || PROJECT_INSTRUCTION_FILE.test(target.replace(/\\/g, '/'));
+}
+
+function assertSafeSaveDirectory(dir, pathImpl, policy) {
+  if (isSensitiveSavePath(dir, policy) || isSensitiveSavePath(pathImpl.join(dir, SAVE_PATH_PROBE), policy)) {
+    throw new Error(`Sensitive save directory blocked: ${dir}`);
+  }
+}
+
+function readSaveRoot(env, pathImpl = path) {
+  const root = env[SAVE_ROOT_ENV]?.trim();
+  if (!root) return undefined;
+  const windows = pathImpl.sep === '\\';
+  if (NETWORK_PATH_PREFIX.test(root) || root.includes('\0') ||
+      !(windows ? /^[a-z]:[/\\]/i.test(root) : pathImpl.isAbsolute(root))) {
+    throw new Error(`${SAVE_ROOT_ENV} must be an absolute local path without a UNC or device prefix`);
+  }
+  try {
+    assertSafeSaveDirectory(root, pathImpl, { windows });
+  } catch (error) {
+    throw new Error(`Invalid ${SAVE_ROOT_ENV}: ${error.message}`, { cause: error });
+  }
+  return pathImpl.resolve(root);
+}
+
+function isSavePathWithin(root, target, pathImpl) {
+  const relative = pathImpl.relative(root, target);
+  return !pathImpl.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${pathImpl.sep}`);
+}
+
+function checkSaveDestination(destDir, saveRoot, pathImpl, policy) {
+  if (typeof destDir !== 'string' || !destDir.trim() || destDir.includes('\0')) {
+    throw new Error('saveMessage requires a non-empty destDir string');
+  }
+  if (NETWORK_PATH_PREFIX.test(destDir)) throw new Error('destDir must be a local path without a UNC or device prefix');
+  const destination = pathImpl.resolve(destDir);
+  if (!isSavePathWithin(saveRoot, destination, pathImpl)) throw new Error(`destDir is outside ${SAVE_ROOT_ENV}`);
+  assertSafeSaveDirectory(destDir, pathImpl, policy);
+  assertSafeSaveDirectory(destination, pathImpl, policy);
+  return destination;
+}
+
+function resolveSaveDestination(saveRoot, destination, { fsImpl, pathImpl }, policy) {
+  const root = realpathNative(fsImpl, saveRoot);
+  assertSafeSaveDirectory(root, pathImpl, policy);
+  if (!fsImpl.statSync(root).isDirectory()) throw new Error(`${SAVE_ROOT_ENV} must be a directory`);
+  const missing = [];
+  let ancestor = destination;
+  for (;;) {
+    let resolved;
+    try {
+      resolved = realpathNative(fsImpl, ancestor);
+    } catch (error) {
+      const parent = pathImpl.dirname(ancestor);
+      if (error.code !== 'ENOENT' || ancestor === parent || !isSavePathWithin(saveRoot, parent, pathImpl)) throw error;
+      missing.unshift(pathImpl.basename(ancestor));
+      ancestor = parent;
+      continue;
+    }
+    if (!isSavePathWithin(root, resolved, pathImpl)) throw new Error(`destDir resolves outside ${SAVE_ROOT_ENV}`);
+    if (!fsImpl.statSync(resolved).isDirectory()) throw new Error(`destDir ancestor is not a directory: ${ancestor}`);
+    const destDir = pathImpl.join(resolved, ...missing);
+    assertSafeSaveDirectory(resolved, pathImpl, policy);
+    assertSafeSaveDirectory(destDir, pathImpl, policy);
+    return { root, destDir };
+  }
+}
+
+function sanitizeSaveFilename(name, fallback) {
+  // eslint-disable-next-line no-control-regex
+  const sanitized = name.replace(/[/\\\x00-\x1f\x7f<>:"|?*]/g, ' ')
+    .replace(/\s+/g, ' ').replace(/^[. ]+|[. ]+$/g, '').normalize('NFC');
+  const filename = sanitized || fallback;
+  return isWindowsReservedName(filename.toLowerCase()) ? `_${filename}` : filename;
+}
+
+function truncateFilenamePart(value, budget) {
+  let part = '';
+  for (const char of value) {
+    budget -= Buffer.byteLength(char);
+    if (budget < 0) break;
+    part += char;
+  }
+  return part.replace(/[. ]+$/, '');
+}
+
+function capSaveFilename(stem, extension, suffix) {
+  // Keep the extension and leave room for a collision suffix within NAME_MAX.
+  const budget = 255 - Buffer.byteLength(suffix);
+  const firstChar = String.fromCodePoint(stem.codePointAt(0));
+  const ext = truncateFilenamePart(extension, budget - Buffer.byteLength(firstChar));
+  return truncateFilenamePart(stem, budget - Buffer.byteLength(ext)) + suffix + ext;
+}
+
+function checkRawSourceComplete(rawSource) {
+  if (typeof rawSource !== 'string' || !rawSource.length) throw new Error('getMessage returned no rawSource');
+  if (/[\u0100-\uffff]/.test(rawSource)) throw new Error('getMessage returned rawSource outside Latin-1');
+  const split = /\r?\n\r?\n/.exec(rawSource);
+  if (!split) throw new Error('Message source is incomplete: missing end of headers');
+  const headers = rawSource.slice(0, split.index).replace(/\r?\n[ \t]+/g, ' ');
+  const contentType = /^content-type:[ \t]*([^\r\n]*)/im.exec(headers)?.[1] ?? '';
+  const body = rawSource.slice(split.index + split[0].length);
+  if (/^\s*(?:multipart\/encrypted\b|application\/(?:x-)?pkcs7-mime\b)/i.test(contentType) ||
+      /^-----BEGIN PGP MESSAGE-----\r?$/m.test(body)) throw new Error('Encrypted or opaque message content cannot be saved');
+  if (!/^\s*multipart\//i.test(contentType)) return 'unverifiable';
+  const boundary = /;\s*boundary\s*=\s*(?:"([^"]+)"|([^;\s]+))/i.exec(contentType);
+  if (!boundary) throw new Error('Message source is incomplete: missing multipart boundary parameter');
+  const escaped = (boundary[1] ?? boundary[2]).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const delimiters = new RegExp(`(?:^|\\n)--${escaped}(--)?[ \\t]*(?=\\r?\\n|$)`, 'g');
+  let opened = false;
+  let closed = false;
+  for (const match of body.matchAll(delimiters)) {
+    if (closed || (match[1] && !opened)) {
+      throw new Error('Message source is incomplete: misplaced closing MIME boundary');
+    }
+    if (match[1]) closed = true;
+    else opened = true;
+  }
+  if (!closed) throw new Error('Message source is incomplete: missing closing MIME boundary');
+  return 'verified';
+}
+
+async function fetchSaveMessage(fetchMessage, id, args) {
+  const response = await fetchMessage({
+    jsonrpc: '2.0', id, method: 'tools/call',
+    params: { name: 'getMessage', arguments: args },
+  });
+  if (response?.error) throw new Error(response.error.message);
+  const text = response?.result?.content?.find(item => item.type === 'text')?.text;
+  const data = typeof text === 'string' ? JSON.parse(text) : null;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Unexpected getMessage response');
+  if (data.error) throw new Error(data.error);
+  if (data.encryptedContentWithheld) throw new Error('Encrypted message content was withheld by Thunderbird');
+  return data;
+}
+
+function publishSaveFile(staged, destDir, name, { fsImpl, pathImpl, policy, usedNames, overwrite, isEml }) {
+  const ext = pathImpl.extname(name);
+  const stem = name.slice(0, name.length - ext.length);
+  for (let index = 1; ; index++) {
+    const filename = capSaveFilename(stem, ext, index === 1 ? '' : ` (${index})`);
+    const key = filename.toLowerCase().normalize('NFC');
+    if (usedNames.has(key)) continue;
+    const output = pathImpl.join(destDir, filename);
+    if (isSensitiveSavePath(output, policy)) throw new Error(`Sensitive save filename blocked: ${filename}`);
+    try {
+      fsImpl.copyFileSync(staged, output, fs.constants.COPYFILE_EXCL);
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      if (overwrite) {
+        if (usedNames.size) {
+          // Filesystems can equate spellings beyond Unicode lowercase and
+          // NFC. An identity match also rules out overwriting via an alias.
+          const existing = fsImpl.lstatSync(output);
+          if (!existing.ino || Array.from(usedNames.values()).some(file =>
+            sameFile(existing, fsImpl.lstatSync(file)))) continue;
+        }
+        // The private staged file is complete. Rename replaces the directory
+        // entry without following a symlink or truncating its target.
+        fsImpl.renameSync(staged, output);
+      } else if (isEml) {
+        throw new Error(`File already exists: ${output} (set overwrite:true to replace it)`, { cause: error });
+      } else {
+        continue;
+      }
+    }
+    usedNames.set(key, output);
+    return output;
+  }
+}
+
+async function saveMessageToDisk({ args = {}, fetchMessage, saveRoot, ...options }) {
+  if (!saveRoot) throw new Error(`saveMessage is disabled. Set ${SAVE_ROOT_ENV} to enable it.`);
+  const { messageId, folderPath, destDir: requestedDir } = args;
+  for (const [field, value] of Object.entries({ messageId, folderPath })) {
+    if (typeof value !== 'string' || !value.trim()) throw new Error(`saveMessage requires a non-empty ${field} string`);
+  }
+  for (const [field, type] of Object.entries({ saveEml: 'boolean', saveAttachments: 'boolean', overwrite: 'boolean', emlFilename: 'string' })) {
+    if (args[field] != null && typeof args[field] !== type) throw new Error(`${field} must be a ${type}`);
+  }
+  const { pathImpl = path } = options;
+  const lexicalPolicy = { windows: pathImpl.sep === '\\' };
+  const root = readSaveRoot({ [SAVE_ROOT_ENV]: saveRoot }, pathImpl);
+  const destination = checkSaveDestination(requestedDir, root, pathImpl, lexicalPolicy);
+  const writeEml = args.saveEml !== false;
+  const writeAttachments = args.saveAttachments === true;
+  if (!writeEml && !writeAttachments) throw new Error('Enable saveEml or saveAttachments to save the message');
+
+  const context = createAttachmentContext({ ...options, maxAttachmentBytes: MAX_TOTAL_ATTACHMENT_BYTES });
+  const { fsImpl } = context;
+  const initial = resolveSaveDestination(root, destination, context, lexicalPolicy);
+  const lookup = { messageId, folderPath };
+  // Validate source even on attachment-only calls. Both reads must pass before
+  // creating anything in destDir.
+  const source = await fetchSaveMessage(fetchMessage, 'saveMessage-source', { ...lookup, rawSource: true });
+  const emlCompleteness = checkRawSourceComplete(source.rawSource);
+  const exported = writeAttachments
+    ? await fetchSaveMessage(fetchMessage, 'saveMessage-attachments', { ...lookup, saveAttachments: true })
+    : null;
+  const policy = { ...context.attachmentPolicy, exportRoots: [] };
+  const { destDir } = initial;
+  const checkDestination = () => {
+    const current = resolveSaveDestination(root, destination, context, policy);
+    if (current.root !== initial.root || current.destDir !== destDir) throw new Error('Save directory changed during saveMessage');
+  };
+  checkDestination();
+
+  const result = { destDir, emlPath: null, attachments: [], skippedAttachments: [] };
+  const usedNames = new Map();
+  const writeOptions = { fsImpl, pathImpl, policy, usedNames, overwrite: args.overwrite === true };
+  let staging;
+  let writeError;
+  let outputIndex = 0;
+  function writeOutput(name, bytes, isEml) {
+    checkDestination();
+    if (!staging) {
+      fsImpl.mkdirSync(destDir, { recursive: true, mode: SAVE_DIR_MODE });
+      checkDestination();
+      staging = fsImpl.mkdtempSync(pathImpl.join(destDir, '.tbmcp-save-'));
+    }
+    const staged = pathImpl.join(staging, String(outputIndex++));
+    fsImpl.writeFileSync(staged, bytes, { flag: 'wx', mode: SAVE_FILE_MODE });
+    return publishSaveFile(staged, destDir, name, { ...writeOptions, isEml });
+  }
+
+  try {
+    if (writeEml) {
+      let filename = sanitizeSaveFilename(
+        [args.emlFilename, source.subject, messageId].find(value => typeof value === 'string' && value.trim()),
+        'message',
+      );
+      if (!filename.toLowerCase().endsWith(EML_EXTENSION)) filename += EML_EXTENSION;
+      const bytes = Buffer.from(source.rawSource, 'latin1');
+      result.emlPath = writeOutput(filename, bytes, true);
+      const readBack = fsImpl.readFileSync(result.emlPath, { flag: fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) });
+      if (!readBack.equals(bytes)) throw new Error('Saved .eml did not match the source bytes');
+      result.emlCompleteness = emlCompleteness;
+    }
+    for (const attachment of exported?.attachments ?? []) {
+      const { name, filePath, error } = attachment ?? {};
+      try {
+        if (error) throw new Error(error);
+        const { attachmentPolicy } = context;
+        if (typeof filePath !== 'string' || !getAttachmentExportPathInfo(filePath, attachmentPolicy.exportRoots, policy.windows)) {
+          throw new Error(filePath ? 'Attachment is outside Thunderbird export roots' : 'Thunderbird did not export a file');
+        }
+        const info = await inspectAttachmentPath(filePath, context);
+        const identityStat = await statAttachmentForIdentity(info, context);
+        // Copy from a private file containing the bytes read from the verified
+        // descriptor, so copyFile never reopens an untrusted export path.
+        const bytes = await readVerifiedAttachment({ ...info, identityStat }, context);
+        result.attachments.push(writeOutput(sanitizeSaveFilename(name || pathImpl.basename(filePath), 'attachment'), bytes, false));
+      } catch (error) {
+        result.skippedAttachments.push({ name: name ?? null, reason: error.message });
+      }
+    }
+  } catch (error) {
+    writeError = error;
+  } finally {
+    if (staging) {
+      try {
+        fsImpl.rmSync(staging, { recursive: true });
+      } catch (error) {
+        writeError = writeError
+          ? new Error(`${writeError.message}. Could not clean up staging files: ${error.message}`, { cause: writeError })
+          : error;
+      }
+    }
+  }
+  if (writeError && !usedNames.size) throw writeError;
+  if (writeError) result.error = writeError.message;
+  if (!usedNames.size && result.skippedAttachments.length) result.error = 'No files were saved';
+  result.partial = usedNames.size > 0 && Boolean(writeError || result.skippedAttachments.length);
+  return result;
+}
+
 /**
  * Read connection info (port + auth token) written by the Thunderbird extension.
  * Returns { port, token } or null if no valid candidate exists.
@@ -1231,11 +1637,15 @@ async function inlineAttachmentPaths(args, options = {}) {
  * advance past a stale winner on connection failure without re-running discovery.
  */
 function readConnectionInfo(options = {}) {
-  if (cachedConnectionInfo && Date.now() < connectionCacheExpiry) {
+  const connectionFile = Object.hasOwn(options, 'connectionFile')
+    ? options.connectionFile : (options.env ?? process.env)[CONNECTION_FILE_ENV];
+  if (cachedConnectionInfo && connectionFile === cachedConnectionFile && Date.now() < connectionCacheExpiry) {
     return cachedConnectionInfo;
   }
 
-  const result = discoverConnectionInfo(options);
+  const result = discoverConnectionInfo({ ...options, connectionFile });
+  cachedConnectionInfo = null;
+  cachedConnectionFile = connectionFile;
   lastDiscoveryAttempts = result.attempts;
   cachedCandidateList = result.candidates;
   cachedCandidateIndex = 0;
@@ -1269,6 +1679,7 @@ function advanceToNextCandidate() {
 
 function clearConnectionCache() {
   cachedConnectionInfo = null;
+  cachedConnectionFile = undefined;
   connectionCacheExpiry = 0;
   cachedCandidateList = [];
   cachedCandidateIndex = 0;
@@ -1313,7 +1724,7 @@ function sanitizeJson(data) {
   return sanitized;
 }
 
-async function handleMessage(line) {
+async function handleMessage(line, config, forward = forwardToThunderbird) {
   const message = JSON.parse(line);
   const hasId = Object.prototype.hasOwnProperty.call(message, 'id');
   const isNotification =
@@ -1360,7 +1771,21 @@ async function handleMessage(line) {
       return { jsonrpc: '2.0', id: message.id, result: { prompts: [] } };
   }
 
-  return forwardToThunderbird(message);
+  if (message.method === 'tools/call' && message.params?.name === SAVE_MESSAGE_TOOL.name) {
+    try {
+      const saved = await saveMessageToDisk({
+        args: message.params.arguments ?? {},
+        saveRoot: config.saveRoot,
+        fetchMessage: request => forward(request, config),
+        profileRoots: () => cachedCandidateList.map(candidate => candidate.data.profileRoots).flat().filter(Boolean),
+      });
+      return { jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: JSON.stringify(saved) }] } };
+    } catch (error) {
+      return { jsonrpc: '2.0', id: message.id, error: { code: -32000, message: error.message } };
+    }
+  }
+  const response = await forward(message, config);
+  return message.method === 'tools/list' ? postprocessToolList(response, config) : response;
 }
 
 // BEGIN BRIDGE HTTP REQUEST HELPERS
@@ -1394,7 +1819,7 @@ function getThunderbirdRequestPolicy(message) {
   return { timeoutMs, checkFolders };
 }
 
-function tryRequest(hostname, postData, port, token, policy) {
+function tryRequest(host, postData, port, token, policy) {
   return new Promise((resolve, reject) => {
     let connected = false;
     let requestStarted = false;
@@ -1425,7 +1850,7 @@ function tryRequest(hostname, postData, port, token, policy) {
       headers['Authorization'] = `Bearer ${token}`;
     }
     const req = http.request({
-      hostname,
+      hostname: host ?? LOOPBACK_HOST,
       port,
       path: '/',
       method: 'POST',
@@ -1440,6 +1865,10 @@ function tryRequest(hostname, postData, port, token, policy) {
         if (!res.complete) connectionFailed(new Error('Response from Thunderbird closed before completion'));
       });
       res.on('end', () => {
+        if (host && res.statusCode === 400) {
+          settle(new Error(`Thunderbird rejected the Host header (HTTP 400). Check ${HOST_ENV} and the server's "Listen on all interfaces" setting.`));
+          return;
+        }
         if (res.statusCode === 403) {
           const err = new Error('Authentication failed (403). Token may be stale.');
           err.statusCode = 403;
@@ -1505,17 +1934,6 @@ function isJsonRpcResponse(response, requestId) {
   return true;
 }
 
-function tryAllHosts(hosts, postData, port, token, policy) {
-  const tryNext = ([hostname, ...rest]) => {
-    return tryRequest(hostname, postData, port, token, policy).catch((err) => {
-      if (rest.length > 0 && (err.code === 'ECONNREFUSED' || err.code === 'EADDRNOTAVAIL')) {
-        return tryNext(rest);
-      }
-      throw err;
-    });
-  };
-  return tryNext(hosts);
-}
 // END BRIDGE HTTP REQUEST HELPERS
 
 function compactToolResultJsonText(response) {
@@ -1549,18 +1967,29 @@ function compactToolResultJsonText(response) {
 }
 
 // BEGIN BRIDGE FORWARDING
-async function forwardToThunderbird(message) {
+async function forwardToThunderbird(message, { host, connectionFile, inlineOnly } = {}) {
   const policy = getThunderbirdRequestPolicy(message);
+  const discoveryOptions = { connectionFile };
+  const attachmentFields = message.method === 'tools/call'
+    ? ATTACHMENT_TOOL_FIELDS.get(message.params?.name)?.filter(field => Object.hasOwn(message.params.arguments ?? {}, field))
+    : undefined;
+  if (inlineOnly && attachmentFields?.length) {
+    try {
+      await inlineAttachmentPaths(message.params.arguments, { fields: attachmentFields, inlineOnly });
+    } catch (error) {
+      return { jsonrpc: '2.0', id: message.id, error: { code: -32602, message: error.message } };
+    }
+  }
 
   // Read connection info (port + auth token) from the file written by the extension.
   // Fail-closed: if no connection file exists, retry a few times (Thunderbird may
   // still be starting), then fail with an error. Never forward requests without
   // authentication.
-  let connInfo = readConnectionInfo();
+  let connInfo = readConnectionInfo(discoveryOptions);
   if (!connInfo) {
     for (let attempt = 0; attempt < CONNECTION_MAX_RETRIES; attempt++) {
       await new Promise((resolve) => setTimeout(resolve, CONNECTION_RETRY_DELAY_MS));
-      connInfo = readConnectionInfo();
+      connInfo = readConnectionInfo(discoveryOptions);
       if (connInfo) {
         break;
       }
@@ -1575,12 +2004,9 @@ async function forwardToThunderbird(message) {
   // After the cached list is exhausted, rediscover once before giving up.
   let rediscoveryAttempted = false;
 
-  const attachmentFields = message.method === 'tools/call'
-    ? ATTACHMENT_TOOL_FIELDS.get(message.params?.name)?.filter(field => Object.hasOwn(message.params.arguments ?? {}, field))
-    : undefined;
   while (connInfo) {
     let requestMessage = message;
-    if (attachmentFields?.length) {
+    if (!inlineOnly && attachmentFields?.length) {
       try {
         // Only discovery-verified metadata supplies roots, never tool arguments.
         // Include all verified candidates so failover does not read another
@@ -1603,16 +2029,22 @@ async function forwardToThunderbird(message) {
       };
     }
     try {
-      const response = await tryAllHosts(THUNDERBIRD_HOSTS, postData, connInfo.port, connInfo.token, policy);
+      const response = await tryRequest(host, postData, connInfo.port, connInfo.token, policy);
       if (!isJsonRpcResponse(response, message.id)) {
         throw new Error(`The reply on port ${connInfo.port} came from something that is not Thunderbird MCP (invalid JSON-RPC response).`);
       }
       return response;
     } catch (err) {
       if (!isRetryableConnectionError(err)) {
+        if (host && ['ENOTFOUND', 'EAI_AGAIN'].includes(err.code)) {
+          throw new Error(`DNS lookup failed for ${HOST_ENV} (${host}): ${err.message}`, { cause: err });
+        }
         throw err;
       }
 
+      const hint = host && err.code === 'ECONNREFUSED'
+        ? '\nEnable "Listen on all interfaces" in Thunderbird MCP Options for remote connections.'
+        : '\n' + ADDON_DISABLED_HINT;
       const next = advanceToNextCandidate();
       if (next) {
         connInfo = next;
@@ -1622,21 +2054,19 @@ async function forwardToThunderbird(message) {
       if (!rediscoveryAttempted) {
         rediscoveryAttempted = true;
         clearConnectionCache();
-        connInfo = readConnectionInfo();
-        if (!connInfo) {
-          throw new Error(`Connection failed: ${err.message}. Is Thunderbird running with the MCP extension?\n${ADDON_DISABLED_HINT}`, { cause: err });
-        }
-        continue;
+        connInfo = readConnectionInfo(discoveryOptions);
+        if (connInfo) continue;
       }
 
-      const hint = err.code === 'ECONNREFUSED' ? '\n' + ADDON_DISABLED_HINT : '';
-      throw new Error(`Connection failed: ${err.message}. Is Thunderbird running with the MCP extension?${hint}`, { cause: err });
+      const showHint = !connInfo || err.code === 'ECONNREFUSED';
+      throw new Error(`Connection failed: ${err.message}. Is Thunderbird running with the MCP extension?${showHint ? hint : ''}`, { cause: err });
     }
   }
 }
 // END BRIDGE FORWARDING
 
 function startBridge() {
+  const config = readBridgeConfig();
   let pendingRequests = 0;
   let stdinClosed = false;
 
@@ -1677,7 +2107,7 @@ function startBridge() {
     debugLog(`recv method=${messageMethod} id=${messageId}`);
 
     pendingRequests++;
-    handleMessage(line)
+    handleMessage(line, config)
       .then(async (response) => {
         if (response !== null) {
           await writeOutput(JSON.stringify(compactToolResultJsonText(response)) + '\n');
@@ -1749,6 +2179,12 @@ module.exports = {
   findMacOsConnectionCandidates,
   findSnapConnectionCandidates,
   formatDiscoveryAttempts,
+  handleMessage,
+  normalizeThunderbirdHost,
+  postprocessToolList,
+  readBridgeConfig,
+  readBridgeConnectionConfig,
+  saveMessageToDisk,
   compactToolResultJsonText,
   inlineAttachmentPaths,
   isSensitiveFilePath,

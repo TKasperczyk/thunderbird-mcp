@@ -31,7 +31,9 @@ function loadRequests({ candidates = 1, profileRoots = [], inlineAttachmentPaths
     cachedCandidateList: Array.from({ length: candidates }, (_, index) => ({
       data: { port: 21000 + index, token: 'a'.repeat(64), profileRoots: profileRoots[index] },
     })),
-    THUNDERBIRD_HOSTS: ['127.0.0.1'],
+    LOOPBACK_HOST: '127.0.0.1',
+    HOST_ENV: 'THUNDERBIRD_MCP_HOST',
+    ADDON_DISABLED_HINT: 'The add-on may be disabled in Thunderbird',
     CONNECTION_MAX_RETRIES: 0,
     CONNECTION_RETRY_DELAY_MS: 1000,
     readConnectionInfo: () => candidateIndex < candidates
@@ -119,6 +121,14 @@ const mailOperations = [
 ];
 
 describe('bridge request outcomes', () => {
+  it('names the host variable on DNS failures without retrying', async () => {
+    const { runtime, requests } = loadRequests();
+    const pending = runtime.forwardToThunderbird(toolCall('getMessage'), { host: 'thunderbird.invalid' });
+    requests[0].emit('error', Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' }));
+    await assert.rejects(pending, /DNS lookup failed for THUNDERBIRD_MCP_HOST/);
+    assert.equal(requests.length, 1);
+  });
+
   it('preflights against verified profile metadata and preserves paths across candidate retries', async () => {
     const windows = process.platform === 'win32';
     const drive = windows ? 'D:' : '';

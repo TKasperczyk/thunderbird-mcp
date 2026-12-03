@@ -5,6 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { normalizeThunderbirdHost } = require("./helpers/bridge.cjs");
 
 function loadHostHeaderIdentityHelpers() {
   const httpdPath = path.resolve(__dirname, "../extension/httpd.sys.mjs");
@@ -69,6 +70,47 @@ function assertResolved(result, expected) {
 }
 
 describe("httpd Host header identity resolution", () => {
+  it("uses the bridge's wire Host spelling for the shared host corpus", () => {
+    const identity = makeIdentity({ boundHost: "0.0.0.0" });
+    const corpus = [
+      [" localhost ", "localhost"],
+      ["Mail.Example.", "Mail.Example."],
+      ["2.example", "2.example"],
+      ["a".repeat(64), "a".repeat(64)],
+      ["127.0.0.2", "127.0.0.2"],
+      ["255.255.255.255", "255.255.255.255"],
+      ["2001:DB8::a", "2001:DB8::a"],
+      ["[::1]", "::1"],
+      ["mail_host", null],
+      ["-mail.example", null],
+      ["mail-.example", null],
+      ["mail.2example", null],
+      ["mail..example", null],
+      ["https://mail.example", null],
+      ["mail.example:8765", null],
+      ["[mail.example]", null],
+      ["[127.0.0.1]", null],
+      ["[fe80::1%eth0]", null],
+      ["[::ffff:192.0.2.1]", null],
+      // httpd checks IP spelling but does not validate octets or hextets.
+      ["256.0.0.1", null, true],
+      ["01.0.0.1", null, true],
+      ["[99999::]", null, true],
+      ["[:::]", null, true],
+    ];
+    for (const [value, normalized, httpdAccepts = normalized !== null] of corpus) {
+      if (normalized === null) {
+        assert.throws(() => normalizeThunderbirdHost(value), /THUNDERBIRD_MCP_HOST/, value);
+      } else {
+        assert.equal(normalizeThunderbirdHost(value), normalized);
+      }
+      const host = normalized ?? value;
+      const wireHost = normalized?.includes(":") ? `[${host}]` : host;
+      assert.equal(!resolveIdentityFromHostHeader(identity, `${wireHost}:8765`).error, httpdAccepts, value);
+    }
+    assert.equal(normalizeThunderbirdHost(" \t "), undefined);
+  });
+
   it("keeps a recognized Host identity unchanged", () => {
     const identity = makeIdentity({
       locations: [
