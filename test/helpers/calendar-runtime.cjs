@@ -365,8 +365,11 @@ function loadCalendarRuntime({
     setStringPref(name, value) { prefValues.set(name, value); },
     getBoolPref(name, fallback) {
       if (unreadableSkipReview && name.endsWith(".blockSkipReview")) throw new Error("Unreadable preference");
-      return prefValues.has(name) ? prefValues.get(name) : fallback;
+      const value = prefValues.has(name) ? prefValues.get(name) : fallback;
+      if (value instanceof Error) throw value;
+      return value;
     },
+    setBoolPref(name, value) { prefValues.set(name, value); },
     getIntPref(_name, fallback) { return fallback; },
   };
   const calendarProperties = new Map([
@@ -497,7 +500,7 @@ function loadCalendarRuntime({
   };
   const names = [
     "PREF_ALLOWED_ACCOUNTS", "PREF_DISABLED_TOOLS", "PREF_TOOL_ACCESS_STATE", "PREF_TOOL_ACCESS_CUSTOMIZED", "PREF_BLOCK_SKIPREVIEW",
-    "PREF_ALLOW_ALL_CALENDARS", "PREF_ALLOW_ALL_ADDRESS_BOOKS", "PREF_GET_MESSAGES_LIMIT",
+    "PREF_ALLOW_ALL_CALENDARS", "PREF_ALLOW_ALL_ADDRESS_BOOKS", "PREF_GET_MESSAGES_LIMIT", "PREF_ALLOW_SKIP_REVIEW_ATTENDEE_FREE_EVENTS",
     "DEFAULT_GET_MESSAGES_LIMIT", "MAX_GET_MESSAGES_LIMIT", "UNDISABLEABLE_TOOLS",
   ];
   vm.createContext(sandbox);
@@ -520,8 +523,12 @@ function loadCalendarRuntime({
     snippet("// BEGIN TOOL ACCESS STATE", "// END TOOL ACCESS STATE"),
     snippet("// BEGIN TOOL SCHEMA VALIDATOR", "// END TOOL SCHEMA VALIDATOR"),
     snippet("// BEGIN CALENDAR TOOLS", "// END CALENDAR TOOLS"),
+    snippet("// BEGIN OUTBOUND MAIL TOOLS", "// END OUTBOUND MAIL TOOLS"),
     snippet("// BEGIN TOOL CALL DISPATCH", "// END TOOL CALL DISPATCH"),
-    "this.prefNames = { PREF_ALLOWED_ACCOUNTS, PREF_BLOCK_SKIPREVIEW, PREF_ALLOW_ALL_CALENDARS };",
+    "this.prefNames = { PREF_ALLOWED_ACCOUNTS, PREF_BLOCK_SKIPREVIEW, PREF_ALLOW_ALL_CALENDARS, PREF_ALLOW_SKIP_REVIEW_ATTENDEE_FREE_EVENTS };",
+    "this.options = {",
+    snippet("// BEGIN ATTENDEE-FREE EVENT PREFERENCE METHODS", "// END ATTENDEE-FREE EVENT PREFERENCE METHODS"),
+    "};",
     "Object.assign(this, { callTool, validateToolArgs, coerceToolArgs, buildTools, normalizeRRule, extractRRuleFromItem, formatEvent, formatAttendee, formatOrganizer });",
   ].join("\n"), sandbox);
   if (blockSkipReview !== undefined) prefValues.set(sandbox.prefNames.PREF_BLOCK_SKIPREVIEW, blockSkipReview);

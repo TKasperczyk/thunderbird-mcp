@@ -80,7 +80,7 @@
         "name": "getBlockSkipReview",
         "type": "function",
         "async": true,
-        "description": "Get the Block skipReview preference. It defaults to true, gates direct mail sends and event/task creation without review, blocks adding attendees, and makes meetings with other attendees read-only through MCP.",
+        "description": "Get the Block skipReview preference. It defaults to true, blocks direct mail sends and task creation without review, blocks adding attendees, and makes meetings with other attendees read-only through MCP. Attendee-free event creation without review has a separate opt-in.",
         "parameters": []
       },
       {
@@ -92,7 +92,27 @@
           {
             "name": "blockSkipReview",
             "type": "boolean",
-            "description": "When true (the default), sendMail, replyToMessage, forwardMessage, createEvent, and createTask reject skipReview=true. Adding event attendees is blocked; updateEvent and deleteEvent reject all writes to events with attendees other than the calendar user, including series/occurrence updates and deletions with attendees omitted, because calendar servers can email invitations, updates, or cancellations without review. Set false explicitly to permit these actions."
+            "description": "When true (the default), sendMail, replyToMessage, forwardMessage, and createTask reject skipReview=true. createEvent requires review unless the separate attendee-free opt-in applies. Adding event attendees is blocked; updateEvent and deleteEvent reject all writes to events with attendees other than the calendar user, including series/occurrence updates and deletions with attendees omitted, because calendar servers can email invitations, updates, or cancellations without review. Set false explicitly to permit these actions."
+          }
+        ]
+      },
+      {
+        "name": "getAllowSkipReviewAttendeeFreeEvents",
+        "type": "function",
+        "async": true,
+        "description": "Get whether attendee-free createEvent calls may use skipReview while Block skipReview is on. Defaults to false.",
+        "parameters": []
+      },
+      {
+        "name": "setAllowSkipReviewAttendeeFreeEvents",
+        "type": "function",
+        "async": true,
+        "description": "Set the user-only opt-in for creating attendee-free events without review while Block skipReview is on.",
+        "parameters": [
+          {
+            "name": "allowSkipReviewAttendeeFreeEvents",
+            "type": "boolean",
+            "description": "Set true to permit skipReview for createEvent only when attendees is omitted, null, or empty. Defaults to false."
           }
         ]
       },

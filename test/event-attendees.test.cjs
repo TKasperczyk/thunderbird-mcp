@@ -67,6 +67,82 @@ describe("Event review saves through Thunderbird's transaction manager", () => {
   });
 });
 
+describe("Attendee-free event review opt-in", () => {
+  for (const [label, value] of [
+    ["unset", undefined], ["off", false], ["on", true], ["corrupt", "true"],
+    ["unreadable", new Error("Cannot read calendar preference")],
+  ]) {
+    it(`allows review for attendee-free events and honors direct creation only with the opt-in enabled (${label})`, async () => {
+      const runtime = loadCalendarRuntime();
+      const pref = runtime.prefNames.PREF_ALLOW_SKIP_REVIEW_ATTENDEE_FREE_EVENTS;
+      if (value !== undefined) runtime.prefValues.set(pref, value);
+      const allowed = value === true;
+      const settings = await runtime.options.getAllowSkipReviewAttendeeFreeEvents();
+      assert.equal(settings.allowSkipReviewAttendeeFreeEvents, allowed);
+
+      const attendeeFreeInputs = [{}, { attendees: null }, { attendees: [] }];
+      for (const input of attendeeFreeInputs) {
+        const reviewed = await runtime.invoke("createEvent", { ...createArgs, ...input, skipReview: false });
+        assert.equal(reviewed.success, true, reviewed.error);
+        const direct = await runtime.invoke("createEvent", { ...createArgs, ...input, skipReview: true });
+        if (allowed) {
+          assert.equal(direct.success, true, direct.error);
+        } else {
+          assert.match(direct.error, /User preference blocks skipReview/);
+        }
+      }
+      assert.equal(runtime.calls.dialogs.length, attendeeFreeInputs.length);
+      assert.equal(runtime.calls.adds.length, allowed ? attendeeFreeInputs.length : 0);
+    });
+  }
+
+  it("keeps supplied attendees blocked in both modes and keeps existing meetings read-only", async () => {
+    const runtime = loadCalendarRuntime({ blockSkipReview: true });
+    await runtime.options.setAllowSkipReviewAttendeeFreeEvents(true);
+    for (const skipReview of [false, true]) {
+      const result = await runtime.invoke("createEvent", { ...createArgs, skipReview, attendees: [attendee] });
+      assert.match(result.error, /blocks adding attendees/);
+    }
+
+    runtime.seedEvent({ attendees: [existingAttendee] });
+    const update = await runtime.invoke("updateEvent", { ...updateArgs, title: "Blocked edit" });
+    const deletion = await runtime.invoke("deleteEvent", { ...updateArgs });
+    assert.match(update.error, /read-only/);
+    assert.match(deletion.error, /read-only/);
+    assertNoWrites(runtime);
+  });
+
+  it("allows direct creation with or without attendees when Block skipReview is off", async () => {
+    const runtime = loadCalendarRuntime({ blockSkipReview: false });
+    await runtime.options.setAllowSkipReviewAttendeeFreeEvents(false);
+    delete runtime.window.doTransaction;
+    for (const attendees of [[], [attendee]]) {
+      const result = await runtime.invoke("createEvent", { ...createArgs, skipReview: true, attendees });
+      assert.equal(result.success, true, result.error);
+      assert.equal(runtime.calls.adds.at(-1).getAttendees().length, attendees.length);
+    }
+    assert.equal(runtime.calls.dialogs.length, 0);
+  });
+
+  it("keeps direct sends, replies, forwards, and task creation blocked with the event opt-in enabled", async () => {
+    const runtime = loadCalendarRuntime();
+    await runtime.options.setAllowSkipReviewAttendeeFreeEvents(true);
+    const body = "Test body";
+    const to = attendee.email;
+    const message = { messageId: "test-message", folderPath: "test@example.com/Inbox" };
+    for (const [tool, args] of [
+      ["sendMail", { to, subject: "Test email", body }],
+      ["replyToMessage", { ...message, body }],
+      ["forwardMessage", { ...message, to }],
+      ["createTask", { title: "Test task" }],
+    ]) {
+      const result = await runtime.invoke(tool, { ...args, skipReview: true });
+      assert.match(result.error, /User preference blocks skipReview/, tool);
+    }
+    assertNoWrites(runtime);
+  });
+});
+
 describe("Attendee writes use the production Block skipReview preference", () => {
   for (const [label, options] of [
     ["default", {}], ["enabled", { blockSkipReview: true }],

@@ -1472,6 +1472,7 @@ const PREF_DISABLED_TOOLS = "extensions.thunderbird-mcp.disabledTools";
 const PREF_TOOL_ACCESS_STATE = "extensions.thunderbird-mcp.toolAccessState";
 const PREF_TOOL_ACCESS_CUSTOMIZED = "extensions.thunderbird-mcp.toolAccessCustomized";
 const PREF_BLOCK_SKIPREVIEW = "extensions.thunderbird-mcp.blockSkipReview";
+const PREF_ALLOW_SKIP_REVIEW_ATTENDEE_FREE_EVENTS = "extensions.thunderbird-mcp.allowSkipReviewAttendeeFreeEvents";
 const PREF_STABLE_AUTH_TOKEN = "extensions.thunderbird-mcp.stableAuthToken";
 const PREF_GET_MESSAGES_LIMIT = "extensions.thunderbird-mcp.getMessagesLimit";
 const PREF_LISTEN_ALL = "extensions.thunderbird-mcp.listenAll";
@@ -2924,7 +2925,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
         name: "createEvent",
         group: "calendar", crud: "create",
         title: "Create Event",
-        description: "Create a calendar event through a review dialog, optionally with an RRULE recurrence and DISPLAY reminders at or before the start. Saving from the dialog uses Thunderbird's iTIP transaction manager and respects the attendee notification choice. Direct creation and non-empty attendees require disabling the default-on Block skipReview setting. Calendar servers may send invitations without review.",
+        description: "Create a calendar event through a review dialog, optionally with an RRULE recurrence and DISPLAY reminders at or before the start. Saving from the dialog uses Thunderbird's iTIP transaction manager and respects the attendee notification choice. The default-on Block skipReview setting prohibits caller-supplied attendees even with review. The separate, default-off Allow attendee-free events to skip review option permits direct creation only when there are no attendees.",
         inputSchema: {
           type: "object",
           properties: {
@@ -2942,7 +2943,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             recurrence: { type: "string", description: "Single iCalendar RRULE (e.g. 'FREQ=WEEKLY;BYDAY=MO,TU' or 'RRULE:FREQ=DAILY;COUNT=10'). Optional case-insensitive RRULE: prefix. Control characters, malformed rules, SECONDLY/MINUTELY, and HOURLY on all-day events are rejected. Validated with Thunderbird's recurrence parser." },
             reminders: { type: "array", items: { type: "integer", minimum: 0, maximum: MAX_REMINDER_MINUTES }, maxItems: MAX_REMINDERS, description: `DISPLAY alarms relative to START, as whole minutes before it (0 = at the start). At most ${MAX_REMINDERS} entries, each 0–${MAX_REMINDER_MINUTES}; duplicates are removed and values sorted largest first. The calendar's declared alarm count and DISPLAY support are enforced. Omitted/null/[] adds none.` },
             attendees: { type: "array", items: attendeeSchema, description: "Attendees to invite. A non-empty list requires disabling Block skipReview, even when opening a review dialog: Exchange/Owl or CalDAV can email the event title/description without review. Omit, use null, or [] for no attendees. Organizer is initialized from the calendar identity; a missing calendar organizerId may be set." },
-            skipReview: { type: "boolean", description: "Request direct creation without a review dialog (default: false). Honored only when the user explicitly disables Block skipReview. Direct creation calls the calendar provider and bypasses Thunderbird's iTIP transaction manager. CalDAV or Exchange may notify attendees independently. Local calendars using iMIP send no Thunderbird invitations on this path." },
+            skipReview: { type: "boolean", description: "Request direct creation without a review dialog (default: false). Requires Block skipReview to be off or Allow attendee-free events to skip review to be on with attendees omitted, null, or empty. Direct creation calls the calendar provider and bypasses Thunderbird's iTIP transaction manager. CalDAV or Exchange may notify attendees independently. Local calendars using iMIP send no Thunderbird invitations on this path." },
           },
           required: ["title", "startDate"],
         },
@@ -4413,8 +4414,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
             /**
              * Check if the user has disabled the skipReview shortcut.
-             * When true, send/reply/forward/createEvent/createTask tools must open
-             * the review window/dialog even if the caller passed skipReview: true.
+             * When true, direct sends and task creation without review are
+             * blocked. Attendee-free event creation has a separate opt-in.
              * Scheduled saveDraft delivery (sendAt) is also blocked.
              * Adding calendar attendees is blocked, and meetings with other
              * attendees are read-only: any write can send without review.
@@ -7681,19 +7682,20 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               if (reminderResult.minutes.length > 0 && !CalAlarm) {
                 return { error: "Reminders are not available in this Thunderbird version" };
               }
-              if (attendees != null) {
-                if (!Array.isArray(attendees)) return { error: "attendees must be an array" };
-                if (attendees.length > 0 && isSkipReviewBlocked()) return { error: ATTENDEE_REVIEW_ERROR };
-              }
-              if (skipReview && isSkipReviewBlocked()) {
-                return { error: "User preference blocks skipReview. Retry with skipReview: false (or omitted) to open the review dialog instead." };
+              if (attendees != null && !Array.isArray(attendees)) return { error: "attendees must be an array" };
+              const hasAttendees = attendees?.length > 0;
+              if (isSkipReviewBlocked()) {
+                if (hasAttendees) return { error: ATTENDEE_REVIEW_ERROR };
+                if (skipReview && !isPrivacyOptInEnabled(PREF_ALLOW_SKIP_REVIEW_ATTENDEE_FREE_EVENTS)) {
+                  return { error: "User preference blocks skipReview. Retry with skipReview: false (or omitted) to open the review dialog instead." };
+                }
               }
               try {
                 const win = Services.wm.getMostRecentWindow("mail:3pane");
                 if (!win && !skipReview) {
                   return { error: "No Thunderbird window found" };
                 }
-                if (!skipReview && attendees?.length > 0 && typeof win.doTransaction !== "function") {
+                if (!skipReview && hasAttendees && typeof win.doTransaction !== "function") {
                   return { error: EVENT_INVITATION_SAVE_ERROR };
                 }
 
@@ -7797,7 +7799,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     return { error: `Invalid recurrence rule: ${re.toString()}` };
                   }
                 }
-                if (attendees && attendees.length > 0) {
+                if (hasAttendees) {
                   for (const entry of attendees) event.addAttendee(buildAttendee(entry));
                 }
                 // Find target calendar
@@ -16549,6 +16551,22 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
           Services.prefs.setBoolPref(PREF_BLOCK_SKIPREVIEW, blockSkipReview);
           return { success: true, blockSkipReview };
         },
+
+        // BEGIN ATTENDEE-FREE EVENT PREFERENCE METHODS
+        getAllowSkipReviewAttendeeFreeEvents: async function() {
+          return {
+            allowSkipReviewAttendeeFreeEvents: isPrivacyOptInEnabled(PREF_ALLOW_SKIP_REVIEW_ATTENDEE_FREE_EVENTS),
+          };
+        },
+
+        setAllowSkipReviewAttendeeFreeEvents: async function(allowSkipReviewAttendeeFreeEvents) {
+          if (typeof allowSkipReviewAttendeeFreeEvents !== "boolean") {
+            return { error: "allowSkipReviewAttendeeFreeEvents must be a boolean" };
+          }
+          Services.prefs.setBoolPref(PREF_ALLOW_SKIP_REVIEW_ATTENDEE_FREE_EVENTS, allowSkipReviewAttendeeFreeEvents);
+          return { success: true, allowSkipReviewAttendeeFreeEvents };
+        },
+        // END ATTENDEE-FREE EVENT PREFERENCE METHODS
 
         // BEGIN FILTER SEND PREFERENCE METHODS
         getAllowFilterSendActions: async function() {
