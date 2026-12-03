@@ -9094,46 +9094,51 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               return true;
             }
 
+            const RAW_MIME_ENCODED_WORD_MARKER = "=?";
             // RFC 2047 encoded words. Returns null when an encoded word, or
             // something that looks like one, cannot be decoded with certainty.
-            function decodeRawMimeEncodedWords(value) {
-              if (!value.includes("=?")) return value;
+            function decodeRawMimeEncodedWords(value, { strict = false } = {}) {
+              if (!value.includes(RAW_MIME_ENCODED_WORD_MARKER)) return value;
               const wordRe = /=\?([^?\s]+)\?([BbQq])\?([^?\s]*)\?=/g;
-              let failed = false;
-              const decoded = value
-                .replace(/(\?=)\s+(?==\?[^?\s]+\?[BbQq]\?)/g, "$1")
-                .replace(wordRe, (_match, charsetSpec, encoding, text) => {
-                  const charset = charsetSpec.split("*")[0];
-                  let bytes = [];
-                  if (encoding.toUpperCase() === "B") {
-                    const padded = text + "=".repeat((4 - (text.length % 4)) % 4);
-                    if (text.length % 4 === 1 || !isValidBase64(padded)) {
-                      failed = true;
-                      return "";
-                    }
-                    bytes = Array.from(decodeRawMimeBase64ToBytes(padded, true));
-                  } else {
-                    for (let i = 0; i < text.length; i++) {
-                      if (text[i] === "_") {
-                        bytes.push(0x20);
-                      } else if (text[i] === "=") {
-                        const hex = text.slice(i + 1, i + 3);
-                        if (!/^[0-9A-Fa-f]{2}$/.test(hex)) {
-                          failed = true;
-                          return "";
-                        }
-                        bytes.push(parseInt(hex, 16));
-                        i += 2;
-                      } else {
-                        bytes.push(text.charCodeAt(i) & 0xFF);
-                      }
-                    }
+              let decoded = "";
+              let end = 0;
+              let decoder;
+              let previousCharset;
+              try {
+                for (const match of value.matchAll(wordRe)) {
+                  const [word, charsetSpec, encoding, text] = match;
+                  const charset = charsetSpec.split("*", 1)[0].toLowerCase();
+                  const gap = value.slice(end, match.index);
+                  const keepGap = !decoder || /[^ \t\r\n]/.test(gap);
+                  if (keepGap || charset !== previousCharset) {
+                    if (decoder) decoded += decoder.decode();
+                    if (keepGap) decoded += gap;
+                    decoder = new TextDecoder(charset, { fatal: true });
+                    previousCharset = charset;
                   }
-                  const result = decodeRawMimeNameBytes(bytes, charset);
-                  if (result === null) failed = true;
-                  return result ?? "";
-                });
-              return failed || decoded.includes("=?") ? null : decoded;
+                  let bytes;
+                  if (encoding.toUpperCase() === "B") {
+                    const padded = strict ? text : text + "=".repeat((4 - (text.length % 4)) % 4);
+                    if (!isValidBase64(padded)) return null;
+                    bytes = decodeRawMimeBase64ToBytes(padded, true);
+                  } else {
+                    if (/=(?![0-9a-f]{2})/i.test(text)) return null;
+                    bytes = decodeRawMimeQuotedPrintableToBytes(text.replace(/_/g, " "));
+                  }
+                  if (strict && !bytes.length) return null;
+                  // Like jsmime, carry state across adjacent same-charset words
+                  // unless an ISO-2022-JP word explicitly ends with ESC ( B.
+                  const asciiShift = decoder.encoding === "iso-2022-jp" &&
+                    bytes.at(-3) === 0x1B && bytes.at(-2) === 0x28 && bytes.at(-1) === 0x42;
+                  decoded += decoder.decode(bytes, { stream: !asciiShift });
+                  end = match.index + word.length;
+                }
+                if (decoder) decoded += decoder.decode();
+              } catch {
+                return null;
+              }
+              decoded += value.slice(end);
+              return decoded.includes(RAW_MIME_ENCODED_WORD_MARKER) ? null : decoded;
             }
 
             // Name values of one parameter (RFC 2231 continuation or extended
@@ -9396,6 +9401,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             // name, which can make it an embedded message or opaque S/MIME data.
             const RAW_MIME_NAME_TYPED_CONTENT_TYPES = new Set(["", "application/octet-stream", "application/x-unknown-content-type"]);
             const RAW_MIME_PROTECTED_NAME_RE = /\.(?:eml|mail|art|nws|mht|mhtml|msg|p7m|p7c|p7z|pgp|gpg|asc)\s*$/i;
+            const RAW_MIME_CRYPTO_NAME_RE = /\.(?:p7[a-z0-9]*|p10|p12|pfx|pem|pkcs7|pgp|gpg|asc|sig)$/i;
+            const RAW_MIME_CRYPTO_TYPE_RE = /\/[^/;=]*(?:pkcs|s-?mime|pgp)|multipart\/encrypted/i;
+            const RAW_MIME_PERCENT_ESCAPE_RE = /%[0-9a-f]{2}/i;
             // A message part is already rendered as a message, so only names of
             // encrypted or signed data matter on it (fwd.eml is the normal case).
             const RAW_MIME_PROTECTED_DATA_NAME_RE = /\.(?:p7m|p7c|p7z|pgp|gpg|asc)\s*$/i;
@@ -9584,6 +9592,29 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             const MESSAGE_STREAM_DEADLINE_ERROR = "message read deadline exceeded";
             const MESSAGE_STREAM_ZERO_ERROR = "Message has zero size - cannot read raw source";
             const MESSAGE_READ_STOPPED_ERROR = "Message read stopped";
+            // A remote message with no complete local copy whose message service
+            // could not deliver it (offline, server error, provider failure).
+            const MESSAGE_BODY_UNAVAILABLE_ERROR = "Message body is not available offline and could not be downloaded from the server";
+            function messageBodyUnavailableError(cause) {
+              const error = new Error(MESSAGE_BODY_UNAVAILABLE_ERROR, { cause });
+              error.isBodyUnavailable = true;
+              return error;
+            }
+            const LOCAL_SERVER_TYPES = ["none", "pop3", "movemail", "rss"];
+            function isLocalMessageStore(folder) {
+              return LOCAL_SERVER_TYPES.includes(folder?.server?.type);
+            }
+
+            // Owl prepends a mailbox envelope line to its cached copy. The mbox
+            // store can escape it to ">From " and leave the size one byte short,
+            // inside the final CRLF. Repair these storage artifacts only.
+            const MBOX_ENVELOPE_LINE_RE = /^>*From [^\r\n]*(?:\r\n|\n)/;
+            function normalizeStoredMessageCopy(raw) {
+              const envelope = MBOX_ENVELOPE_LINE_RE.exec(raw)?.[0];
+              if (!envelope) return raw;
+              const message = raw.slice(envelope.length);
+              return envelope.startsWith(">") && message.endsWith("\r") ? message + "\n" : message;
+            }
 
             // Reads a message stream fully, looping on stream.available() to handle
             // mbox-stored messages where msgHdr.offlineMessageSize/messageSize can
@@ -9625,12 +9656,30 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               return raw;
             }
 
+            // Owl bounds getLocalMsgStream to offlineMessageSize. The older
+            // getMsgInputStream can run into neighboring Owl messages, so use it
+            // only if the bounded API is absent or hits the 128/140 folder stub.
+            function openStoredMessageStream(msgHdr) {
+              const folder = msgHdr.folder;
+              if (typeof folder.getLocalMsgStream === "function") {
+                try {
+                  return folder.getLocalMsgStream(msgHdr);
+                } catch (error) {
+                  const notImplemented = typeof Cr === "undefined" ? undefined : Cr.NS_ERROR_NOT_IMPLEMENTED;
+                  const isStub = notImplemented !== undefined && (error === notImplemented || error?.result === notImplemented);
+                  const isStubMessage = error?.result === undefined && error?.message === "NS_ERROR_NOT_IMPLEMENTED";
+                  if (!isStub && !isStubMessage) throw error;
+                }
+              }
+              return folder.getMsgInputStream(msgHdr, {});
+            }
+
             // Reads the stored message within RAW_MESSAGE_MAX_BYTES. Throws on
             // read failure or overflow.
             function readBoundedRawMessage(msgHdr, deadline, maxBytes = RAW_MESSAGE_MAX_BYTES) {
               let stream = null;
               try {
-                stream = msgHdr.folder.getMsgInputStream(msgHdr, {});
+                stream = openStoredMessageStream(msgHdr);
                 return readMessageStreamFully(stream, Math.min(maxBytes, RAW_MESSAGE_MAX_BYTES), deadline);
               } finally {
                 if (stream) try { stream.close(); } catch { /* ignore */ }
@@ -9647,6 +9696,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               if (error?.isStreamSizeLimit) return `message too large (> ${RAW_MESSAGE_MAX_BYTES} bytes)`;
               if (error?.message === MESSAGE_STREAM_DEADLINE_ERROR) return MESSAGE_STREAM_DEADLINE_ERROR;
               if (error?.message === MESSAGE_STREAM_ZERO_ERROR) return MESSAGE_STREAM_ZERO_ERROR;
+              if (error?.isBodyUnavailable) return MESSAGE_BODY_UNAVAILABLE_ERROR;
               return fallback;
             }
 
@@ -9658,15 +9708,15 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             }
 
             /**
-             * Reads a message's complete raw source. An IMAP message's local copy
-             * is complete only once Thunderbird flags it Offline; before that the
-             * store can hold a prefix of it (observed: a 15.2 MB message read back
-             * as 7.9 MB without any error), so such messages are streamed from the
-             * server, the way the direct-send preflight retrieves uncached
-             * originals. Rejects on failure, timeout, or more than
-             * RAW_MESSAGE_MAX_BYTES. Bulk callers may impose a smaller maxBytes
-             * and forbid server fallback with allowDownload:false. A Partial
-             * local copy cannot establish completeness for those callers.
+             * Reads a message's complete raw source. A remote message's local copy
+             * is usable only with Offline set and Partial clear. Otherwise the
+             * store can hold a prefix (observed: a 15.2 MB IMAP message read back
+             * as 7.9 MB without any error) or nothing
+             * at all (an Owl message never opened in Thunderbird), so such messages
+             * are streamed from the server through their message service, the way
+             * the direct-send preflight retrieves uncached originals. Rejects on failure,
+             * timeout, or more than RAW_MESSAGE_MAX_BYTES. Bulk callers may impose a
+             * smaller maxBytes and forbid server fallback with allowDownload:false.
              */
             function readCompleteRawMessage(msgHdr, {
               deadline = Date.now() + MESSAGE_READ_TIMEOUT_MS, checkAccess = () => {}, pending,
@@ -9677,23 +9727,25 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 checkAccess();
                 if (Date.now() >= deadline) throw new Error(MESSAGE_STREAM_DEADLINE_ERROR);
               };
-              const isImap = msgHdr.folder?.server?.type === "imap";
+              const { folder, flags } = msgHdr;
+              const isRemote = !!folder?.server?.type && !isLocalMessageStore(folder);
+              const flagValues = Ci.nsMsgMessageFlags;
+              const localComplete = !(flags & flagValues?.Partial) && (!isRemote || !!(flags & flagValues?.Offline));
               try {
                 check();
-                if (!allowDownload && ((msgHdr.flags & Ci.nsMsgMessageFlags.Partial) ||
-                    (isImap && !(msgHdr.flags & Ci.nsMsgMessageFlags.Offline)))) {
+                if (!localComplete && (!allowDownload || !isRemote)) {
                   throw new Error("Complete local message unavailable");
                 }
-                if (!isImap || (msgHdr.flags & Ci.nsMsgMessageFlags.Offline)) {
+                if (localComplete) {
                   let raw;
                   try {
-                    raw = readBoundedRawMessage(msgHdr, deadline, maxBytes);
+                    raw = normalizeStoredMessageCopy(readBoundedRawMessage(msgHdr, deadline, maxBytes));
                     if (!raw) throw new Error(MESSAGE_STREAM_ZERO_ERROR);
                   } catch (error) {
                     check();
                     // A stale Offline flag may hide a missing local store. Size
                     // failures are final, even when the server could be retried.
-                    if (!allowDownload || !isImap || error?.isStreamSizeLimit || error?.message === MESSAGE_STREAM_DEADLINE_ERROR) throw error;
+                    if (!allowDownload || !isRemote || error?.isStreamSizeLimit || error?.message === MESSAGE_STREAM_DEADLINE_ERROR) throw error;
                   }
                   check();
                   if (raw) return Promise.resolve(raw);
@@ -9727,55 +9779,74 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   timer.initWithCallback({ notify: cancel }, Math.max(1, deadline - Date.now()), Ci.nsITimer.TYPE_ONE_SHOT);
                   if (settled) return;
                   check();
-                  const msgURI = msgHdr.folder.getUriForMsg(msgHdr);
-                  const service = MailServices.messageServiceFromURI(msgURI);
+                  let msgURI, service;
+                  try {
+                    msgURI = msgHdr.folder.getUriForMsg(msgHdr);
+                    service = MailServices.messageServiceFromURI(msgURI);
+                  } catch (error) {
+                    settle(messageBodyUnavailableError(error));
+                    return;
+                  }
                   if (settled) return;
                   check();
-                  service.streamMessage(msgURI, {
-                    QueryInterface: ChromeUtils.generateQI(["nsIStreamListener"]),
-                    onStartRequest(startedRequest) {
-                      if (settled) {
-                        try { startedRequest.cancel(Cr.NS_BINDING_ABORTED); } catch {}
-                        return;
-                      }
-                      request = startedRequest;
-                      try { check(); } catch (error) { settle(error); }
-                    },
-                    onDataAvailable(_request, stream, _offset, count) {
-                      if (settled) return;
-                      try {
-                        check();
-                        if (count > maxBytes - raw.length) {
-                          const error = new Error(`message too large (> ${maxBytes} bytes)`);
-                          error.isStreamSizeLimit = true;
-                          throw error;
+                  try {
+                    service.streamMessage(msgURI, {
+                      QueryInterface: ChromeUtils.generateQI(["nsIStreamListener"]),
+                      onStartRequest(startedRequest) {
+                        if (settled) {
+                          try { startedRequest.cancel(Cr.NS_BINDING_ABORTED); } catch {}
+                          return;
                         }
-                        while (count > 0) {
+                        request = startedRequest;
+                        try { check(); } catch (error) { settle(error); }
+                      },
+                      onDataAvailable(_request, stream, _offset, count) {
+                        if (settled) return;
+                        try {
                           check();
-                          const length = Math.min(count, MESSAGE_STREAM_READ_CHUNK_BYTES);
-                          const bytes = NetUtil.readInputStreamToString(stream, length);
-                          if (bytes.length !== length) throw new Error("message stream read made no progress");
-                          check();
-                          raw += bytes;
-                          count -= length;
+                          if (count > maxBytes - raw.length) {
+                            const error = new Error(`message too large (> ${maxBytes} bytes)`);
+                            error.isStreamSizeLimit = true;
+                            throw error;
+                          }
+                          while (count > 0) {
+                            check();
+                            const length = Math.min(count, MESSAGE_STREAM_READ_CHUNK_BYTES);
+                            let bytes;
+                            try {
+                              bytes = NetUtil.readInputStreamToString(stream, length);
+                              if (bytes.length !== length) throw new Error("message stream read made no progress");
+                            } catch (error) {
+                              if (error?.isStreamSizeLimit || error?.message === MESSAGE_STREAM_DEADLINE_ERROR) throw error;
+                              throw messageBodyUnavailableError(error);
+                            }
+                            check();
+                            raw += bytes;
+                            count -= length;
+                          }
+                        } catch (e) {
+                          settle(e);
                         }
-                      } catch (e) {
-                        settle(e);
-                      }
-                    },
-                    onStopRequest(_request, status) {
-                      if (settled) return;
-                      try {
-                        check();
-                        if (!Components.isSuccessCode(status)) throw new Error(`raw message fetch failed (status 0x${status.toString(16)})`);
-                        if (!raw) throw new Error(MESSAGE_STREAM_ZERO_ERROR);
-                        request = null;
-                        settle(null);
-                      } catch (error) {
-                        settle(error);
-                      }
-                    },
-                  }, null, null, false, "", false);
+                      },
+                      onStopRequest(_request, status) {
+                        if (settled) return;
+                        try {
+                          check();
+                          if (!Components.isSuccessCode(status)) {
+                            throw messageBodyUnavailableError(new Error(`raw message fetch failed (status 0x${status.toString(16)})`));
+                          }
+                          if (!raw) throw new Error(MESSAGE_STREAM_ZERO_ERROR);
+                          request = null;
+                          settle(null);
+                        } catch (error) {
+                          settle(error);
+                        }
+                      },
+                    }, null, null, false, "", false);
+                  } catch (error) {
+                    // A synchronous refusal by the message service.
+                    settle(messageBodyUnavailableError(error));
+                  }
                 } catch (e) {
                   settle(e);
                 }
@@ -10031,20 +10102,53 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             const STRICT_MIME_TOKEN = "[!#$%&'*+.0-9A-Z^_`a-z{|}~-]+";
             const STRICT_MIME_TYPE_HEAD_RE = new RegExp(`^[ \\t]*${STRICT_MIME_TOKEN}/${STRICT_MIME_TOKEN}`);
             const STRICT_MIME_DISPOSITION_HEAD_RE = new RegExp(`^[ \\t]*${STRICT_MIME_TOKEN}`);
+            // Some mailers, e.g. Italian certified email (PEC) gateways, send
+            // name=Report 2026 (1).pdf unquoted. libmime reads an unquoted value
+            // up to the next ';' and trims trailing whitespace
+            // (nsMIMEHeaderParamImpl::DoParameterInternal), as
+            // parseRawMimeHeaderValue does. Such values, with spaces and
+            // parentheses but no quotes or backslashes, are accepted only for
+            // name and filename, like their quoted form.
+            const STRICT_MIME_NAME_WORD = "[!#$%&'()*+.0-9A-Z^_`a-z{|}~-]+";
             const STRICT_MIME_PARAMETER_RE = new RegExp(
-              `[ \\t]*;[ \\t]*(${STRICT_MIME_TOKEN})[ \\t]*=[ \\t]*(${STRICT_MIME_TOKEN}|"[^"\\\\\\0\\r\\n]*")`, "y"
+              `[ \\t]*;[ \\t]*(${STRICT_MIME_TOKEN})[ \\t]*=[ \\t]*(${STRICT_MIME_NAME_WORD}(?:[ \\t]+${STRICT_MIME_NAME_WORD})*|"[^"\\\\\\0\\r\\n]*")`, "y"
             );
+            const STRICT_MIME_TOKEN_RE = new RegExp(`^${STRICT_MIME_TOKEN}$`);
             const STRICT_MIME_TAIL_RE = /[ \t]*;?[ \t]*$/y;
             // RFC 2231 forms are accepted only for name and filename.
             const STRICT_MIME_RFC2231_KEY_RE = /^(?:name|filename)\*(?:\d+\*?)?$/;
             // Narrower than RFC 2046 bchars: no quotes (mimeVerify strips matching
             // quotes from the boundary), no spaces (folding is normalised
-            // differently by each parser) and no other punctuation. Thunderbird,
-            // Outlook, Apple Mail, Gmail, K-9/FairEmail, Evolution and KMail
-            // boundaries all fit.
-            const STRICT_MIME_BOUNDARY_RE = /^[A-Za-z0-9_.=+-]{1,70}$/;
+            // differently by each parser), no parentheses or commas (comment and
+            // list delimiters in header syntax). "/", ":" and "?" are plain
+            // characters in every parser and carry real traffic: Nodemailer's
+            // default boundary is "----sinikael-?=_<n>-<id>", SendGrid-style
+            // boundaries end in "=_?:", base64-derived ones contain "/".
+            // Thunderbird, Outlook, Apple Mail, Gmail, K-9/FairEmail, Evolution and
+            // KMail boundaries fit as before. Delimiters are matched literally
+            // (indexOf, or a pattern built with escapeRawMimeRegExp).
+            const STRICT_MIME_BOUNDARY_RE = /^[A-Za-z0-9_.=+\-/:?]{1,70}$/;
             const STRICT_MIME_LINE_RE = /([^\r\n]*)(\r\n|\n|\r|$)/y;
             const STRICT_MIME_SINGLE_HEADERS = ["content-type", "content-disposition", "content-transfer-encoding", "content-name", "x-sun-data-name"];
+
+            function isRawMimeNameParameter(key) {
+              return key === "name" || key === "filename";
+            }
+
+            function isStrictRawMimeParameterValue(key, value) {
+              return isRawMimeNameParameter(key) || value.startsWith("\"") || STRICT_MIME_TOKEN_RE.test(value);
+            }
+
+            function isSafeRawMimeEncodedName(value) {
+              if (!value.includes(RAW_MIME_ENCODED_WORD_MARKER) ||
+                  /[^\x09\x20-\x7E]/.test(value) || RAW_MIME_PERCENT_ESCAPE_RE.test(value)) return false;
+              const decoded = decodeRawMimeEncodedWords(value, { strict: true });
+              if (!decoded || /[\x00-\x1F\x7F-\x9F]/.test(decoded)) return false;
+              const compact = decoded.trim().replace(/[ \t"]/g, "");
+              return !!compact && !compact.includes(RAW_MIME_ENCODED_WORD_MARKER) &&
+                !RAW_MIME_PERCENT_ESCAPE_RE.test(compact) && !RAW_MIME_CRYPTO_TYPE_RE.test(compact) &&
+                !RAW_MIME_CRYPTO_NAME_RE.test(compact) && !RAW_MIME_PROTECTED_NAME_RE.test(compact);
+            }
 
             function isStrictRawMimeStructuredValue(value, headRe) {
               const head = headRe.exec(value);
@@ -10057,6 +10161,11 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 if (!match) break;
                 const key = match[1].toLowerCase();
                 if (seen.has(key) || (key.includes("*") && !STRICT_MIME_RFC2231_KEY_RE.test(key))) return false;
+                if (!isStrictRawMimeParameterValue(key, match[2])) return false;
+                if (match[2].includes(RAW_MIME_ENCODED_WORD_MARKER) && !isRawMimeNameParameter(key)) {
+                  // A literal "=?" can also be part of a strict boundary.
+                  if (key !== "boundary" || /=\?[^?]*\?[bq]\?/i.test(match[2])) return false;
+                }
                 seen.add(key);
                 index = STRICT_MIME_PARAMETER_RE.lastIndex;
               }
@@ -10067,7 +10176,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               for (const base of ["name", "filename"]) {
                 const out = { names: [], undecodable: false };
                 collectRawMimeParameterNames(value, base, out);
-                if (out.undecodable || new Set(out.names).size > 1) return false;
+                if (out.undecodable || new Set(out.names).size > 1 ||
+                    out.names.some(name => name.includes(RAW_MIME_ENCODED_WORD_MARKER) && !isSafeRawMimeEncodedName(name))) return false;
               }
               return true;
             }
@@ -10132,7 +10242,12 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               if (dispositionValue !== undefined &&
                   !isStrictRawMimeStructuredValue(dispositionValue, STRICT_MIME_DISPOSITION_HEAD_RE)) return false;
               if (!/^(?:7bit|8bit|binary|base64|quoted-printable)$/.test(encoding)) return false;
-              if (["content-name", "x-sun-data-name"].some(name => /[\\"\0]/.test(value(name) ?? ""))) return false;
+              for (const header of ["content-name", "x-sun-data-name"]) {
+                const name = value(header) ?? "";
+                if (/[\\"\0]/.test(name) ||
+                    (name.includes(RAW_MIME_ENCODED_WORD_MARKER) && !isSafeRawMimeEncodedName(name))) return false;
+              }
+              if (value("x-sun-charset")?.includes(RAW_MIME_ENCODED_WORD_MARKER)) return false;
 
               const contentType = parseRawMimeHeaderValue(contentTypeValue ?? defaultType);
               const body = raw.slice(bodyStart);
@@ -10318,15 +10433,17 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             // comments. mimehdrs.cpp: MimeHeaders_get_name tries disposition's
             // filename, type's name, Content-Name, then X-Sun-Data-Name; it strips
             // continuations, unescapes and decodes encoded words. Its parameter
-            // service also handles RFC 2231. Do not guess those interpretations
-            // here: encodings, escapes, non-ASCII and broken quoting withhold.
+            // service also handles RFC 2231. Leave encoded words in place for
+            // the field-specific checks below, and reject ones hidden in comments.
             function normalizeRawReadMimeValue(value) {
-              if (/[^\x09\x20-\x7E]|\\|=\?|%[0-9a-f]{2}/i.test(value)) return null;
+              if (/[^\x09\x20-\x7E]|\\/.test(value) || RAW_MIME_PERCENT_ESCAPE_RE.test(value)) return null;
               let normalized = "";
               let commentDepth = 0;
               let quoted = false;
-              for (const char of value) {
+              for (let i = 0; i < value.length; i++) {
+                const char = value[i];
                 if (commentDepth) {
+                  if (value.startsWith(RAW_MIME_ENCODED_WORD_MARKER, i)) return null;
                   if (char === "(") commentDepth++;
                   else if (char === ")") commentDepth--;
                 } else if (char === '"') {
@@ -10367,6 +10484,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             // an ordinary closing "-----" must not join the next line's prose.
             function hasRawReadPgpArmor(chunks) {
               let tail = "";
+              let commentOpenerLength = 0;
               let reference = "";
               let radix = 0;
               let referenceValue = 0;
@@ -10381,7 +10499,18 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   // This also covers comments, malformed tags and long tags:
                   // their exact interpretation is deliberately not guessed.
                   if (char === "<" || char === "&" || char === "\x1B") {
-                    if (RAW_READ_ARMOR_PREFIX_RE.test(tail) || (char === "\x1B" && (reference || radix))) return true;
+                    if ((RAW_READ_ARMOR_PREFIX_RE.test(tail) && commentOpenerLength < 3) ||
+                        (char === "\x1B" && (reference || radix))) return true;
+                  }
+                  // A real comment opener (e.g. Outlook's "<!--<![endif]-->")
+                  // can end in dashes without rendering them. Track contiguous
+                  // raw punctuation because the normalized tail joins gaps.
+                  if (char === "<") commentOpenerLength = 1;
+                  else if ((commentOpenerLength === 1 && char === "!") ||
+                      (commentOpenerLength >= 2 && commentOpenerLength < RAW_READ_ARMOR_TAIL_LENGTH && char === "-")) {
+                    commentOpenerLength++;
+                  } else {
+                    commentOpenerLength = 0;
                   }
                   // A numeric HTML reference can supply the FIRST ASCII dash,
                   // with no literal prefix. Read only its numeric value, across
@@ -10500,8 +10629,6 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               const seenHeaders = new Set();
               const typeHead = new RegExp(`^${STRICT_MIME_TOKEN}[ \\t]*/[ \\t]*${STRICT_MIME_TOKEN}[ \\t]*`);
               const dispositionHead = new RegExp(`^${STRICT_MIME_TOKEN}[ \\t]*`);
-              const protectedName = /\.(?:p7[a-z0-9]*|p10|p12|pfx|pem|pkcs7|pgp|gpg|asc|sig)$/i;
-              const cryptoType = /\/[^/;=]*(?:pkcs|s-?mime|pgp)|multipart\/encrypted/i;
               for (const line of lines) {
                 // This is a flat scan of header-looking text ANYWHERE, not a
                 // walk of MIME parts. A different boundary interpretation must
@@ -10521,7 +10648,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 const name = field ? field[1].toLowerCase() : "content-name";
                 if (field && (/[ \t]/.test(name) || seenHeaders.has(name))) return true;
                 if (field) seenHeaders.add(name);
-                const value = normalizeRawReadMimeValue(field ? field[2] : encodedName);
+                const original = field ? field[2] : encodedName;
+                const value = normalizeRawReadMimeValue(original);
                 if (value === null || !value) return true;
                 // Also check the unquoted reading of protocol/name values. A
                 // quoted literal may itself contain comment-looking text; that
@@ -10529,12 +10657,13 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 // still uses the original value for lexical validation below.
                 const unquoted = normalizeRawReadMimeValue(value.replace(/"/g, ""));
                 const compact = (unquoted ?? value).replace(/[ \t"]/g, "").toLowerCase();
-                if (/=\?|%[0-9a-f]{2}/i.test(compact)) return true;
+                if (RAW_MIME_PERCENT_ESCAPE_RE.test(compact)) return true;
                 // mime_find_class and external PGP handlers use case-insensitive
                 // types/protocols. Erase quotes/CFWS before looking for *any*
                 // S/MIME or PGP spelling, including signature/keys and x- aliases.
-                if (cryptoType.test(compact) || cryptoType.test(value.replace(/[ \t"]/g, ""))) return true;
+                if (RAW_MIME_CRYPTO_TYPE_RE.test(compact) || RAW_MIME_CRYPTO_TYPE_RE.test(value.replace(/[ \t"]/g, ""))) return true;
                 if (name === "x-sun-charset") {
+                  if (compact.includes(RAW_MIME_ENCODED_WORD_MARKER)) return true;
                   charsets.add(value.replace(/"/g, ""));
                   continue;
                 }
@@ -10547,7 +10676,11 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   continue;
                 }
                 if (name === "content-name" || name === "x-sun-data-name") {
-                  if (protectedName.test(compact)) return true;
+                  if (compact.includes(RAW_MIME_ENCODED_WORD_MARKER)) {
+                    if (!field || value !== original.trim() || isAmbiguousRawMimeNameHeader(value, false) ||
+                        !isSafeRawMimeEncodedName(unquoteRawMimeParameter(value))) return true;
+                  }
+                  if (RAW_MIME_CRYPTO_NAME_RE.test(compact)) return true;
                   if (RAW_MIME_PROTECTED_NAME_RE.test(compact)) embedded = true;
                   continue;
                 }
@@ -10565,20 +10698,24 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   const param = STRICT_MIME_PARAMETER_RE.exec(value);
                   if (!param) break;
                   const key = param[1].toLowerCase();
-                  if (key.includes("*") || key === "smime-type" || seenParams.has(key)) return true;
+                  if (key.includes("*") || key === "smime-type" || seenParams.has(key) ||
+                      !isStrictRawMimeParameterValue(key, param[2])) return true;
                   seenParams.add(key);
-                  const literal = param[2].replace(/"/g, "");
+                  const literal = unquoteRawMimeParameter(param[2]);
                   const normalized = normalizeRawReadMimeValue(literal);
                   const parameter = (normalized ?? literal).replace(/[ \t]/g, "");
                   // Inspect each parameter independently: literal punctuation
                   // in a boundary must not suppress normalization of protocol.
-                  if (/=\?|%[0-9a-f]{2}/i.test(parameter) || cryptoType.test(parameter)) return true;
+                  if (RAW_MIME_PERCENT_ESCAPE_RE.test(parameter) || RAW_MIME_CRYPTO_TYPE_RE.test(parameter)) return true;
+                  const isName = isRawMimeNameParameter(key);
+                  if ((literal.includes(RAW_MIME_ENCODED_WORD_MARKER) || parameter.includes(RAW_MIME_ENCODED_WORD_MARKER)) &&
+                      (!isName || !isSafeRawMimeEncodedName(literal))) return true;
                   if (key === "protocol" && normalized === null) return true;
                   if (key === "charset") charsets.add(literal);
                   // file_type_fn is platform-dependent. Inspect every name, even
                   // if another name/type would normally take precedence.
-                  if (/^(?:name|filename)$/.test(key)) {
-                    if (protectedName.test(parameter)) return true;
+                  if (isName) {
+                    if (RAW_MIME_CRYPTO_NAME_RE.test(parameter)) return true;
                     if (RAW_MIME_PROTECTED_NAME_RE.test(parameter)) embedded = true;
                   }
                   index = STRICT_MIME_PARAMETER_RE.lastIndex;
@@ -11778,9 +11915,6 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 	            }
 
             // BEGIN ATTACHMENT SEARCH TOOL
-            // Server types that store mail locally; every other type is remote.
-            const LOCAL_SERVER_TYPES = ["none", "pop3", "movemail", "rss"];
-
             // Searched getMessageReadAccessError/finishSearchResults: use their
             // access + key/ID checks, without findMessage's fallback folder scan.
             // The visitor is synchronous so no native handle enters an awaiting
@@ -11798,7 +11932,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     (candidate.signed && !isPrivacyOptInEnabled(PREF_ALLOW_ENCRYPTED_MESSAGES))) {
                   return { withheld: true };
                 }
-                if (!LOCAL_SERVER_TYPES.includes(resolved.folder.server?.type) && !(hdr.flags & Ci.nsMsgMessageFlags.Offline)) {
+                if (!isLocalMessageStore(resolved.folder) && !(hdr.flags & Ci.nsMsgMessageFlags.Offline)) {
                   return { notOffline: true };
                 }
                 if (hdr.flags & Ci.nsMsgMessageFlags.Partial) return { failed: true };
@@ -12051,17 +12185,14 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   if (f > 0) await new Promise(resolve => Services.tm.dispatchToMainThread(resolve));
                   if (searchTimeExpired(scan)) break;
                   const folder = folders[f];
-                  // Remote unless the server keeps its mail locally; remote messages
-                  // are only readable here when they have an offline copy.
-                  const serverType = folder.server && folder.server.type;
-                  const isRemote = !LOCAL_SERVER_TYPES.includes(serverType);
+                  const requiresOfflineCopy = !isLocalMessageStore(folder);
                   let scannedHere = 0;
                   let candidatesHere = 0;
                   const outcome = await scanFolderCooperatively(folder, scan, (hdr) => {
                     if (scannedHere >= scanLimit) { scanCapHit = true; return true; }
                     scannedHere++;
                     if (!(hdr.flags & Ci.nsMsgMessageFlags.Attachment)) return false;
-                    if (isRemote && !(hdr.flags & Ci.nsMsgMessageFlags.Offline)) { notOffline++; return false; }
+                    if (requiresOfflineCopy && !(hdr.flags & Ci.nsMsgMessageFlags.Offline)) { notOffline++; return false; }
                     if (candidatesHere >= candidateLimit) { candidateLimitHit = true; return true; }
                     collected.push({ folderPath: folder.URI, key: hdr.messageKey, id: hdr.messageId, date: hdr.date || 0 });
                     candidatesHere++;
@@ -12367,6 +12498,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             // BEGIN DIRECT SEND ORIGINAL GUARD
             const DIRECT_SEND_ORIGINAL_ERROR = `Direct reply/forward of encrypted messages is blocked, including protected or unknown MIME content. ${DIRECT_SEND_REVIEW_INSTRUCTION}`;
             const DIRECT_SEND_RAW_ERROR = `${DIRECT_SEND_ORIGINAL_ERROR} The complete original could not be retrieved within the direct-send limits. You can also make the folder available offline and retry.`;
+            const DRAFT_REVIEW_OPTION = "use saveAsDraft: false and skipReview: false to review in Thunderbird";
+            const DRAFT_ORIGINAL_ERROR = `Automatic drafting of encrypted messages is blocked, including protected or unknown MIME content. Drafts are saved unencrypted. Please ${DRAFT_REVIEW_OPTION}.`;
+            const DRAFT_RAW_ERROR = `Automatic drafting needs the complete original message, which could not be read within the drafting limits (for example too large, too slow to download, or unreadable in the local store). Retry, or ${DRAFT_REVIEW_OPTION}.`;
             // Leaves room for the 120s sender within the bridge's 150s mail timeout.
             const DIRECT_SEND_PREFLIGHT_TIMEOUT_MS = 15000;
 
@@ -12406,13 +12540,14 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             // examineEncryptedParts disabled. Prove the stored MIME is clear
             // before invoking it. Reuse the strict raw checks to reject names
             // and syntax that libmime could interpret as protected content.
-            function getDirectSendOriginal(msgHdr, checkAccess = () => {}) {
+            function getDirectSendOriginal(msgHdr, checkAccess = () => {}, saveAsDraft = false) {
+              const originalError = saveAsDraft ? DRAFT_ORIGINAL_ERROR : DIRECT_SEND_ORIGINAL_ERROR;
               return new Promise(resolve => {
                 const deadline = Date.now() + DIRECT_SEND_PREFLIGHT_TIMEOUT_MS;
                 let settled = false;
                 let timer = null;
                 const pending = new Set();
-                let failure = DIRECT_SEND_RAW_ERROR;
+                let failure = saveAsDraft ? DRAFT_RAW_ERROR : DIRECT_SEND_RAW_ERROR;
                 // Reuse the send helper's settle-once timer pattern. Gloda has
                 // no public cancellation handle, so ignore every late callback.
                 const settle = result => {
@@ -12436,23 +12571,23 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     return false;
                   }
                 };
-                // Both local reads and raw-only IMAP retrieval feed the same
+                // Both local reads and raw-only server retrieval feed the same
                 // existing classification and structured checks.
                 const inspectRaw = raw => {
                   if (!canContinue()) return;
-                  failure = DIRECT_SEND_ORIGINAL_ERROR;
+                  failure = originalError;
                   try {
                     if (settled || Date.now() >= deadline ||
                         classifyRawMessageEncryption(raw, 0, { signedRaw: true, rejectTruncatedHtml: true }) !== "clear" ||
                         Date.now() >= deadline) {
-                      settle({ error: DIRECT_SEND_ORIGINAL_ERROR });
+                      settle({ error: originalError });
                       return;
                     }
                     const { MsgHdrToMimeMessage } = ChromeUtils.importESModule(
                       "resource:///modules/gloda/MimeMessage.sys.mjs"
                     );
                     if (!canContinue()) {
-                      settle({ error: DIRECT_SEND_ORIGINAL_ERROR });
+                      settle({ error: originalError });
                       return;
                     }
                     // An uncached original may still need downloading for Gloda.
@@ -12461,18 +12596,18 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                       if (!canContinue()) return;
                       try {
                         if (!isDirectSendMimeComplete(mime, deadline)) {
-                          settle({ error: DIRECT_SEND_ORIGINAL_ERROR });
+                          settle({ error: originalError });
                           return;
                         }
                         const quoted = getDirectQuoteContent(msgHdr, mime, false, { raw, deadline });
                         if (!quoted || typeof quoted.body !== "string" ||
                             !isDirectSendMimeComplete({ body: quoted.body }, deadline)) {
-                          settle({ error: DIRECT_SEND_ORIGINAL_ERROR });
+                          settle({ error: originalError });
                           return;
                         }
                         settle({ mime, quoted, deadline, rawBytes: raw.length });
                       } catch {
-                        settle({ error: DIRECT_SEND_ORIGINAL_ERROR });
+                        settle({ error: originalError });
                       }
                     }, true, { examineEncryptedParts: false, saneBodySize: false });
                   } catch {
@@ -12487,7 +12622,17 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   if (!canContinue()) return;
                   readCompleteRawMessage(msgHdr, { deadline, checkAccess, pending })
                     .then(inspectRaw)
-                    .catch(() => settle({ error: failure }));
+                    .catch(error => {
+                      if (error?.isBodyUnavailable) {
+                        const action = saveAsDraft ? "Automatic drafting" : "Direct reply/forward";
+                        const review = saveAsDraft
+                          ? `Retry when Thunderbird can reach the server, or ${DRAFT_REVIEW_OPTION}.`
+                          : DIRECT_SEND_REVIEW_INSTRUCTION;
+                        settle({ error: `${action} needs the complete original message. ${error.message}. ${review}` });
+                      } else {
+                        settle({ error: failure });
+                      }
+                    });
                 } catch {
                   settle({ error: failure });
                 }
@@ -13231,20 +13376,17 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                         if (identityError) throw new Error(identityError);
                       }
                     };
-	                const directOriginal = skipReview || saveAsDraft ? await getDirectSendOriginal(msgHdr, checkOriginalAccess) : null;
-	                if (directOriginal?.error) {
-                      if (saveAsDraft && [DIRECT_SEND_ORIGINAL_ERROR, DIRECT_SEND_RAW_ERROR].includes(directOriginal.error)) {
-                        return { error: "Automatic drafting of encrypted messages is blocked, including protected or unknown MIME content. Drafts are saved unencrypted. Use saveAsDraft: false and skipReview: false to review in Thunderbird." };
-                      }
-                      return directOriginal;
-                    }
+	                const directOriginal = skipReview || saveAsDraft ? await getDirectSendOriginal(msgHdr, checkOriginalAccess, saveAsDraft) : null;
+	                if (directOriginal?.error) return directOriginal;
                     if (directOriginal) checkOriginalAccess();
 	                if (skipReview) {
 	                  // MIME reading can yield to preference changes. Recheck before allocation.
 	                  const error = getDirectSendIdentityError(selectedIdentity.identity);
 	                  if (error) return { error };
 	                }
-	                if (directOriginal && Date.now() >= directOriginal.deadline) return { error: DIRECT_SEND_ORIGINAL_ERROR };
+	                if (directOriginal && Date.now() >= directOriginal.deadline) {
+                      return { error: saveAsDraft ? DRAFT_ORIGINAL_ERROR : DIRECT_SEND_ORIGINAL_ERROR };
+                    }
 	                const { descs: inspectedDescs } = filePathsToAttachDescs(attachments, { dryRun: true });
 	                let preparedAccountKey;
 	                let sizePlan;

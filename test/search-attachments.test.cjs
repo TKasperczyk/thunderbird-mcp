@@ -491,12 +491,38 @@ describe("searchAttachments remote messages without an offline copy", () => {
     }
   });
 
-  it("does not apply the offline check to local folders", async () => {
+  it("does not apply the offline check to known local folders", async () => {
     for (const serverType of ["none", "pop3", "movemail", "rss"]) {
       const h = makeHarness({ rows: [{ offline: false }], serverType });
       const result = await h.call("invoice", undefined, h.folder.URI);
       assert.equal(result.messages.length, 1, serverType);
     }
+  });
+
+  it("requires an offline copy for a missing or empty server type", async () => {
+    for (const serverType of ["", null]) {
+      const h = makeHarness({ rows: [{ offline: false }, {}], serverType });
+      if (serverType === null) delete h.folder.server.type;
+      const result = await h.call("invoice", undefined, h.folder.URI);
+      assert.equal(result.notOffline, 1, serverType);
+      assert.equal(result.messages.length, 1, serverType);
+      assert.equal(h.stats.rawOpens, 1, serverType);
+    }
+  });
+
+  it("fails closed when the bounded Owl store throws, without opening another stream", async () => {
+    const h = makeHarness({ rows: [{}], serverType: "owl" });
+    let boundedOpens = 0;
+    h.folder.getLocalMsgStream = () => {
+      boundedOpens++;
+      throw new Error("local store I/O error");
+    };
+    const result = await h.call("invoice", undefined, h.folder.URI);
+    assert.equal(result.messages.length, 0);
+    assert.match(result.message, /could not be inspected/);
+    assert.equal(boundedOpens, 1);
+    assert.equal(h.stats.rawOpens, 0);
+    assert.equal(h.stats.serverFetches, 0);
   });
 });
 

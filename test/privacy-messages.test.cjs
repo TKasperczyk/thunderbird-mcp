@@ -7,6 +7,8 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { makeDirectSendPrefs, prefTypes } = require("./helpers/direct-send-prefs.cjs");
 const { makeDirectSendAttachments, assertNoAttachmentEffects } = require("./helpers/direct-send-attachments.cjs");
+const { JAPANESE_PDF_NAME, JAPANESE_PDF_BODY, japanesePdfMessage } = require("./helpers/japanese-pdf-message.cjs");
+const NS_ERROR_NOT_IMPLEMENTED = 0x80004001;
 
 const source = fs.readFileSync(path.resolve(__dirname, "../extension/mcp_server/api.js"), "utf8");
 // Same marker assertions and VM loading pattern as validation.test.cjs.
@@ -17,7 +19,7 @@ function snippet(name) {
   return source.slice(start, end);
 }
 
-function loadMessageTools({ mime = { contentType: "text/plain", body: "visible" }, allowed = false, unreadable = false, raw = "Content-Type: text/plain\r\n\r\nvisible", DOMParser: Parser = null, streamError, mimeError, imap = null, hdr: headerOverrides = {} } = {}) {
+function loadMessageTools({ mime = { contentType: "text/plain", body: "visible" }, allowed = false, unreadable = false, raw = "Content-Type: text/plain\r\n\r\nvisible", DOMParser: Parser = null, streamError, mimeError, imap = null, remote = imap, localStream = false, localStreamError = null, hdr: headerOverrides = {} } = {}) {
   const attachments = makeDirectSendAttachments();
   const calls = {
     options: [], imports: 0, streams: 0, sends: [], reviews: 0, logs: [], order: [], timers: [],
@@ -26,19 +28,31 @@ function loadMessageTools({ mime = { contentType: "text/plain", body: "visible" 
     serverStreams: 0,
   };
   const folder = {
-    server: imap ? { type: "imap" } : {},
+    server: remote ? { type: remote.type ?? "imap" } : {},
     getUriForMsg: () => "message-uri",
     getMsgInputStream() {
       calls.streams++;
+      calls.genericStreams++;
       calls.order.push("raw");
       if (streamError) throw streamError;
       return { close() {} };
     },
+    // Providers can bound this stream to a single stored message.
+    ...(localStream ? { getLocalMsgStream() {
+      calls.streams++;
+      calls.localStreams++;
+      calls.order.push("raw");
+      if (localStreamError) throw localStreamError;
+      if (streamError) throw streamError;
+      return { close() {} };
+    } } : {}),
   };
+  calls.genericStreams = 0;
+  calls.localStreams = 0;
   const hdr = {
     messageId: "message-1", subject: "protected subject", author: "sender@example.test",
     recipients: "reader@example.test", folder, date: 0,
-    flags: imap?.offline ? 0x80 : 0,
+    flags: remote?.offline ? 0x80 : 0,
     ...headerOverrides,
   };
   const sandbox = {
@@ -110,10 +124,10 @@ function loadMessageTools({ mime = { contentType: "text/plain", body: "visible" 
     },
     async openComposeWindowWithCustomizations() { calls.reviews++; return { success: true }; },
   };
-  if (imap) {
-    // An IMAP message service streaming the server's copy in two chunks.
+  if (remote) {
+    // A remote (IMAP or add-on) message service streaming the server's copy in two chunks.
     Object.assign(sandbox.Ci, { nsMsgMessageFlags: { Offline: 0x80 } });
-    sandbox.Cr = { NS_BINDING_ABORTED: 0x804b0002 };
+    sandbox.Cr = { NS_BINDING_ABORTED: 0x804b0002, NS_ERROR_NOT_IMPLEMENTED };
     sandbox.Components = { isSuccessCode: status => status === 0 };
     sandbox.NetUtil = { readInputStreamToString: (stream, count) => stream.read(count) };
     sandbox.ChromeUtils.generateQI = () => () => {};
@@ -121,14 +135,22 @@ function loadMessageTools({ mime = { contentType: "text/plain", body: "visible" 
       messageServiceFromURI: () => ({
         streamMessage(_uri, listener) {
           calls.serverStreams++;
-          const data = imap.serverRaw;
+          if (remote.syncError) throw remote.syncError;
+          const data = remote.serverRaw;
           let offset = 0;
-          const stream = { read(count) { const chunk = data.slice(offset, offset + count); offset += chunk.length; return chunk; } };
+          const stream = {
+            read(count) {
+              if (offset > 0 && remote.readError) throw remote.readError;
+              const chunk = data.slice(offset, offset + count);
+              offset += chunk.length;
+              return chunk;
+            },
+          };
           listener.onStartRequest({ cancel() {} });
           const half = Math.floor(data.length / 2);
           listener.onDataAvailable(null, stream, 0, half);
           listener.onDataAvailable(null, stream, half, data.length - half);
-          listener.onStopRequest(null, imap.status ?? 0);
+          listener.onStopRequest(null, remote.status ?? 0);
         },
       }),
     };
@@ -2029,6 +2051,11 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
     { label: "an RFC 2231 charset", leaf: ["Content-Type: text/plain; charset*=utf-8''utf-8", "", "visible"] },
     { label: "a backslash in a quoted charset", leaf: ['Content-Type: text/plain; charset="utf\\-8"', "", "visible"] },
     { label: "text after a quoted disposition parameter", leaf: ['Content-Type: application/pdf', 'Content-Disposition: attachment; filename="a.pdf" x', "", "data"] },
+    // Unquoted values with spaces are accepted for name and filename only.
+    { label: "an unquoted charset with a space", leaf: ["Content-Type: text/plain; charset=utf-8 x", "", "visible"] },
+    { label: "a quote inside an unquoted filename", leaf: ["Content-Type: application/pdf", 'Content-Disposition: attachment; filename=a "b.pdf', "", "data"] },
+    { label: "a backslash inside an unquoted name", leaf: ["Content-Type: application/pdf; name=a \\b.pdf", "", "data"] },
+    { label: "an unquoted continuation segment with a space", leaf: ["Content-Type: application/pdf", "Content-Disposition: attachment; filename*0=a b; filename*1=.pdf", "", "data"] },
     { label: "an unknown transfer encoding", leaf: ["Content-Type: text/plain", "Content-Transfer-Encoding: x-uuencode", "", "visible"] },
     { label: "a duplicate transfer encoding", leaf: ["Content-Type: text/plain", "Content-Transfer-Encoding: 7bit", "Content-Transfer-Encoding: base64", "", "dmlzaWJsZQ=="] },
     { label: "a line prefixed with an enclosing boundary", leaf: ["Content-Type: text/plain", "", "visible", "--sig-not-a-separator"] },
@@ -2147,6 +2174,43 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
         "", "-----BEGIN PGP SIGNATURE-----", "", "iQEz", "-----END PGP SIGNATURE-----", "",
         "--Apple-Mail=_5A1B2C3D-0000-4000-8000-ABCDEFABCDEF--", "",
       ] },
+    // Italian certified email (PEC): the provider signs an envelope that
+    // carries the original message as postacert.eml; JavaMail-based senders
+    // leave names with spaces and parentheses unquoted.
+    { label: "Italian certified email (PEC) S/MIME envelope with unquoted attachment names",
+      header: 'multipart/signed; protocol="application/pkcs7-signature"; micalg=sha-256; boundary="----=_Part_3_1000000003.1700000000003"',
+      attachments: ["postacert.eml", "daticert.xml"],
+      lines: [
+        'Content-Type: multipart/signed; protocol="application/pkcs7-signature"; micalg=sha-256; ',
+        '\tboundary="----=_Part_3_1000000003.1700000000003"', "MIME-Version: 1.0", "X-Trasporto: posta-certificata",
+        "", "------=_Part_3_1000000003.1700000000003",
+        "Content-Type: multipart/mixed; ", '\tboundary="----=_Part_1_1000000001.1700000000001"',
+        "", "------=_Part_1_1000000001.1700000000001",
+        "Content-Type: multipart/alternative; ", '\tboundary="----=_Part_2_1000000002.1700000000002"',
+        "", "------=_Part_2_1000000002.1700000000002",
+        'Content-Type: text/plain; charset="ISO-8859-1"', "Content-Transfer-Encoding: quoted-printable",
+        "", "signed text, caf=E9", "------=_Part_2_1000000002.1700000000002",
+        'Content-Type: text/html; charset="ISO-8859-1"', "Content-Transfer-Encoding: 7bit",
+        "", "<p>signed text</p>", "------=_Part_2_1000000002.1700000000002--", "",
+        "------=_Part_1_1000000001.1700000000001",
+        "Content-Type: message/rfc822; name=postacert.eml", 'Content-Disposition: attachment; filename="postacert.eml"',
+        "", "From: sender@example.test", "To: reader@example.test", "Subject: decision",
+        "MIME-Version: 1.0", "Content-Type: multipart/mixed; ", '\tboundary="----=_Part_4_1000000004.1700000000004"',
+        "", "------=_Part_4_1000000004.1700000000004",
+        "Content-Type: text/plain; charset=UTF-8", "Content-Transfer-Encoding: 7bit", "", "inner text",
+        "------=_Part_4_1000000004.1700000000004",
+        "Content-Type: application/pdf; name=Signed decision (1).pdf", "Content-Transfer-Encoding: base64",
+        'Content-Disposition: attachment; filename="Signed decision (1).pdf"', "", "JVBERi0=",
+        "------=_Part_4_1000000004.1700000000004--", "",
+        "------=_Part_1_1000000001.1700000000001",
+        "Content-Type: application/xml; charset=UTF-8; name=daticert.xml", "Content-Transfer-Encoding: quoted-printable",
+        'Content-Disposition: attachment; filename="daticert.xml"', "", "<postacert tipo=3D\"posta-certificata\"/>",
+        "------=_Part_1_1000000001.1700000000001--", "",
+        "------=_Part_3_1000000003.1700000000003",
+        "Content-Type: application/pkcs7-signature; name=smime.p7s; smime-type=signed-data", "Content-Transfer-Encoding: base64",
+        'Content-Disposition: attachment; filename="smime.p7s"', "", "MIIB", "",
+        "------=_Part_3_1000000003.1700000000003--", "",
+      ] },
   ];
   for (const { label, header, attachments, lines, html = "<p>signed text</p>" } of realisticSigned) {
     it(`passes the gate and reads realistic ${label}`, async () => {
@@ -2166,6 +2230,26 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
       assertNoDecryption(calls);
     });
   }
+
+  it("still withholds protected and encrypted parts behind unquoted names in a PEC envelope", async () => {
+    const pec = realisticSigned.find(fixture => fixture.label.startsWith("Italian"));
+    const pdf = "Content-Type: application/pdf; name=Signed decision (1).pdf";
+    for (const [type, state] of [
+      ["application/octet-stream; name=Signed decision.p7m", "unknown"],
+      ["application/pkcs7-mime; smime-type=enveloped-data; name=smime 1.p7m", "encrypted"],
+    ]) {
+      const raw = pec.lines.join("\r\n").replace(pdf, `Content-Type: ${type}`);
+      assert.notEqual(raw, pec.lines.join("\r\n"));
+      const { api } = loadMessageTools({ mime: signedContainer([], { headerValue: pec.header }), raw });
+      assert.equal(api.isStrictlyWellFormedRawMime(raw), true);
+      assert.equal(api.classifyRawMessageEncryption(raw, 0, { signedRaw: true }), state);
+      for (const rawSource of [false, true]) {
+        const result = await api.getMessage("message-1", "folder", false, "text", rawSource);
+        assert.equal(result.encryptedContentWithheld, true);
+        assert.equal(result.rawSource, undefined);
+      }
+    }
+  });
 
   // Every occurrence of a delimiter must be an exact line, as Thunderbird's own
   // multipart/signed splitter finds them with indexOf.
@@ -2582,6 +2666,52 @@ describe("Attachment and forward handling of external attachment links", () => {
   });
 });
 
+describe("getMessage with RFC 2047 attachment names and encrypted-message access off", () => {
+  for (const [fallback, path] of [[false, "strict"], [true, "tier 2"]]) {
+    it(`returns the Japanese PDF message and raw source via the ${path} gate`, async () => {
+      const raw = japanesePdfMessage({ fallback });
+      const mime = {
+        contentType: "multipart/mixed",
+        parts: [
+          { contentType: "text/plain", body: JAPANESE_PDF_BODY },
+          { contentType: "application/pdf", partName: "1.2" },
+        ],
+        allUserAttachments: [{ name: JAPANESE_PDF_NAME, contentType: "application/pdf", partName: "1.2" }],
+      };
+      const { api, calls } = loadMessageTools({ raw, mime });
+      assert.equal(api.classifyRawMessageEncryption(raw, 0, { signedRaw: true }), fallback ? "unknown" : "clear");
+      const result = await api.getMessage("message-1", "folder", false, "text");
+      assert.equal(result.error, undefined);
+      assert.equal(result.encryptedContentWithheld, undefined);
+      assert.equal(result.body, JAPANESE_PDF_BODY);
+      assert.equal(result.attachments[0].name, JAPANESE_PDF_NAME);
+      assert.equal(calls.options[0].examineEncryptedParts, false);
+      assert.equal((await api.getMessage("message-1", "folder", false, "text", true)).rawSource, raw);
+      assert.equal(calls.imports, 1, "raw source does not invoke Gloda");
+    });
+
+    for (const [label, options] of [
+      ...["p7m", "asc", "pgp", "eml"].map(ext => [`a .${ext} name`, { filename: `=?utf-8?B?${Buffer.from(`payload.${ext}`).toString("base64")}?=` }]),
+      ["a malformed name", { filename: "=?iso-2022-jp?B?invalid!!?=" }],
+      ["an encoded protocol", { textParameter: '; protocol="=?utf-8?Q?checksum?="' }],
+      ["an encoded charset", { textParameter: '; charset="=?utf-8?Q?utf-8?="' }],
+    ]) {
+      it(`withholds ${label} with the ${path} message shape`, async () => {
+        const raw = japanesePdfMessage({ fallback, ...options });
+        const { api, calls } = loadMessageTools({ raw });
+        for (const rawSource of [false, true]) {
+          const result = await api.getMessage("message-1", "folder", false, "text", rawSource);
+          assert.equal(result.encryptedContentWithheld, true);
+          assert.equal(result.rawSource, undefined);
+          assert.equal(result.attachments.length, 0);
+          assert.doesNotMatch(result.body, /attached PDF/);
+        }
+        assert.equal(calls.imports, 0);
+      });
+    }
+  }
+});
+
 describe("getMessage rawSource reads the complete message", () => {
   const FULL = "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nhello\r\n--b--\r\n";
   const PREFIX = FULL.slice(0, 60);
@@ -2606,6 +2736,245 @@ describe("getMessage rawSource reads the complete message", () => {
     const { api } = loadMessageTools({ raw: PREFIX, imap: { offline: false, serverRaw: FULL.slice(0, 30), status: 0x80004005 } });
     const result = await api.getMessage("message-1", "folder", false, "text", true);
     assert.equal(result.rawSource, undefined);
-    assert.equal(result.error, "Failed to read raw source");
+    assert.equal(result.error, "Message body is not available offline and could not be downloaded from the server");
+  });
+});
+
+// Add-on providers (Owl for Exchange) keep the IMAP offline-store contract: the
+// Offline flag marks a complete local copy, and the message service streams the
+// rest. Owl also writes "From - <date>" plus X-Mozilla-* headers in front of
+// every cached message; the mbox store escapes that line to ">From ".
+describe("getMessage reads add-on provider (Owl) messages like IMAP", () => {
+  const FULL = "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nhello\r\n--b--\r\n";
+  const ENVELOPES = [">From - Sat Oct 24 2026 04:51:38\r\n", ">>From - escaped twice\r\n", "From - Fri Oct 23 17:51:38 2026\n"];
+
+  it("streams an Owl message without an offline copy from its message service", async () => {
+    const { api, calls } = loadMessageTools({ streamError: new Error("not available offline"), remote: { type: "owl", offline: false, serverRaw: FULL } });
+    const result = await api.getMessage("message-1", "folder", false, "text", true);
+    assert.equal(result.rawSource, FULL);
+    assert.equal(calls.serverStreams, 1);
+    assert.equal(calls.streams, 0, "no local read without an offline copy");
+  });
+
+  it("reads the offline copy of an Owl message without touching the server", async () => {
+    const { api, calls } = loadMessageTools({ raw: FULL, remote: { type: "owl", offline: true, serverRaw: "unused" } });
+    const result = await api.getMessage("message-1", "folder", false, "text", true);
+    assert.equal(result.rawSource, FULL);
+    assert.equal(calls.serverStreams, 0);
+    assert.equal(calls.streams, 1);
+  });
+
+  it("opens the stored copy through getLocalMsgStream when Thunderbird offers it", async () => {
+    const { api, calls } = loadMessageTools({ raw: FULL, localStream: true, remote: { type: "owl", offline: true, serverRaw: "unused" } });
+    const result = await api.getMessage("message-1", "folder", false, "text", true);
+    assert.equal(result.rawSource, FULL);
+    assert.equal(calls.localStreams, 1);
+    assert.equal(calls.genericStreams, 0, "the unbounded folder stream is not opened");
+  });
+
+  it("falls back to getMsgInputStream when getLocalMsgStream is the unimplemented 128/140 stub", async () => {
+    const remote = { type: "owl", offline: true, serverRaw: "unused" };
+    for (const [localStreamError, store] of [
+      [new Error("NS_ERROR_NOT_IMPLEMENTED"), null],
+      [NS_ERROR_NOT_IMPLEMENTED, remote],
+      [{ result: NS_ERROR_NOT_IMPLEMENTED }, remote],
+    ]) {
+      const { api, calls } = loadMessageTools({ raw: FULL, localStream: true, localStreamError, remote: store });
+      const result = await api.getMessage("message-1", "folder", false, "text", true);
+      assert.equal(result.rawSource, FULL);
+      assert.equal(calls.localStreams, 1);
+      assert.equal(calls.genericStreams, 1);
+      assert.equal(calls.serverStreams, 0, "a local copy is still read locally");
+    }
+  });
+
+  it("falls back to getMsgInputStream on builds without getLocalMsgStream", async () => {
+    const { api, calls } = loadMessageTools({ raw: FULL });
+    const result = await api.getMessage("message-1", "folder", false, "text", true);
+    assert.equal(result.rawSource, FULL);
+    assert.equal(calls.genericStreams, 1);
+    assert.equal(calls.localStreams, 0);
+  });
+
+  it("uses the server after a bounded Owl store failure without opening the legacy stream", async () => {
+    const localStreamError = new Error("local store I/O error");
+    const { api, calls } = loadMessageTools({ localStream: true, localStreamError, remote: { type: "owl", offline: true, serverRaw: FULL } });
+    const result = await api.getMessage("message-1", "folder", false, "text", true);
+    assert.equal(result.rawSource, FULL);
+    assert.equal(calls.localStreams, 1);
+    assert.equal(calls.genericStreams, 0);
+    assert.equal(calls.serverStreams, 1);
+  });
+
+  for (const envelope of ENVELOPES) {
+    it(`drops the stored envelope line ${JSON.stringify(envelope)} from the local copy only`, async () => {
+      const raw = envelope + FULL;
+      const local = await loadMessageTools({ raw, remote: { type: "owl", offline: true, serverRaw: "unused" } })
+        .api.getMessage("message-1", "folder", false, "text", true);
+      assert.equal(local.rawSource, FULL);
+      const streamed = await loadMessageTools({ allowed: true, remote: { type: "owl", offline: false, serverRaw: raw } })
+        .api.getMessage("message-1", "folder", false, "text", true);
+      assert.equal(streamed.rawSource, raw);
+    });
+  }
+
+  it("completes a provider slice that ends inside the final CRLF", async () => {
+    const short = ENVELOPES[0] + FULL.slice(0, -1);
+    assert.ok(short.endsWith("\r"));
+    const local = await loadMessageTools({ raw: short, remote: { type: "owl", offline: true, serverRaw: "unused" } })
+      .api.getMessage("message-1", "folder", false, "text", true);
+    assert.equal(local.rawSource, FULL);
+    const serverRaw = FULL.slice(0, -1);
+    const { api } = loadMessageTools({ allowed: true, remote: { type: "owl", offline: false, serverRaw } });
+    assert.equal((await api.getMessage("message-1", "folder", false, "text", true)).rawSource, serverRaw);
+    // Only a final bare CR is completed; one inside the message stays a hazard.
+    const inner = await loadMessageTools({ raw: "Content-Type: text/plain\r\n\rvisible", remote: { type: "owl", offline: true, serverRaw: "unused" } })
+      .api.getMessage("message-1", "folder", false, "text", false);
+    assert.equal(inner.encryptedContentWithheld, true);
+  });
+
+  it("reads a cached message behind an envelope line without the encrypted-message opt-in", async () => {
+    const { api } = loadMessageTools({ raw: ENVELOPES[0] + "X-Mozilla-Status: 0001\r\nContent-Type: text/plain\r\n\r\nvisible" });
+    const result = await api.getMessage("message-1", "folder", false, "text", false);
+    assert.equal(result.encryptedContentWithheld, undefined);
+    assert.equal(result.body, "visible");
+  });
+
+  it("keeps an envelope-looking header-less line inside the body", async () => {
+    const raw = "Content-Type: text/plain\r\n\r\n>From - Sat Oct 24 2026 04:51:38\r\nquoted";
+    const { api } = loadMessageTools({ raw, remote: { type: "owl", offline: true, serverRaw: "unused" } });
+    const result = await api.getMessage("message-1", "folder", false, "text", true);
+    assert.equal(result.rawSource, raw);
+  });
+
+  it("withholds a stored mid-header separator even after removing a leading envelope", async () => {
+    const envelope = ENVELOPES[0];
+    const raw = envelope + "X-Mozilla-Status: 0001\r\n" + envelope + FULL;
+    for (const rawSource of [false, true]) {
+      const { api, calls } = loadMessageTools({ raw });
+      const result = await api.getMessage("message-1", "folder", false, "text", rawSource);
+      assert.equal(result.encryptedContentWithheld, true);
+      assert.equal(result.rawSource, undefined);
+      assert.equal(calls.imports, 0);
+    }
+  });
+
+  it("does not download for a local store, or for an empty server type", async () => {
+    for (const type of ["none", "pop3", ""]) {
+      const { api, calls } = loadMessageTools({ streamError: new Error("missing"), remote: { type, offline: false, serverRaw: FULL } });
+      const result = await api.getMessage("message-1", "folder", false, "text", true);
+      assert.equal(result.error, "Failed to read raw source", type);
+      assert.equal(calls.serverStreams, 0, type);
+    }
+  });
+});
+
+// Thunderbird's native Microsoft Graph accounts (server type "graph", folder
+// URIs graph://...) do not download bodies until a message is displayed, and
+// clear the Offline flag until then (issues #265, #275). Reads and automatic
+// reply drafts must stream such messages through the folder's message service,
+// and a body that cannot be fetched must not be reported as protected content.
+describe("undownloaded Microsoft Graph messages", () => {
+  const CLEAR = "Message-ID: <graph-1@example.test>\r\nSubject: hello\r\nContent-Type: text/plain\r\n\r\nvisible graph body\r\n";
+  const PGP = "Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=b\r\n\r\n" +
+    "--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--b\r\n" +
+    "Content-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\nciphertext\r\n-----END PGP MESSAGE-----\r\n--b--\r\n";
+  const UNAVAILABLE = "Message body is not available offline and could not be downloaded from the server";
+  const graph = (extra = {}) => ({ type: "graph", offline: false, serverRaw: CLEAR, ...extra });
+  const draft = api => api.replyToMessage("message-1", "folder", "intro", false, false,
+    undefined, undefined, undefined, undefined, undefined, false, true);
+  const direct = api => api.replyToMessage("message-1", "folder", "intro", false, false,
+    undefined, undefined, undefined, undefined, undefined, true, false);
+
+  for (const type of ["graph", "ews"]) {
+    it(`getMessage streams an uncached ${type} body without a local read`, async () => {
+      const { api, calls } = loadMessageTools({ remote: graph({ type }) });
+      const result = await api.getMessage("message-1", "folder", false, "text", false);
+      assert.equal(result.error, undefined);
+      assert.equal(result.body, "visible");
+      assert.equal(calls.serverStreams, 1);
+      assert.equal(calls.streams, 0);
+    });
+  }
+
+  it("getMessage rawSource returns the downloaded source", async () => {
+    const { api, calls } = loadMessageTools({ remote: graph() });
+    const result = await api.getMessage("message-1", "folder", false, "text", true);
+    assert.equal(result.rawSource, CLEAR);
+    assert.equal(calls.serverStreams, 1);
+  });
+
+  it("an already downloaded Graph message is read locally, as before", async () => {
+    const { api, calls } = loadMessageTools({ raw: CLEAR, remote: graph({ offline: true, serverRaw: "unused" }) });
+    const result = await api.getMessage("message-1", "folder", false, "text", true);
+    assert.equal(result.rawSource, CLEAR);
+    assert.equal(calls.serverStreams, 0);
+    assert.equal(calls.streams, 1);
+  });
+
+  for (const [label, extra] of [
+    ["a failed server fetch", { status: 0x804b001e }],
+    ["a message service that refuses synchronously", { syncError: new Error("offline") }],
+    ["an I/O failure after a received chunk", { readError: new Error("remote stream I/O error") }],
+  ]) {
+    it(`getMessage reports ${label} as an unavailable body`, async () => {
+      for (const rawSource of [false, true]) {
+        const { api, calls } = loadMessageTools({ remote: graph(extra) });
+        const result = await api.getMessage("message-1", "folder", false, "text", rawSource);
+        assert.equal(result.error, UNAVAILABLE);
+        assert.equal(result.rawSource, undefined);
+        assert.equal(result.encryptedContentWithheld, undefined);
+        assert.equal(calls.options.length, 0, "Gloda is not consulted");
+        assert.doesNotMatch(JSON.stringify(result), /visible|0x/);
+      }
+    });
+
+    it(`saveAsDraft reports ${label} without calling it protected content`, async () => {
+      const { api, calls } = loadMessageTools({ remote: graph(extra) });
+      const result = await draft(api);
+      assert.match(result.error, /^Automatic drafting needs the complete original message\. Message body is not available offline/);
+      assert.doesNotMatch(result.error, /encrypted|protected|unknown MIME/);
+      assert.equal(result.success, undefined);
+      assert.equal(calls.reviews, 0);
+      assert.equal(calls.sends.length, 0);
+      assert.equal(calls.options.length, 0);
+    });
+
+    it(`direct reply still refuses after ${label}, with the same clear reason`, async () => {
+      const { api, calls } = loadMessageTools({ remote: graph(extra) });
+      const result = await direct(api);
+      assert.match(result.error, /^Direct reply\/forward needs the complete original message\. Message body is not available offline/);
+      assert.match(result.error, /skipReview: false/);
+      assert.equal(result.success, undefined);
+      assert.equal(calls.sends.length, 0);
+      assert.deepEqual(calls.created, { params: 0, fields: 0, compose: 0, sender: 0 });
+    });
+  }
+
+  it("saveAsDraft drafts a reply to a clear message streamed from the server", async () => {
+    const { api, calls } = loadMessageTools({ remote: graph() });
+    const result = await draft(api);
+    assert.equal(result.error, undefined);
+    assert.equal(calls.serverStreams, 1);
+    assert.equal(calls.reviews, 1);
+    assert.equal(calls.sends.length, 0, "a draft is never sent");
+    assert.equal(calls.options[0].examineEncryptedParts, false);
+  });
+
+  it("saveAsDraft still blocks an encrypted message streamed from the server", async () => {
+    const { api, calls } = loadMessageTools({ remote: graph({ serverRaw: PGP }) });
+    const result = await draft(api);
+    assert.match(result.error, /Automatic drafting of encrypted messages is blocked/);
+    assert.equal(calls.serverStreams, 1);
+    assert.equal(calls.reviews, 0);
+    assert.equal(calls.sends.length, 0);
+    assert.equal(calls.options.length, 0, "Gloda never sees content that failed the raw gate");
+  });
+
+  it("a local folder whose store cannot be read keeps the generic error and never downloads", async () => {
+    const { api, calls } = loadMessageTools({ streamError: new Error("missing"), remote: { type: "none", offline: false, serverRaw: CLEAR } });
+    const result = await api.getMessage("message-1", "folder", false, "text", false);
+    assert.equal(result.error, "Failed to get message");
+    assert.equal(calls.serverStreams, 0);
   });
 });

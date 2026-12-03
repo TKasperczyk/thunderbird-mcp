@@ -76,6 +76,7 @@ function loadTools({ allowed = false, streamError = null } = {}) {
   const sandbox = {
     console,
     TextDecoder, Uint8Array, atob,
+    Ci: { nsMsgMessageFlags: { Partial: 0x400 } },
     Cr: { NS_BASE_STREAM_CLOSED: "closed" },
     isToolEnabled: () => true,
     Services: { prefs: { getBoolPref: (name, fallback) => (name.endsWith(".allowEncryptedMessages") ? allowed : fallback) } },
