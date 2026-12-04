@@ -11040,7 +11040,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             // and UTF-16/32 NULs around ASCII armor. Preserve line breaks unless
             // folding occurs inside a marker already begun on the previous line;
             // an ordinary closing "-----" must not join the next line's prose.
-            function hasRawReadPgpArmor(chunks) {
+            // literalOnly keeps only the literal armor check, for text that is
+            // not known to be what libmime renders (see hasRawMessageReadIndicators).
+            function hasRawReadPgpArmor(chunks, { literalOnly = false } = {}) {
               let tail = "";
               let commentOpenerLength = 0;
               let reference = "";
@@ -11056,7 +11058,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   // or a stateful charset escape can change an armor prefix.
                   // This also covers comments, malformed tags and long tags:
                   // their exact interpretation is deliberately not guessed.
-                  if (char === "<" || char === "&" || char === "\x1B") {
+                  if (!literalOnly && (char === "<" || char === "&" || char === "\x1B")) {
                     if ((RAW_READ_ARMOR_PREFIX_RE.test(tail) && commentOpenerLength < 3) ||
                         (char === "\x1B" && (reference || radix))) return true;
                   }
@@ -11074,7 +11076,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   // with no literal prefix. Read only its numeric value, across
                   // chunks, including optional semicolons and leading zeroes.
                   // Other references cannot introduce that ASCII character.
-                  if ((reference || radix || char === "&") && ((char >= " " && char <= "~") || char === "\n" || char === "\t")) {
+                  if (!literalOnly && (reference || radix || char === "&") && ((char >= " " && char <= "~") || char === "\n" || char === "\t")) {
                     if (radix) {
                       const digit = "0123456789abcdef".indexOf(char.toLowerCase());
                       if (digit >= 0 && digit < radix) {
@@ -11187,13 +11189,22 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               const seenHeaders = new Set();
               const typeHead = new RegExp(`^${STRICT_MIME_TOKEN}[ \\t]*/[ \\t]*${STRICT_MIME_TOKEN}[ \\t]*`);
               const dispositionHead = new RegExp(`^${STRICT_MIME_TOKEN}[ \\t]*`);
-              for (const line of lines) {
+              // Where base64 bodies start (line indexes) and every declared
+              // boundary, for the aligned body scan after this loop.
+              const base64Bodies = [];
+              const boundaries = new Set();
+              let declaresBase64 = false;
+              for (const [lineIndex, line] of lines.entries()) {
                 // This is a flat scan of header-looking text ANYWHERE, not a
                 // walk of MIME parts. A different boundary interpretation must
                 // not hide a header, even in an apparent body or epilogue.
                 if (!line) outerHeaders = false;
                 if (outerHeaders && !/^[!-9;-~]+:/.test(line)) return true;
-                if (!/^[!-9;-~]+:/.test(line)) seenHeaders.clear();
+                if (!/^[!-9;-~]+:/.test(line)) {
+                  if (!line && declaresBase64) base64Bodies.push(lineIndex + 1);
+                  seenHeaders.clear();
+                  declaresBase64 = false;
+                }
                 const encodedName = /^begin [0-7]{3,4} (.+)$/.exec(line)?.[1] ?? /^=ybegin .*\bname=(.*)$/.exec(line)?.[1];
                 const field = encodedName === undefined
                   ? /(?:^|[ \t])((?:content[ \t]*-[ \t]*(?:type|disposition|transfer[ \t]*-[ \t]*encoding|name)|x[ \t]*-[ \t]*sun[ \t]*-[ \t]*(?:data[ \t]*-[ \t]*name|charset)))[ \t]*:(.*)$/i.exec(line) : null;
@@ -11231,6 +11242,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     nonIdentity = true;
                     encodings.add(compact);
                   }
+                  if (compact === "base64") declaresBase64 = true;
                   continue;
                 }
                 if (name === "content-name" || name === "x-sun-data-name") {
@@ -11270,6 +11282,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                       (!isName || !isSafeRawMimeEncodedName(literal))) return true;
                   if (key === "protocol" && normalized === null) return true;
                   if (key === "charset") charsets.add(literal);
+                  if (key === "boundary") boundaries.add(literal);
                   // file_type_fn is platform-dependent. Inspect every name, even
                   // if another name/type would normally take precedence.
                   if (isName) {
@@ -11302,11 +11315,24 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               // ANYWHERE can conceal that inner routing, including a sibling's.
               if (embedded && nonIdentity) return true;
               // mimeleaf.cpp/mimeenc.cpp decode ordinary text leaves too. Armor
-              // hidden by their transfer encoding is still an indicator. These
-              // whole-snapshot scans use no part boundaries or decoded MIME tree.
+              // hidden by their transfer encoding is still an indicator.
+              // mimeenc.cpp decodes a base64 body from its first character, so
+              // each body declared base64 is scanned with every rule from there
+              // up to a delimiter line of any declared boundary.
+              for (const start of base64Bodies) {
+                let end = start;
+                while (end < lines.length &&
+                  !(lines[end].startsWith("--") && [...boundaries].some(boundary => lines[end].startsWith(`--${boundary}`)))) end++;
+                if (hasRawReadPgpArmor(rawReadEncodedChunks(lines.slice(start, end).join("\n"), "base64"))) return true;
+              }
+              // These whole-snapshot scans use no part boundaries or decoded MIME
+              // tree. At the four base64 alignments they also decode headers,
+              // prose and misaligned bodies, whose noise holds a dash before
+              // "<", "&" or ESC by chance in most longer mail, so there they look
+              // for literal armor only.
               for (const encoding of encodings) {
                 for (let offset = 0; offset < (encoding === "base64" ? 4 : 1); offset++) {
-                  if (hasRawReadPgpArmor(rawReadEncodedChunks(raw, encoding, offset))) return true;
+                  if (hasRawReadPgpArmor(rawReadEncodedChunks(raw, encoding, offset), { literalOnly: encoding === "base64" })) return true;
                 }
               }
               return false;

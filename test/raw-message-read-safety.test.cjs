@@ -729,3 +729,23 @@ describe("raw message read safety: HTML comment delimiters are not armor prefixe
     }
   });
 });
+
+describe("raw message read safety: base64 noise is not an armor prefix", () => {
+  // The whole-snapshot base64 scan also decodes headers and prose, and in
+  // longer mail that noise holds a dash before "<" by chance. "LTw8" decodes
+  // to "-<<" at one of the four alignments; only a body declared base64 is
+  // decoded with the markup rules, from its first character.
+  const html = "<html><body><p>ordinary mail</p></body></html>";
+  const base64Html = body => entity([
+    "Content-Type: text/html; charset=utf-8", "Content-Transfer-Encoding: base64",
+  ], Buffer.from(body).toString("base64"));
+  for (const [name, raw] of [
+    ["a header value", multipart([plain, base64Html(html)], { subtype: "alternative", headers: ["X-Ordinary-Token: LTw8"] })],
+    ["prose", multipart([entity(["Content-Type: text/plain"], "Ordinary words LTw8 in a sentence"), base64Html(html)], { subtype: "alternative" })],
+  ]) it(`still reads base64 mail with dash-markup noise in ${name}`, () => assertFallback(raw, "clear", name));
+
+  it("withholds the same markup decoded from a declared base64 body", () => {
+    const armorHtml = "<pre>-<b></b>-<i></i>-<span></span>--BEGIN PGP MESSAGE-----</pre>";
+    assertFallback(multipart([plain, base64Html(armorHtml)], { subtype: "alternative" }), "unknown");
+  });
+});
