@@ -37,6 +37,7 @@ this.ToolAccess = (() => {
     getUnsubscribeInfo: "0.11.0",
     repairFolder: "0.11.0",
     updateDraft: "0.11.0",
+    getSignature: "0.11.1",
   });
   const stateVersion = 1;
   // Searched version comparisons and preference parsers: none handles our

@@ -7,7 +7,7 @@ const { loadPrivacyRuntime } = require("./helpers/privacy-access.cjs");
 const reference = loadPrivacyRuntime();
 const { prefNames } = reference;
 const currentState = JSON.parse(reference.values.get(prefNames.PREF_TOOL_ACCESS_STATE));
-const CURRENT_RELEASE = "0.11.0";
+const CURRENT_RELEASE = "0.11.1";
 const introduced = Object.keys(reference.policy.introducedIn);
 const introducedInCurrentRelease = introduced.filter(name => reference.policy.introducedIn[name] === CURRENT_RELEASE);
 const required = ["getAccountAccess", "listAccounts", "listFolders"];
@@ -114,8 +114,8 @@ describe("production Tool Access upgrade migration", () => {
     assert.ok(listed.every(tool => Object.keys(tool).sort().join(",") === "description,inputSchema,name"));
   });
 
-  it("blocks every 0.11.0 tool on the first list and calls after a customized 0.10.0 profile upgrade", async () => {
-    assert.deepEqual(introducedInCurrentRelease.sort(), ["getUnsubscribeInfo", "repairFolder", "searchByThread", "updateDraft"]);
+  it("blocks getSignature after a customized 0.11.0 profile upgrade", async () => {
+    assert.deepEqual(introducedInCurrentRelease.sort(), ["getSignature"]);
     const previous = loadPrivacyRuntime({
       legacy: true,
       schemaTransform: source => source.replace("return definitions;",
@@ -123,7 +123,7 @@ describe("production Tool Access upgrade migration", () => {
     });
     assert.equal((await saveSelection(previous, ["deleteMessages"])).success, true);
     const previousState = JSON.parse(previous.values.get(prefNames.PREF_TOOL_ACCESS_STATE));
-    assert.equal(previousState.consideredRelease, "0.10.0");
+    assert.equal(previousState.consideredRelease, "0.11.0");
     assert.equal(previousState.customized, true);
     assert.deepEqual(previousState.consideredTools.sort(), Array.from(previous.tools, tool => tool.name).sort());
 
