@@ -2790,6 +2790,18 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
         inputSchema: { type: "object", properties: {}, required: [] },
       },
       {
+        name: "getSignature",
+        group: "system", crud: "read",
+        title: "Get Identity Signature",
+        description: "Read the configured text or HTML signature of an accessible identity.",
+        inputSchema: {
+          type: "object",
+          properties: { identityId: { type: "string", minLength: 1, description: "Identity ID from listAccounts" } },
+          required: ["identityId"],
+          additionalProperties: false,
+        },
+      },
+      {
         name: "listFolders",
         group: "system", crud: "read",
         title: "List Folders",
@@ -17578,6 +17590,15 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
             async function dispatchTool(name, args) {
               switch (name) {
+                case "getSignature":
+                  for (const account of getAccessibleAccounts()) {
+                    for (const identity of account.identities) {
+                      if (identity.key === args.identityId) {
+                        return { identityId: identity.key, signature: getIdentitySignature(identity) };
+                      }
+                    }
+                  }
+                  return { error: "Unknown or inaccessible identity ID." };
                 case "listAccounts":
                   return listAccounts();
                 case "listFolders":
