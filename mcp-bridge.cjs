@@ -1819,6 +1819,14 @@ function getThunderbirdRequestPolicy(message) {
   if (message?.method === 'tools/call') {
     const name = message.params?.name;
     const args = message.params?.arguments;
+    if (name === 'searchMessages') {
+      const raw = process.env.THUNDERBIRD_MCP_SEARCH_TIMEOUT_MS;
+      const budget = Number(raw);
+      if (/^\d+$/.test(raw) && budget > 0 && budget <= 2147483647) {
+        // Leave time for the extension to serialize its final page.
+        timeoutMs = Math.max(REQUEST_TIMEOUT, Math.min(2147483647, budget + 10000));
+      }
+    }
     if (name === 'getMessage' || name === 'getMessages' || name === 'displayMessage') {
       timeoutMs = MESSAGE_READ_TIMEOUT;
     }

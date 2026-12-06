@@ -31,7 +31,7 @@ function loadRequests({ candidates = 1, profileRoots = [], inlineAttachmentPaths
     URL,
     net,
     setTimeout,
-    process: { platform: process.platform },
+    process: { platform: process.platform, env: {} },
     inlineAttachmentPaths,
     cachedCandidateList: Array.from({ length: candidates }, (_, index) => ({
       data: { port: 21000 + index, token: 'a'.repeat(64), profileRoots: profileRoots[index] },
@@ -128,6 +128,17 @@ const mailOperations = [
 ];
 
 describe('bridge request outcomes', () => {
+  it('allows the configured message search budget plus response time', () => {
+    const { runtime } = loadRequests();
+    const policy = () => runtime.getThunderbirdRequestPolicy(toolCall('searchMessages')).timeoutMs;
+    assert.equal(policy(), 30000);
+    runtime.process.env.THUNDERBIRD_MCP_SEARCH_TIMEOUT_MS = '600000';
+    assert.equal(policy(), 610000);
+    assert.equal(runtime.getThunderbirdRequestPolicy(toolCall('listFolders')).timeoutMs, 30000);
+    runtime.process.env.THUNDERBIRD_MCP_SEARCH_TIMEOUT_MS = '-1';
+    assert.equal(policy(), 30000);
+  });
+
   it('refuses to discover connections when a host is configured without a pin', async () => {
     const { runtime, requests } = loadRequests();
     runtime.readConnectionInfo = () => assert.fail('Unexpected discovery');
