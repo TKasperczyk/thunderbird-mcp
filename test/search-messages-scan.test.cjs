@@ -120,7 +120,7 @@ function makeFolder(name, { account = "account1", count = 0, messages, children 
   return folder;
 }
 
-function makeHarness({ roots = [makeFolder("INBOX", { count: 3 })], onYield, glodaItems, glodaLimit = 20000, waitForGloda = false, allowEncrypted = false, refreshDelay = 0, exitCode = 0, offline = false } = {}) {
+function makeHarness({ searchTimeout = "", roots = [makeFolder("INBOX", { count: 3 })], onYield, glodaItems, glodaLimit = 20000, waitForGloda = false, allowEncrypted = false, refreshDelay = 0, exitCode = 0, offline = false } = {}) {
   const folders = new Map();
   function addFolder(folder) {
     folders.set(folder.URI, folder);
@@ -163,6 +163,7 @@ function makeHarness({ roots = [makeFolder("INBOX", { count: 3 })], onYield, glo
     globals: {
       isToolEnabled: name => !disabledTools.has(name),
       GlodaMsgSearcher,
+      Cc: { "@mozilla.org/process/environment;1": { getService: () => ({ get: () => searchTimeout }) } },
       Services: {
         io: { offline },
         prefs: { getBoolPref: (name, fallback) => name.endsWith(".allowEncryptedMessages") ? allowEncrypted : fallback },
@@ -931,6 +932,14 @@ describe("searchMessages rows cap address lists", () => {
 });
 
 describe("searchMessages production budget, mutations and access", () => {
+  it("completes a cooperative header scan beyond the default budget when configured", async () => {
+    const h = makeHarness({ searchTimeout: "600000", roots: [makeFolder("Archive", { count: 700 })],
+      onYield(runtime) { runtime.advance(SEARCH_BUDGET_MS); } });
+    const result = await h.search({ offset: 0, maxResults: 2 });
+    assert.equal(result.totalMatches, 700);
+    assert.ok(!result.truncated);
+  });
+
   for (const mode of ["array", "page", "count"]) {
     it(`preserves the ${mode} response contract when time-limited`, async () => {
       const h = makeHarness({ roots: [makeFolder("Archive", { count: 700 })], onYield(runtime) { runtime.advance(SEARCH_BUDGET_MS); } });
