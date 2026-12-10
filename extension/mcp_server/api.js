@@ -5304,6 +5304,65 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               return !shouldMove;
             }
 
+            // BEGIN COMPOSE EMPTY CARET BLOCK
+            // A reply opens with the caret in an empty paragraph
+            // (<p><br></p>) placed by Thunderbird. When the inserted body ends
+            // with a block (<p>...</p>), insertHTML leaves that paragraph empty
+            // after the new text, so every HTML reply ended with a blank line
+            // the user had to delete. Only a direct child of <body> that is a
+            // plain, empty P/DIV qualifies: signature and cite-prefix blocks,
+            // and blocks holding images or other non-text content, are kept.
+            function isEmptyComposeBlock(node) {
+              if (!node || node.nodeType !== 1) return false;
+              if (node.nodeName !== "P" && node.nodeName !== "DIV") return false;
+              const classList = node.classList;
+              if (classList && (classList.contains("moz-signature") || classList.contains("moz-cite-prefix"))) return false;
+              if ((node.textContent || "").trim() !== "") return false;
+              if (typeof node.querySelector === "function" &&
+                  node.querySelector("img, table, hr, input, video, audio, iframe, object, embed, svg")) return false;
+              return true;
+            }
+
+            function caretBodyChild(editorDoc) {
+              const root = editorDoc?.body;
+              const selection = typeof editorDoc?.getSelection === "function" ? editorDoc.getSelection() : null;
+              if (!root || !selection || !selection.isCollapsed || !selection.anchorNode) return null;
+              let node = selection.anchorNode;
+              while (node && node.parentNode && node.parentNode !== root) node = node.parentNode;
+              if (!node || node === root || node.parentNode !== root) return null;
+              return node;
+            }
+
+            function findEmptyCaretBlock(editorDoc) {
+              const node = caretBodyChild(editorDoc);
+              return isEmptyComposeBlock(node) ? node : null;
+            }
+
+            // Called after insertHTML with the empty block found before it.
+            // Gecko may keep that block or split it, leaving the empty half
+            // after the inserted content, so the block holding the caret and
+            // its next sibling are checked too. One empty block existed before
+            // the insert, so at most one is removed.
+            function removeEmptyCaretBlock(editorDoc, originalBlock) {
+              if (!originalBlock) return false;
+              const caretBlock = caretBodyChild(editorDoc);
+              const candidates = [originalBlock, caretBlock, caretBlock?.nextSibling];
+              const block = candidates.find(node => node && node.isConnected && isEmptyComposeBlock(node));
+              if (!block) return false;
+              const selection = typeof editorDoc?.getSelection === "function" ? editorDoc.getSelection() : null;
+              const caretInBlock = !!selection?.anchorNode &&
+                (selection.anchorNode === block || (typeof block.contains === "function" && block.contains(selection.anchorNode)));
+              const previous = block.previousSibling;
+              block.remove();
+              if (caretInBlock && previous && typeof selection.collapse === "function") {
+                try {
+                  selection.collapse(previous, previous.childNodes ? previous.childNodes.length : 0);
+                } catch {}
+              }
+              return true;
+            }
+            // END COMPOSE EMPTY CARET BLOCK
+
             function insertReplyBodyIntoComposeWindow(composeWin, body, isHtml) {
               if (!composeWin || !body) return;
               const fragment = formatBodyFragmentHtml(body, isHtml);
@@ -5315,12 +5374,17 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 // Body-ready can leave the original quote selected. insertHTML
                 // replaces active ranges, so anchor only when TB selected text.
                 moveComposeSelectionToBodyStartIfRange(composeWin);
+                const emptyCaretBlock = findEmptyCaretBlock(editorDoc);
                 editorDoc.execCommand("insertHTML", false, fragment);
+                removeEmptyCaretBlock(editorDoc, emptyCaretBlock);
               } else {
                 const editor = typeof composeWin.GetCurrentEditor === "function" ? composeWin.GetCurrentEditor() : null;
                 if (editor && typeof editor.insertHTML === "function") {
                   moveComposeSelectionToBodyStartIfRange(composeWin);
+                  const editorDocument = editor.document || null;
+                  const emptyCaretBlock = findEmptyCaretBlock(editorDocument);
                   editor.insertHTML(fragment);
+                  removeEmptyCaretBlock(editorDocument, emptyCaretBlock);
                 }
               }
 
