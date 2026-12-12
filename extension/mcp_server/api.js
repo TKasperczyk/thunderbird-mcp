@@ -3437,6 +3437,20 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
         },
       },
       {
+        name: "openDraft",
+        group: "messages", crud: "update", introducedIn: "0.12.0",
+        title: "Open Draft",
+        description: "Open a saved draft from a Drafts folder in its Thunderbird compose window, as double-clicking it does, for the user to edit, send or discard. Never sends. A compose window already open for the draft is focused. Returns displayedMessageId after confirming a compose window shows the draft. If none appears within the readback time the error says so; the window may still open, so check before retrying. Encrypted drafts are refused unless encrypted message access is enabled in the extension options.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            messageId: { type: "string", description: "The draft's message ID (from saveDraft, updateDraft or searchMessages results)" },
+            folderPath: { type: "string", description: "The Drafts folder URI path (from saveDraft, updateDraft or searchMessages results)" },
+          },
+          required: ["messageId", "folderPath"],
+        },
+      },
+      {
         name: "deleteMessages",
         group: "messages", crud: "delete",
         title: "Delete Messages",
@@ -15278,12 +15292,29 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               if (!VALID_DISPLAY_MODES.includes(mode)) {
                 return { error: `Invalid displayMode: "${mode}". Must be one of: ${VALID_DISPLAY_MODES.join(", ")}` };
               }
+              return showMessage("displayMessage", messageId, folderPath, mode);
+            }
+
+            async function openDraft(messageId, folderPath) {
+              return showMessage("openDraft", messageId, folderPath, "compose");
+            }
+
+            // displayMessage's views and openDraft's compose window share the
+            // read-access, encryption and readback checks.
+            async function showMessage(toolName, messageId, folderPath, mode) {
               try {
                 const found = await findMessage(messageId, folderPath);
                 if (found.error) return found;
                 const { msgHdr } = found;
+                if (mode === "compose") {
+                  let isDrafts = false;
+                  try { isDrafts = found.folder.getFlag(Ci.nsMsgFolderFlags.Drafts); } catch { /* Fail closed. */ }
+                  if (!isDrafts || !isLiveDraftHeader(msgHdr, found.folder)) {
+                    return { error: "openDraft opens only a live draft in a folder with the Drafts flag" };
+                  }
+                }
                 const checkAccess = () => {
-                  const error = getMessageReadAccessError("displayMessage", found.location);
+                  const error = getMessageReadAccessError(toolName, found.location);
                   if (error) throw new Error(error);
                 };
                 checkAccess();
@@ -15327,6 +15358,17 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     readDisplayed = () => getMessageWindowHeader(win);
                     break;
                   }
+                  case "compose": {
+                    // Thunderbird's own Edit Draft path: opens the draft itself, not a copy,
+                    // and focuses its compose window if one is already open.
+                    const win = Services.wm.getMostRecentWindow("mail:3pane");
+                    if (typeof win?.ComposeMessage !== "function") return { error: "No Thunderbird mail window found (required to open a draft)" };
+                    checkDisplay();
+                    await win.ComposeMessage(Ci.nsIMsgCompType.Draft, Ci.nsIMsgCompFormat.Default,
+                      msgHdr.folder, [msgHdr.folder.getUriForMsg(msgHdr)]);
+                    readDisplayed = () => isDraftOpenInCompose(msgHdr) ? msgHdr : null;
+                    break;
+                  }
                   case "3pane": {
                     const win = Services.wm.getMostRecentWindow("mail:3pane");
                     MailUtils.displayMessageInFolderTab(msgHdr);
@@ -15345,9 +15387,16 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 if (!isPrivacyOptInEnabled(PREF_ALLOW_ENCRYPTED_MESSAGES) &&
                     (safety !== "clear" || hasRecordedEncryption(shown || msgHdr))) throw new Error(ENCRYPTED_DISPLAY_ERROR);
                 if (!shown) {
+                  if (mode === "compose") {
+                    // A slow draft fetch can still open the window later; a retry would open a second one.
+                    return { error: `No compose window showed the draft within ${VIEW_READBACK_TIMEOUT_MS / 1000}s. It may still open; check before retrying` };
+                  }
                   const error = current ? `The ${mode} view shows a different message`
                     : `The ${mode} view did not show the requested message within ${VIEW_READBACK_TIMEOUT_MS / 1000}s`;
                   return { error, displayMode: mode };
+                }
+                if (mode === "compose") {
+                  return { success: true, subject: shown.mime2DecodedSubject || shown.subject || "", displayedMessageId: shown.messageId };
                 }
                 return { success: true, displayMode: mode, subject: shown.mime2DecodedSubject || shown.subject || "", displayedMessageId: shown.messageId };
               } catch (e) {
@@ -17642,6 +17691,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   return getRecentMessages(args.folderPath, args.daysBack, args.maxResults, args.offset, args.unreadOnly, args.flaggedOnly, args.includeSubfolders, args.fullRecipients);
                 case "displayMessage":
                   return displayMessage(args.messageId, args.folderPath, args.displayMode);
+                case "openDraft":
+                  return openDraft(args.messageId, args.folderPath);
                 case "deleteMessages":
                   return await deleteMessages(args.messageIds, args.folderPath);
                 case "updateMessage":

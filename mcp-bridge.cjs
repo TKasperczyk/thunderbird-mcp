@@ -1819,7 +1819,7 @@ function getThunderbirdRequestPolicy(message) {
   if (message?.method === 'tools/call') {
     const name = message.params?.name;
     const args = message.params?.arguments;
-    if (name === 'getMessage' || name === 'getMessages' || name === 'displayMessage') {
+    if (name === 'getMessage' || name === 'getMessages' || name === 'displayMessage' || name === 'openDraft') {
       timeoutMs = MESSAGE_READ_TIMEOUT;
     }
     // Match coerceToolArgs in the extension: only the exact string "true"

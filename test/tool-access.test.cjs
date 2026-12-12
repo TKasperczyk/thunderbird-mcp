@@ -94,6 +94,7 @@ const ALL_TOOLS = [
   { name: "deleteMessages", group: "messages", crud: "delete" },
   { name: "saveDraft", group: "messages", crud: "create" },
   { name: "updateDraft", group: "messages", crud: "update" },
+  { name: "openDraft", group: "messages", crud: "update" },
   { name: "dryRunCompose", group: "messages", crud: "read" },
   { name: "createFolder", group: "folders", crud: "create" },
   { name: "createVirtualFolder", group: "folders", crud: "create" },
@@ -142,6 +143,17 @@ describe("updateDraft tool access", () => {
       assert.equal(option.configuredEnabled, disabledTool === "saveDraft");
     });
   }
+});
+
+describe("openDraft tool access", () => {
+  it("hides and refuses openDraft when it is disabled", async () => {
+    const runtime = loadPrivacyRuntime({ initial: { PREF_DISABLED_TOOLS: JSON.stringify(["openDraft"]) } });
+    const { result } = await runtime.http("tools/list");
+    assert.ok(!result.tools.some(tool => tool.name === "openDraft"));
+    assert.ok(result.tools.some(tool => tool.name === "displayMessage"));
+    const call = await runtime.http("tools/call", { name: "openDraft", arguments: {} });
+    assert.match(call.error.message, /Tool is disabled/);
+  });
 });
 
 describe("Tool access: getDisabledTools", () => {

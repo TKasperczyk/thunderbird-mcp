@@ -133,7 +133,7 @@ function loadRead(options = {}) {
   // loadPreflight already loads text sanitization and inline-image helpers for
   // the integrated compose-size guard. Extend that VM without redeclaring them.
   vm.runInContext([
-    snippet("MESSAGE READ TOOLS"),
+    snippet("MESSAGE READ TOOLS"), snippet("DRAFT HELPERS"),
     source.slice(source.indexOf("async function displayMessage("), source.indexOf("function getRecentMessages(")),
   ].join("\n"), api);
   h.access = access;
@@ -571,6 +571,100 @@ describe("display and automatic draft entrypoints", () => {
       const result = await pending;
       assert.equal(result.success, true, result.error);
       assert.equal(result.displayedMessageId, h.hdr.messageId);
+    });
+  }
+
+  // openDraft: a stub of Thunderbird's ComposeMessage that opens the draft's
+  // compose window, read back the way isDraftOpenInCompose reads it.
+  function composeFixture(h, { drafts = true, open = true, stage = "compose" } = {}) {
+    const { api, hdr } = h;
+    Object.assign(api.Ci, {
+      nsMsgFolderFlags: { Drafts: 0x400 },
+      nsMsgMessageFlags: { Expunged: 0x8, IMAPDeleted: 0x200000 },
+      nsIMsgCompType: { ...api.Ci.nsIMsgCompType, Draft: 9 },
+      nsIMsgCompFormat: { Default: 0 },
+    });
+    hdr.flags = 0;
+    hdr.folder.getFlag = flag => drafts && flag === 0x400;
+    hdr.folder.getUriForMsg = () => "mailbox-message://fixture/folder#1";
+    // findMessage returns the searched folder as found.folder; the fixture's is the header's own.
+    const findMessage = api.findMessage;
+    api.findMessage = async (...args) => {
+      const found = await findMessage(...args);
+      return found.error ? found : { ...found, folder: hdr.folder };
+    };
+    const composeWindows = [];
+    const composed = [];
+    const mailWindow = {
+      async ComposeMessage(type, format, folder, uris) {
+        composed.push({ type, format, folder, uris });
+        if (!open) return;
+        // Before compose init only the window arguments carry the draft; after, compFields with a query.
+        composeWindows.push(stage === "arguments"
+          ? { closed: false, arguments: [{ type: 9, originalMsgURI: uris[0] + "?fetchCompleteMessage=true" }] }
+          : { closed: false, gMsgCompose: { compFields: { draftId: uris[0] + "?fetchCompleteMessage=true" } } });
+      },
+    };
+    api.Services.wm = {
+      getMostRecentWindow: name => name === "mail:3pane" ? mailWindow : null,
+      getEnumerator: name => name === "msgcompose" ? composeWindows : [],
+    };
+    return composed;
+  }
+
+  for (const stage of ["compose", "arguments"]) it(`openDraft opens the draft in its compose window and confirms it (${stage})`, async () => {
+    const h = loadRead();
+    const composed = composeFixture(h, { stage });
+    const result = await h.api.openDraft(h.hdr.messageId, "folder");
+    assert.equal(result.success, true, result.error);
+    assert.equal(result.displayedMessageId, h.hdr.messageId);
+    assert.equal(JSON.stringify(composed.map(c => [c.type, c.uris])), JSON.stringify([[9, ["mailbox-message://fixture/folder#1"]]]));
+  });
+
+  it("openDraft refuses a message outside a Drafts folder before reading it", async () => {
+    const h = loadRead();
+    const composed = composeFixture(h, { drafts: false });
+    const result = await h.api.openDraft(h.hdr.messageId, "folder");
+    assert.match(result.error, /only a live draft/);
+    assert.equal(composed.length, 0);
+    assertNoEffects(h);
+  });
+
+  it("openDraft checks its own tool switch, not displayMessage's", async () => {
+    const h = loadRead();
+    const composed = composeFixture(h);
+    h.access.disabled.add("openDraft");
+    assert.match((await h.api.openDraft(h.hdr.messageId, "folder")).error, /openDraft.*disabled/);
+    assert.equal(composed.length, 0);
+  });
+
+  it("openDraft refuses an expunged draft", async () => {
+    const h = loadRead();
+    const composed = composeFixture(h);
+    h.hdr.flags = h.api.Ci.nsMsgMessageFlags.Expunged;
+    const result = await h.api.openDraft(h.hdr.messageId, "folder");
+    assert.match(result.error, /only a live draft/);
+    assert.equal(composed.length, 0);
+  });
+
+  it("openDraft times out when no compose window shows the draft", async () => {
+    const h = loadRead();
+    composeFixture(h, { open: false });
+    const pending = h.api.openDraft(h.hdr.messageId, "folder");
+    await flush();
+    h.clock.now += 5000;
+    h.display.poll();
+    const result = await pending;
+    assert.match(result.error, /No compose window showed the draft within.*may still open; check before retrying/);
+  });
+
+  for (const raw of [ENCRYPTED, UNKNOWN]) {
+    it(`openDraft refuses a protected/unknown draft, ${raw.slice(14, 30)}`, async () => {
+      const h = loadRead({ raw });
+      const composed = composeFixture(h);
+      const result = await h.api.openDraft("original@example.test", "folder");
+      assert.match(result.error, /Encrypted messages cannot be displayed/);
+      assert.equal(composed.length, 0);
     });
   }
 

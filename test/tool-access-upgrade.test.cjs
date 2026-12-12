@@ -7,9 +7,8 @@ const { loadPrivacyRuntime } = require("./helpers/privacy-access.cjs");
 const reference = loadPrivacyRuntime();
 const { prefNames } = reference;
 const currentState = JSON.parse(reference.values.get(prefNames.PREF_TOOL_ACCESS_STATE));
-const CURRENT_RELEASE = "0.11.0";
+const CURRENT_RELEASE = "0.12.0";
 const introduced = Object.keys(reference.policy.introducedIn);
-const introducedInCurrentRelease = introduced.filter(name => reference.policy.introducedIn[name] === CURRENT_RELEASE);
 const required = ["getAccountAccess", "listAccounts", "listFolders"];
 
 // Searched setToolAccess tests: no shared save helper. Exercise the real
@@ -114,12 +113,13 @@ describe("production Tool Access upgrade migration", () => {
     assert.ok(listed.every(tool => Object.keys(tool).sort().join(",") === "description,inputSchema,name"));
   });
 
-  it("blocks every 0.11.0 tool on the first list and calls after a customized 0.10.0 profile upgrade", async () => {
-    assert.deepEqual(introducedInCurrentRelease.sort(), ["getUnsubscribeInfo", "repairFolder", "searchByThread", "updateDraft"]);
+  it("blocks every tool newer than 0.10.0 on the first list and calls after a customized 0.10.0 profile upgrade", async () => {
+    const newerThan010 = introduced.filter(name => reference.policy.compareReleases(reference.policy.introducedIn[name], "0.10.0") > 0);
+    assert.deepEqual(newerThan010.sort(), ["getUnsubscribeInfo", "openDraft", "repairFolder", "searchByThread", "updateDraft"]);
     const previous = loadPrivacyRuntime({
       legacy: true,
       schemaTransform: source => source.replace("return definitions;",
-        `return definitions.filter(tool => !${JSON.stringify(introducedInCurrentRelease)}.includes(tool.name));`),
+        `return definitions.filter(tool => !${JSON.stringify(newerThan010)}.includes(tool.name));`),
     });
     assert.equal((await saveSelection(previous, ["deleteMessages"])).success, true);
     const previousState = JSON.parse(previous.values.get(prefNames.PREF_TOOL_ACCESS_STATE));
@@ -130,7 +130,7 @@ describe("production Tool Access upgrade migration", () => {
     const upgrade = loadPrivacyRuntime({ legacy: true, values: previous.values });
     const firstList = (await upgrade.http("tools/list")).result.tools.map(tool => tool.name);
     assert.deepEqual(firstList.sort(), Array.from(previous.tools, tool => tool.name).filter(name => name !== "deleteMessages").sort());
-    for (const name of introducedInCurrentRelease) {
+    for (const name of newerThan010) {
       const firstCall = await upgrade.http("tools/call", { name, arguments: {} });
       assert.match(firstCall.error.message, /Tool is disabled/);
     }
@@ -151,6 +151,18 @@ describe("production Tool Access upgrade migration", () => {
     const upgrade = loadPrivacyRuntime({ values: previous.values });
     const options = await upgrade.options.getToolAccessConfig();
     assert.deepEqual(Array.from(options.disabledTools).sort(), ["deleteMessages", "updateDraft"]);
+  });
+
+  it("adds a denial for openDraft when a customized profile considered release 0.11.0", async () => {
+    const previous = loadPrivacyRuntime({
+      schemaTransform: source => source.replace("return definitions;",
+        'return definitions.filter(tool => tool.name !== "openDraft");'),
+    });
+    await saveSelection(previous, ["deleteMessages"]);
+    assert.ok(!JSON.parse(previous.values.get(prefNames.PREF_TOOL_ACCESS_STATE)).consideredTools.includes("openDraft"));
+    const upgrade = loadPrivacyRuntime({ values: previous.values });
+    const options = await upgrade.options.getToolAccessConfig();
+    assert.deepEqual(Array.from(options.disabledTools).sort(), ["deleteMessages", "openDraft"]);
   });
 
   for (const raw of [undefined, "", "[]"]) {
