@@ -58,6 +58,7 @@ The bridge starts when executed directly or loaded by a desktop client's Node bo
 | `refreshFolder` | Refresh an individual IMAP, built-in Exchange (EWS/Graph), Owl, Local Folders, POP, or RSS folder. Reports before/after counts and completion status. Local folders work offline. |
 | `repairFolder` | Rebuild the summary index for an individual Local Folders, POP, or RSS folder from its stored messages. Requires update access in Tool Access. |
 | `displayMessage` | Open a message in the `3pane` (default), `tab`, or `window` view. `displayedMessageId` confirms the view selected the requested header. The body can still be loading or show a rendering error. |
+| `openDraft` | Open a saved draft in its compose window for the user to edit, send or discard, as double-clicking it does. Never sends. `displayedMessageId` confirms a compose window shows the draft. Off after an upgrade from a profile with customized tool access, until enabled in the options. |
 | `updateMessage` | Mark read/unread, flag/unflag, add/remove tags, move or copy between folders, or trash -- supports bulk via `messageIds`. `copyTo` preserves the source and can add a Gmail label. |
 | `deleteMessages` | Delete messages and report matching message tabs and windows closed before deletion. Drafts are moved to Trash when available. |
 | `createFolder` | Create new subfolders to organize your mail |
