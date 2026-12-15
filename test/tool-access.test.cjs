@@ -83,6 +83,7 @@ const ALL_TOOLS = [
   { name: "searchByThread", group: "messages", crud: "read" },
   { name: "getUnsubscribeInfo", group: "messages", crud: "read" },
   { name: "searchAttachments", group: "messages", crud: "read" },
+  { name: "inboxInventory", group: "messages", crud: "read" },
   { name: "getRecentMessages", group: "messages", crud: "read" },
   { name: "displayMessage", group: "messages", crud: "read" },
   { name: "refreshFolder", group: "messages", crud: "read" },
