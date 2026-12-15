@@ -14355,7 +14355,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             async function saveDraftInternal({
               to, subject, body, cc, bcc, isHtml, from, attachments, inReplyTo, references,
               replaceMessageId, replaceFolderPath, includeSignature, sendAt, keepHtmlBody, headers, inlineImages,
-            }, { deadline, storedDraft, toolName = "saveDraft" }) {
+            }, { deadline, storedDraft, toolName = "saveDraft", deliveryFormat }) {
               try {
                 const customHeaders = resolveCustomHeaders(headers);
                 validateInlineImageMode(inlineImages, isHtml);
@@ -14406,6 +14406,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 composeFields.cc = cc || "";
                 composeFields.bcc = bcc || "";
                 composeFields.subject = subject || "";
+                if (deliveryFormat !== undefined) composeFields.deliveryFormat = deliveryFormat;
 
                 // Direct draft saves have no originalMsgURI to derive threading.
                 if (inReplyTo !== undefined) {
@@ -14568,17 +14569,28 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             const UPDATE_DRAFT_INLINE_ERROR = "The draft has inline images that updateDraft cannot preserve. Edit it in Thunderbird.";
             const DRAFT_RECIPIENT_HEADERS = ["to", "cc", "bcc"];
 
+            // The compose window stamps the delivery format it resolved on every
+            // save (mail.default_send_format when the draft had none), so any
+            // known format is ordinary: updateDraft keeps it instead of refusing.
+            function readDraftDeliveryFormat(values) {
+              const formats = new Set(Object.values(Ci.nsIMsgCompSendFormat ?? {}));
+              for (const value of values ?? []) {
+                const state = /(?:^|;)\s*deliveryformat\s*=\s*(\d+)\s*(?:;|$)/i.exec(value)?.[1];
+                if (state !== undefined && formats.has(Number(state))) return Number(state);
+              }
+              return undefined;
+            }
+
             function hasUnsupportedDraftInfo(value) {
-              const unsetFormat = Ci.nsIMsgCompSendFormat?.Unset;
               return value.split(";").some((part, index) => {
                 const token = part.trim().toLowerCase();
                 if (!token || (index === 0 && token === "internal/draft")) return false;
                 const setting = /^([a-z][a-z0-9-]*)\s*=\s*(.*)$/.exec(token);
                 if (!setting) return true;
                 const [, key, state] = setting;
-                if (!state || state === "0") return false;
-                // Thunderbird writes its Unset enum as a nonzero number.
-                return key !== "deliveryformat" || unsetFormat === undefined || state !== String(unsetFormat);
+                if (!state) return false;
+                if (key === "deliveryformat") return readDraftDeliveryFormat([token]) === undefined;
+                return state !== "0";
               });
             }
 
@@ -14828,7 +14840,10 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   replaceMessageId: messageId, replaceFolderPath: folderPath, includeSignature: false, headers: customHeaders,
                   // Keep preformatted HTML and the signature already in it.
                   keepHtmlBody: body == null && oldBody.isHtml && useHtml,
-                }, { deadline, storedDraft: draft, toolName: UPDATE_DRAFT_TOOL });
+                }, {
+                  deadline, storedDraft: draft, toolName: UPDATE_DRAFT_TOOL,
+                  deliveryFormat: readDraftDeliveryFormat(headers["x-mozilla-draft-info"]),
+                });
                 // The predecessor can be gone now. Recheck the folder and
                 // tool permissions before disclosing any stored metadata.
                 checkAccess();

@@ -23,7 +23,7 @@ const PLAIN_DRAFT = { replaceMessageId: undefined, replaceFolderPath: undefined 
 const Ci = {
   nsIPrefBranch: prefTypes,
   nsIMsgCompType: { New: 0, Draft: 9 },
-  nsIMsgCompSendFormat: { Unset: 4 },
+  nsIMsgCompSendFormat: { Auto: 0, PlainText: 1, HTML: 2, Both: 3, Unset: 4 },
   nsIMsgComposeParams: Symbol("nsIMsgComposeParams"),
   nsIMsgCompDeliverMode: { Now: 0, SaveAsDraft: 4 },
   nsMsgMessageFlags: { Expunged: 8, IMAPDeleted: 0x200000 },
@@ -905,7 +905,7 @@ describe("updateDraft", () => {
     ["disposition receipt", ["Disposition-Notification-To: receipts@example.test"], /disposition-notification-to/i],
     ["return receipt", ["Return-Receipt-To: receipts@example.test"], /return-receipt-to/i],
     ["draft settings", [`${DRAFT_INFO}0; receipt=1; vcard=1; DSN=1; attachreminder=1`], /X-Mozilla-Draft-Info/i],
-    ["delivery format override", [`${DRAFT_INFO}2`], /X-Mozilla-Draft-Info/i],
+    ["unknown delivery format", [`${DRAFT_INFO}9`], /X-Mozilla-Draft-Info/i],
     ["unknown active setting", [`${DRAFT_INFO}0; new-flag=1`], /X-Mozilla-Draft-Info/i],
   ]) {
     it(`refuses to drop ${name}`, async () => {
@@ -951,6 +951,16 @@ describe("updateDraft", () => {
     const h = loadDraftTools({ raw: makeRawDraft(undefined, undefined, [`${DRAFT_INFO}${Ci.nsIMsgCompSendFormat.Unset}; attachreminder=0`]) });
     assert.equal((await h.update({ subject: "Change" })).replaceVerified, true);
   });
+
+  // The compose window stamps the format it resolved: mail.default_send_format
+  // when the draft had none, so any known format is an ordinary saved draft.
+  for (const [name, format] of Object.entries(Ci.nsIMsgCompSendFormat)) {
+    it(`keeps the ${name} delivery format of the stored draft`, async () => {
+      const h = loadDraftTools({ raw: makeRawDraft(undefined, undefined, [`${DRAFT_INFO}${format}; attachmentreminder=0`]) });
+      assert.equal((await h.update({ subject: "Change" })).replaceVerified, true);
+      assert.equal(h.calls.sends[0][3].deliveryFormat, format);
+    });
+  }
 
   it("refuses an implicit From alias rewrite and permits an explicit identity change", async () => {
     const raw = makeRawDraft().replace("Sender <sender@example.test>", "Sender <alias@example.test>");
