@@ -193,7 +193,7 @@ function makeHarness({ roots = [makeFolder("INBOX", { count: 3 })], onYield, glo
       },
       isAccountAllowed: key => allowedAccounts.has(key),
       getAllowedAccountIds: () => allowedAccounts.size ? Array.from(allowedAccounts) : ["__denied__"],
-      buildTools: () => ["searchMessages", "searchByThread", "getUnsubscribeInfo"].map(name => ({ name, group: "messages" })),
+      buildTools: () => ["searchMessages", "searchByThread", "getUnsubscribeInfo", "inboxInventory"].map(name => ({ name, group: "messages" })),
     },
   });
   for (const folder of folders.values()) {
@@ -221,6 +221,7 @@ function makeHarness({ roots = [makeFolder("INBOX", { count: 3 })], onYield, glo
     snippet("// BEGIN MESSAGE SEARCH", "// END MESSAGE SEARCH"),
     snippet("// BEGIN MESSAGE HEADER READ TOOLS", "// END MESSAGE HEADER READ TOOLS"),
     snippet("// BEGIN UNSUBSCRIBE HEADER PARSER", "// END UNSUBSCRIBE INFO TOOL"),
+    snippet("// BEGIN INBOX INVENTORY TOOL", "// END INBOX INVENTORY TOOL"),
     snippet("// BEGIN MAILBOX ADDRESS PATTERNS", "// END MAILBOX ADDRESS PATTERNS"),
     snippet("// BEGIN MCP TEXT SANITIZATION", "// END MCP TEXT SANITIZATION"),
     snippet("// BEGIN TOOL DISPATCH", "// END TOOL DISPATCH"),
@@ -1933,5 +1934,141 @@ describe("getUnsubscribeInfo stored outer headers", () => {
     assert.deepEqual(Array.from(result.https, item => item.uri), [TARGET]);
     assert.deepEqual(Array.from(result.rejected, item => item.reason), ["insecure-scheme", "not-a-public-dns-name"]);
     assert.equal(result.oneClick, false);
+  });
+});
+
+describe("inboxInventory sender counts", () => {
+  const DAY_MS = 86400000;
+  const at = milliseconds => milliseconds * 1000;
+  const mail = (author, extra = {}) => ({ author, date: at(DAY_MS), ...extra });
+
+  async function inventory(h, args = {}) {
+    const pending = h.runtime.callTool("inboxInventory", args);
+    await h.clock.flush();
+    return JSON.parse(JSON.stringify(await pending));
+  }
+
+  it("groups by sender domain with counts, unread totals and date range, reading no subject or preview", async () => {
+    const folder = makeFolder("Archive", { messages: [
+      mail("Ann <ann@example.org>", { date: at(3 * DAY_MS) }),
+      mail("Bob <BOB@Example.ORG>", { date: at(DAY_MS), isRead: true }),
+      mail("news@example.net", { date: 0 }),
+      mail("undisclosed sender"),
+      mail("gone@example.org", { flags: EXPUNGED }),
+    ] });
+    const result = await inventory(makeHarness({ roots: [folder] }), { folderPath: folder.URI });
+    assert.deepEqual(result, {
+      groupBy: "domain",
+      groups: [
+        { sender: "example.org", count: 2, unread: 1, oldestDate: new Date(DAY_MS).toISOString(), newestDate: new Date(3 * DAY_MS).toISOString() },
+        { sender: "example.net", count: 1, unread: 1, oldestDate: null, newestDate: null },
+        { sender: null, count: 1, unread: 1, oldestDate: new Date(DAY_MS).toISOString(), newestDate: new Date(DAY_MS).toISOString() },
+      ],
+      totalGroups: 3, totalMessages: 4, foldersScanned: 1, truncated: false,
+    });
+    assert.equal(folder.stats.contentReads, 0);
+    assert.equal(folder.stats.propertyReads, 0);
+  });
+
+  it("groups by parsed address and reports groups beyond maxGroups without claiming lost counts", async () => {
+    const folder = makeFolder("Archive", { messages: [
+      mail("rare@example.org"),
+      // The decoded display name contains address syntax that is not the sender.
+      mail("=?UTF-8?Q?fake=40example=2Enet=2C_Ann?= <ann@example.org>"),
+      mail('"Doe, Ann" <Ann@example.org>'),
+    ] });
+    const result = await inventory(makeHarness({ roots: [folder] }), { folderPath: folder.URI, groupBy: "address", maxGroups: 1 });
+    assert.deepEqual(result.groups.map(row => [row.sender, row.count]), [["ann@example.org", 2]]);
+    assert.equal(result.totalGroups, 2);
+    assert.equal(result.totalMessages, 3);
+    assert.equal(result.truncated, false);
+  });
+
+  it("defaults to accessible Inboxes and adds subfolders only on request", async () => {
+    function makeAccount(account, sender) {
+      const nested = makeFolder("INBOX/Lists", { account, messages: [mail(`list@${sender}`)] });
+      const inbox = makeFolder("INBOX", { account, messages: [mail(`ann@${sender}`)], children: [nested] });
+      const sent = makeFolder("Sent", { account, messages: [mail("me@example.com")] });
+      const root = makeFolder("Root", { account, isServer: true, children: [inbox, sent] });
+      root.getFolderWithFlags = flag => flag === FOLDER_FLAGS.Inbox ? inbox : null;
+      return root;
+    }
+    const h = makeHarness({ roots: [makeAccount("account1", "example.org"), makeAccount("account2", "example.net")] });
+    h.allowedAccounts.delete("account2");
+    const inboxes = await inventory(h);
+    assert.deepEqual(inboxes.groups.map(row => [row.sender, row.count]), [["example.org", 1]]);
+    const nested = await inventory(h, { includeSubfolders: true });
+    assert.deepEqual(nested.groups.map(row => [row.sender, row.count]), [["example.org", 2]]);
+    assert.equal(nested.foldersScanned, 2);
+    assert.match((await inventory(h, { folderPath: h.roots[1].URI, includeSubfolders: true })).error, /not accessible/);
+  });
+
+  it("skips folders that store no messages and refuses them as the only target", async () => {
+    const virtual = Object.assign(makeFolder("Saved", { count: 2 }), { flags: FOLDER_FLAGS.Virtual });
+    const container = Object.assign(makeFolder("Container", { count: 2 }), { flags: FOLDER_FLAGS.ImapNoselect });
+    const archive = makeFolder("Archive", { messages: [mail("ann@example.org")] });
+    const root = makeFolder("Root", { isServer: true, children: [virtual, container, archive] });
+    const h = makeHarness({ roots: [root] });
+    const result = await inventory(h, { folderPath: root.URI, includeSubfolders: true });
+    assert.equal(result.totalMessages, 1);
+    assert.equal(result.foldersScanned, 1);
+    assert.equal(result.truncated, false);
+    for (const folder of [root, virtual, container]) {
+      assert.match((await inventory(h, { folderPath: folder.URI })).error, /stores no messages itself/);
+    }
+  });
+
+  it("limits counts to daysBack", async () => {
+    const folder = makeFolder("Archive", { messages: [
+      mail("old@example.org", { date: at(10 * DAY_MS) }), mail("new@example.org", { date: at(19 * DAY_MS) }),
+    ] });
+    const h = makeHarness({ roots: [folder] });
+    h.advance(20 * DAY_MS);
+    const result = await inventory(h, { folderPath: folder.URI, groupBy: "address", daysBack: 2 });
+    assert.deepEqual(result.groups.map(row => row.sender), ["new@example.org"]);
+  });
+
+  it("yields during large scans and marks counts cut off by the time budget", async () => {
+    const folder = makeFolder("Archive", { count: 3 * VALIDATION_CHUNK_SIZE + 1 });
+    const complete = makeHarness({ roots: [folder] });
+    const result = await inventory(complete, { folderPath: folder.URI });
+    assert.equal(result.totalMessages, 3 * VALIDATION_CHUNK_SIZE + 1);
+    assert.equal(result.truncated, false);
+    assert.equal(complete.yields, 3);
+
+    const slow = makeHarness({ roots: [folder], onYield: h => h.advance(SEARCH_BUDGET_MS) });
+    const partial = await inventory(slow, { folderPath: folder.URI });
+    assert.equal(partial.totalMessages, VALIDATION_CHUNK_SIZE);
+    assert.equal(partial.truncated, true);
+    assert.match(partial.message, /20-second time budget/);
+    assert.doesNotMatch(partial.message, /could not be read/);
+  });
+
+  it("drops an account revoked during a yield and honors a tool disabled meanwhile", async () => {
+    const roots = ["account1", "account2"].map((account, index) => {
+      const inbox = makeFolder("INBOX", { account, messages: [mail(`ann@${account}.example`), mail(`bob@${account}.example`)].slice(index) });
+      inbox.getFolderWithFlags = () => inbox;
+      return inbox;
+    });
+    const revoked = await inventory(makeHarness({ roots, onYield: h => h.allowedAccounts.delete("account1") }));
+    assert.deepEqual(revoked.groups.map(row => row.sender), ["account2.example"]);
+    assert.equal(revoked.totalMessages, 1);
+    assert.equal(revoked.foldersScanned, 1);
+    assert.equal(revoked.truncated, true);
+    assert.match(revoked.message, /became unavailable/);
+
+    const disabled = await inventory(makeHarness({ roots, onYield: h => h.disabledTools.add("inboxInventory") }));
+    assert.deepEqual(disabled, { error: "Tool 'inboxInventory' is disabled in extension options" });
+  });
+
+  it("reports an unreadable folder without losing the others", async () => {
+    const broken = makeFolder("Broken", { count: 2 });
+    broken.hooks.snapshot = () => { throw new Error("summary file is missing"); };
+    const archive = makeFolder("Archive", { messages: [mail("ann@example.org")] });
+    const root = makeFolder("Root", { isServer: true, children: [broken, archive] });
+    const result = await inventory(makeHarness({ roots: [root] }), { folderPath: root.URI, includeSubfolders: true });
+    assert.deepEqual(result.groups.map(row => [row.sender, row.count]), [["example.org", 1]]);
+    assert.equal(result.truncated, true);
+    assert.match(result.message, /could not be read/);
   });
 });

@@ -18,7 +18,7 @@ Give your AI assistant full access to Thunderbird -- search mail, compose messag
 
 ## Why?
 
-Thunderbird has no official API for AI tools. Your AI assistant can't read your email, can't help you draft replies, can't organize your inbox. This extension fixes that -- it exposes 53 tools over MCP so any compatible AI (Claude, GPT, local models) can work with your mail the way you'd expect.
+Thunderbird has no official API for AI tools. Your AI assistant can't read your email, can't help you draft replies, can't organize your inbox. This extension fixes that -- it exposes 54 tools over MCP so any compatible AI (Claude, GPT, local models) can work with your mail the way you'd expect.
 
 Compose sends and event/task creation require review by default because **Block `skipReview`** starts enabled. The separate, default-off **Allow attendee-free events to skip review** option lets you automate attendee-free event creation while keeping the block enabled. The block also refuses `saveDraft` with `sendAt` for scheduled delivery through Send Later; plain drafts remain available. Re-enabling the block does not cancel already scheduled drafts. While enabled, meetings with attendees other than the calendar user are read-only through MCP, and adding attendees is blocked because calendar servers can email invitations, updates, or cancellations without review. Automatic Forward/Reply filter actions have a separate opt-in, disabled by default.
 
@@ -54,6 +54,7 @@ The bridge starts when executed directly or loaded by a desktop client's Node bo
 | `searchByThread` | Read headers for one Thunderbird thread in the specified folder, newest first. The anchor message is included even when the page is capped. |
 | `getUnsubscribeInfo` | Read sender-advertised HTTPS and mailto unsubscribe targets from stored outer headers. `oneClick` indicates the sender advertised RFC 8058 one-click unsubscribe. DKIM is unverified. |
 | `searchAttachments` | Find messages by attachment filename substring and/or Content-Type prefix. Searches complete local messages up to 16 MiB of raw MIME within structure and work limits, never decrypts, and reports omissions. Returns `messages` with shared headers, `folderPath`, and matching attachment names, declared types, decoded sizes and dispositions. |
+| `inboxInventory` | Count stored messages per sender domain or address, largest group first, with unread totals and date range. Returns no messages. Defaults to the Inbox of each accessible account. |
 | `getRecentMessages` | Get recent messages with date, unread, and tag filtering. Supports pagination. Results include `threadId` and `preview`; recipient lists are capped like `searchMessages` rows unless `fullRecipients: true`. |
 | `refreshFolder` | Refresh an individual IMAP, built-in Exchange (EWS/Graph), Owl, Local Folders, POP, or RSS folder. Reports before/after counts and completion status. Local folders work offline. |
 | `repairFolder` | Rebuild the summary index for an individual Local Folders, POP, or RSS folder from its stored messages. Requires update access in Tool Access. |
@@ -69,6 +70,8 @@ The bridge starts when executed directly or loaded by a desktop client's Node bo
 | `moveFolder` | Move a folder to a new parent within the same account |
 | `emptyTrash` | Permanently delete all messages in Trash (including subfolders) |
 | `emptyJunk` | Permanently delete all messages in Junk/Spam (including subfolders) |
+
+`inboxInventory` answers "who fills this folder?" in one call: folder counts have no breakdown, and `searchMessages` can only count a sender you already know. `groupBy` is `domain` (default) or `address`; `includeSubfolders` (default false), `daysBack`, and `maxGroups` (default 50, capped at 200) set the scope. Each group has `sender` (`null` when no usable address was found), `count`, `unread`, `oldestDate`, and `newestDate`. `totalGroups`, `totalMessages`, and `foldersScanned` cover the whole scan, including groups beyond `maxGroups`. Every stored copy counts; messages are not deduplicated across folders. The scan reads Thunderbird's local index without refreshing folders and never reads subjects, previews, or bodies. It shares the cooperative 20-second search budget, and skips saved searches and containers. `truncated: true` with a `message` means the counts may be too low. Accounts whose access is revoked during the scan are left out.
 
 `getMessage` and `getMessages` read messages up to 50 MiB, retrieving IMAP messages online when no complete offline copy is available. Other providers need readable local message content. Each request has a 120-second budget, shared by all items in a batch; synchronous Thunderbird operations can delay timeout handling. Raw-source batches have a 50 MiB aggregate source limit; structured batches have a 50 MiB output limit. Results explicitly identify messages that timed out, exceeded the remaining output budget, or were not attempted. Unreadable or oversized messages return an error rather than partial content.
 

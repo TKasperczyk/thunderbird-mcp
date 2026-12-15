@@ -3283,3 +3283,18 @@ describe('Validation: searchAttachments', () => {
     assert.match(errors[0], /Unknown parameter: regex/);
   });
 });
+
+describe('Validation: inboxInventory', () => {
+  it('accepts no arguments and the documented options', () => {
+    assert.deepStrictEqual(validateProductionToolArgs('inboxInventory', {}), []);
+    assert.deepStrictEqual(validateProductionToolArgs('inboxInventory', {
+      folderPath: 'imap://u@h/INBOX', includeSubfolders: true, groupBy: 'address', daysBack: 30, maxGroups: 200,
+    }), []);
+  });
+
+  it('rejects unknown groupings and fractional numbers', () => {
+    for (const args of [{ groupBy: 'subject' }, { daysBack: 1.5 }, { maxGroups: 2.5 }]) {
+      assert.equal(validateProductionToolArgs('inboxInventory', args).length, 1, JSON.stringify(args));
+    }
+  });
+});
