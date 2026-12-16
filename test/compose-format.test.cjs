@@ -153,6 +153,7 @@ function loadComposeFormat(composeHtml, options = {}) {
       if (afterInsert) return afterInsert(win);
       return warning ? { success: true, warning } : { success: true };
     },
+    waitForQuotedImages: async () => 0,
     saveComposeWindowAsDraft() {
       calls.draftSaves++;
       return Promise.resolve({ success: true });

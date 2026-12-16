@@ -5848,6 +5848,43 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               });
             }
 
+            /**
+             * Waits until Thunderbird has converted the quoted images.
+             *
+             * The quote references the original message's images by message-part
+             * URL. Thunderbird swaps them to data: URLs from an image "error"
+             * handler that runs after NotifyComposeBodyReady, and only data:
+             * images are embedded on save. Saving earlier leaves imap:/mailbox:
+             * links that recipients cannot open.
+             *
+             * Returns the number of quoted images that are still links when the
+             * wait times out. Thunderbird marks images with "loading-internal"
+             * both while loading and after a failure, so that class cannot end
+             * the wait early.
+             */
+            function waitForQuotedImages(composeWin) {
+              const QUOTED_IMAGES_TIMEOUT_MS = 10000;
+              const doc = composeWin.getBrowser?.()?.contentDocument;
+              const linked = () => Array.from(doc?.images || []).filter(img =>
+                /^(?!data:|https?:|cid:|file:)[^?]+\?(?:.*&)?part=/i.test(img.src) &&
+                img.getAttribute("moz-do-not-send") !== "true");
+              if (!linked().length) return Promise.resolve(0);
+
+              return new Promise((resolve) => {
+                const timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+                const observer = new composeWin.MutationObserver(() => { if (!linked().length) done(); });
+                const done = () => {
+                  timer.cancel();
+                  observer.disconnect();
+                  resolve(linked().length);
+                };
+                observer.observe(doc.documentElement, {
+                  subtree: true, childList: true, attributes: true, attributeFilter: ["src"],
+                });
+                timer.initWithCallback({ notify: done }, QUOTED_IMAGES_TIMEOUT_MS, Ci.nsITimer.TYPE_ONE_SHOT);
+              });
+            }
+
             // END COMPOSE WINDOW DRAFT HELPER
 
             // BEGIN COMPOSE WINDOW OPEN HELPER
@@ -15024,9 +15061,14 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 	                      bcc,
 	                      fileDescs,
                           {
-                            afterInsert: saveAsDraft ? (composeWin) => {
+                            afterInsert: saveAsDraft ? async (composeWin) => {
                               try { checkOriginalAccess(); } catch (error) { return { error: error.message }; }
-                              return saveComposeWindowAsDraft(composeWin, checkOriginalAccess);
+                              const linkedImages = await waitForQuotedImages(composeWin);
+                              const result = await saveComposeWindowAsDraft(composeWin, checkOriginalAccess);
+                              if (result.success && linkedImages) {
+                                result.warning = `${linkedImages} quoted image${linkedImages === 1 ? "" : "s"} could not be embedded in the draft. Open the draft in Thunderbird and check the quote before sending.`;
+                              }
+                              return result;
                             } : undefined,
                             checkAccess: saveAsDraft ? checkOriginalAccess : undefined,
                             customHeaders, bodyFragment,

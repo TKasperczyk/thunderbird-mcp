@@ -102,6 +102,7 @@ function loadReply(options = {}) {
           UnregisterStateListener(value) { assert.equal(value, listener); win.unregistered = true; },
         },
         DisplaySaveFolderDlg() { calls.dialogs++; },
+        ...options.composeDocument?.window,
         completeSave(status = 0) {
           listener.ComposeProcessDone(status);
           // Thunderbird's native listener closes the window after a late success
@@ -110,6 +111,7 @@ function loadReply(options = {}) {
         },
         SaveAsDraft() {
           calls.saves++;
+          options.composeDocument?.onSave();
           assert.equal(win.gCloseWindowAfterSave, true);
           win.DisplaySaveFolderDlg();
           assert.equal(calls.dialogs, 0, "native draft dialog should be suppressed per window");
@@ -161,6 +163,125 @@ function loadReply(options = {}) {
   });
   return { reply, calls, identity, access };
 }
+
+const PART_URL = "imap://user@example.test:993/fetch%3EUID%3E/INBOX%3E7?header=quotebody&part=1.2&type=image/png&filename=a.png";
+
+function makeImage(src, { doNotSend = null, loading = false } = {}) {
+  return {
+    src,
+    loading,
+    getAttribute: name => name === "moz-do-not-send" ? doNotSend : null,
+    classList: { contains(name) { return name === "loading-internal" && this.owner.loading; } },
+  };
+}
+
+// Minimal compose document whose MutationObserver fires when a test changes an image.
+function makeComposeDocument(images) {
+  for (const image of images) image.classList.owner = image;
+  const state = { observers: new Set(), observed: 0, savedSources: null };
+  const document = { images, documentElement: {} };
+  state.window = {
+    getBrowser: () => ({ contentDocument: document }),
+    MutationObserver: class {
+      constructor(callback) { this.callback = callback; }
+      observe(target) { assert.equal(target, document.documentElement); state.observers.add(this); state.observed++; }
+      disconnect() { state.observers.delete(this); }
+    },
+  };
+  state.change = (image, values) => {
+    Object.assign(image, values);
+    for (const observer of [...state.observers]) observer.callback();
+  };
+  state.onSave = () => { state.savedSources = images.map(image => image.src); };
+  return state;
+}
+
+const settleMicrotasks = () => new Promise(resolve => setImmediate(resolve));
+
+describe("replyToMessage saveAsDraft quoted images", () => {
+  it("saves only after Thunderbird has converted every quoted image", async () => {
+    const images = [makeImage(PART_URL), makeImage(PART_URL.replace("part=1.2", "part=1.3"))];
+    const composeDocument = makeComposeDocument(images);
+    const { reply, calls } = loadReply({ composeDocument });
+    const pending = reply();
+    await settleMicrotasks();
+    assert.equal(calls.saves, 0);
+    composeDocument.change(images[0], { src: "data:image/png;base64,AA==" });
+    await settleMicrotasks();
+    assert.equal(calls.saves, 0, "one quoted image is still a message URL");
+    composeDocument.change(images[1], { src: "data:image/png;base64,AQ==" });
+    const result = await pending;
+    assert.equal(result.success, true);
+    assert.equal(result.warning, undefined);
+    assert.equal(calls.saves, 1);
+    assert.deepEqual(composeDocument.savedSources, ["data:image/png;base64,AA==", "data:image/png;base64,AQ=="]);
+    assert.equal(composeDocument.observers.size, 0);
+    assert.ok(calls.timers.every(timer => timer.cancelled));
+  });
+
+  it("does not wait for images that Thunderbird will not convert", async () => {
+    const composeDocument = makeComposeDocument([
+      makeImage("data:image/png;base64,AA=="), makeImage("https://example.test/a.png?part=1.2"),
+      makeImage("cid:logo@example.test"), makeImage(""), makeImage(PART_URL, { doNotSend: "true" }),
+    ]);
+    const { reply, calls } = loadReply({ composeDocument });
+    const result = await reply();
+    assert.equal(result.success, true);
+    assert.equal(result.warning, undefined);
+    assert.equal(calls.saves, 1);
+    assert.equal(composeDocument.observed, 0);
+  });
+
+  it("keeps waiting while Thunderbird marks a quoted image as loading", async () => {
+    const image = makeImage(PART_URL, { loading: true });
+    const composeDocument = makeComposeDocument([image]);
+    const { reply, calls } = loadReply({ composeDocument });
+    const pending = reply();
+    await settleMicrotasks();
+    assert.equal(calls.saves, 0);
+    composeDocument.change(image, { src: "data:image/png;base64,AA==" });
+    const result = await pending;
+    assert.equal(result.success, true);
+    assert.equal(result.warning, undefined);
+    assert.deepEqual(composeDocument.savedSources, ["data:image/png;base64,AA=="]);
+  });
+
+  it("uses a singular warning for one quoted image", async () => {
+    const { reply, calls } = loadReply({ composeDocument: makeComposeDocument([makeImage(PART_URL)]) });
+    const pending = reply();
+    await settleMicrotasks();
+    calls.timers.at(-1).callback.notify();
+    const result = await pending;
+    assert.match(result.warning, /^1 quoted image could/);
+    assert.doesNotMatch(result.warning, /imap:/);
+  });
+
+  it("saves with a warning when the conversion does not finish in time", async () => {
+    const composeDocument = makeComposeDocument([makeImage(PART_URL), makeImage(PART_URL)]);
+    const { reply, calls } = loadReply({ composeDocument });
+    const pending = reply();
+    await settleMicrotasks();
+    assert.equal(calls.saves, 0);
+    calls.timers.at(-1).callback.notify();
+    const result = await pending;
+    assert.equal(result.success, true);
+    assert.equal(calls.saves, 1);
+    assert.match(result.warning, /2 quoted images/);
+    assert.equal(composeDocument.observers.size, 0);
+  });
+
+  it("does not save when access is revoked while waiting", async () => {
+    const image = makeImage(PART_URL);
+    const composeDocument = makeComposeDocument([image]);
+    const { reply, calls, access } = loadReply({ composeDocument });
+    const pending = reply();
+    await settleMicrotasks();
+    access.original = false;
+    composeDocument.change(image, { src: "data:image/png;base64,AA==" });
+    assert.match((await pending).error, /access denied/);
+    assert.equal(calls.saves, 0);
+  });
+});
 
 describe("replyToMessage saveAsDraft", () => {
   it("observes a direct reply send with the same counter used by draft no-send assertions", async () => {
