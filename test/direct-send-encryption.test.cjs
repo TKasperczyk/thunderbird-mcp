@@ -147,6 +147,7 @@ function loadEncryptionTools(options = {}) {
       calls.reviews++;
       return args[10]?.afterInsert?.({}) ?? { success: true };
     },
+    waitForQuotedImages: async () => 0,
     async saveComposeWindowAsDraft() {
       calls.draftSaves++;
       return { success: true };
