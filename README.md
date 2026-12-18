@@ -448,6 +448,16 @@ Add `saveAttachments: true` to save loose attachments too. This requires a files
 
 ---
 
+### Optional PDF export
+
+`exportMessagePdf` uses the same save root and Thunderbird read permissions as `saveMessage`. Create a Python venv, install `scripts/pdf-requirements.txt`, and set `THUNDERBIRD_MCP_PDF_PYTHON` to its absolute Python executable. These dependencies are not needed for any other tool. No web server or public download URL is created.
+
+Pass `messageId`, `folderPath`, and `destDir`. The response contains `pdfPath` on the **bridge machine**, not the client's filesystem.
+
+- `headers: "default"` shows subject, sender, recipients (To/Cc), date, readable body, and attachment names/sizes. HTML-only mail is converted to text without loading external resources.
+- `headers: "full"` additionally prints the message headers, including repeated Received headers. DKIM/ARC signature and body hash values are omitted; delivery/authentication results are copied, not independently verified. Full headers may contain private addresses and routing details.
+- `embedAttachments: false` (default) produces a list only. `true` includes the files as native PDF attachments in either header mode; no base64 text or appended preview pages. Open the attachments panel in a compatible desktop reader or use `pdfdetach -list`. Embedded files are untrusted. No original EML is embedded; use `saveMessage` when you need the original message.
+
 ### Outgoing attachments
 
 Pass a JSON array in `attachments` for `sendMail`, `dryRunCompose`, `saveDraft`, `replyToMessage`, and `forwardMessage`, or in `addAttachments` for `updateDraft`. The stdio bridge reads local paths and sends inline base64 to Thunderbird. It allows **18 MiB raw per path part**. The **32 MiB serialized JSON request cap** leaves about **24 MiB raw combined** before body and JSON overhead. The direct HTTP path limit is 50 MiB per file, and inline base64 is limited to 25 MiB encoded per part. Both transports share a limit of 20 caller-supplied parts and 50 MiB decoded across all attachments and inline images in one operation.

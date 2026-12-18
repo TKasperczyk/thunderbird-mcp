@@ -75,6 +75,37 @@ it('advertises saveMessage only with a save root and getMessage in the extension
   assert.deepEqual(await handleMessage(list, on, async () => disabled), disabled);
 });
 
+it('gates PDF discovery and refuses extra arguments before reading mail', async (t) => {
+  const { root, args } = fixture(t);
+  const list = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  const original = { result: { tools: [{ name: 'getMessage' }] } };
+  const config = readBridgeConfig({ [SAVE_ROOT]: root, THUNDERBIRD_MCP_PDF_PYTHON: process.execPath });
+  const response = await handleMessage(list, config, async () => original);
+  assert.equal(response.result.tools.at(-1).name, 'exportMessagePdf');
+  const disabled = { result: { tools: [] } };
+  assert.deepEqual(await handleMessage(list, config, async () => disabled), disabled);
+  for (const extra of [{ overwrite: true }, { headers: 'raw' }, { embedAttachments: 'true' }]) {
+    const request = JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call',
+      params: { name: 'exportMessagePdf', arguments: { ...args, ...extra } } });
+    const result = await handleMessage(request, config, () => assert.fail('Unexpected forwarding'));
+    assert.match(result.error.message, /Invalid PDF options|Unexpected PDF argument/);
+  }
+});
+
+it('exports a PDF through the optional interpreter without writing an EML', {
+  skip: !process.env.TEST_PDF_PYTHON,
+}, async (t) => {
+  const { root, args } = fixture(t);
+  const request = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+    params: { name: 'exportMessagePdf', arguments: args } });
+  const config = readBridgeConfig({ [SAVE_ROOT]: root, THUNDERBIRD_MCP_PDF_PYTHON: process.env.TEST_PDF_PYTHON });
+  const response = await handleMessage(request, config, messageReader());
+  assert.ifError(response.error);
+  const { pdfPath } = JSON.parse(response.result.content[0].text);
+  assert.equal(fs.readFileSync(pdfPath).subarray(0, 5).toString(), '%PDF-');
+  assert.deepEqual(fs.readdirSync(args.destDir), [`${SUBJECT}.pdf`]);
+});
+
 it('refuses dispatch without a save root, including the legacy toggle', async (t) => {
   const { args, destDir } = fixture(t);
   const warnings = [];
