@@ -113,7 +113,9 @@ function readBridgeConfig(env = process.env, warn = console.error) {
   if (!saveRoot && env[LEGACY_SAVE_ENV]) {
     warn(`${LEGACY_SAVE_ENV} has no effect; set ${SAVE_ROOT_ENV} to enable saveMessage.`);
   }
-  return { ...connection, inlineOnly, saveRoot };
+  const pdfPython = env.THUNDERBIRD_MCP_PDF_PYTHON?.trim();
+  if (pdfPython && !path.isAbsolute(pdfPython)) throw new Error('PDF Python must be an absolute path');
+  return { ...connection, inlineOnly, saveRoot, pdfPython };
 }
 
 let cachedConnectionInfo = null;
@@ -1320,7 +1322,39 @@ function inlineOnlySchema(field, schema) {
   return { ...schema, description, items: inline };
 }
 
-function postprocessToolList(response, { inlineOnly, saveRoot }) {
+const PDF_TOOL = {
+  name: 'exportMessagePdf',
+  description: 'Save a text PDF on the bridge machine. Attachments are listed but not embedded unless requested.',
+  inputSchema: {
+    type: 'object', additionalProperties: false,
+    properties: {
+      ...Object.fromEntries(SAVE_MESSAGE_TOOL.inputSchema.required.map(key => [key, SAVE_MESSAGE_TOOL.inputSchema.properties[key]])),
+      headers: { type: 'string', enum: ['default', 'full'], description: 'Full adds all headers with DKIM/ARC signature values omitted.' },
+      embedAttachments: { type: 'boolean', description: 'Include original files inside the PDF (default false). Treat them as untrusted.' },
+    },
+    required: SAVE_MESSAGE_TOOL.inputSchema.required,
+  },
+};
+
+function renderPdf(python, source, headers, embed) {
+  const bytes = Buffer.from(source, 'latin1');
+  if (bytes.length > MAX_TOTAL_ATTACHMENT_BYTES) throw new Error('Message exceeds PDF input limit');
+  const packageDir = path.dirname(fs.realpathSync(path.join(__dirname, 'package.json')));
+  const args = ['-I', path.join(packageDir, 'scripts', 'message_pdf.py'), headers];
+  if (embed) args.push('--embed');
+  return new Promise((resolve, reject) => {
+    const child = require('node:child_process').execFile(python, args, {
+      encoding: 'buffer', maxBuffer: MAX_TOTAL_ATTACHMENT_BYTES, timeout: 30000, windowsHide: true,
+    }, (error, stdout) => {
+      if (error || stdout.subarray(0, 5).toString() !== '%PDF-') reject(new Error('PDF rendering failed'));
+      else resolve(stdout);
+    });
+    child.stdin.on('error', () => reject(new Error('PDF renderer input failed')));
+    child.stdin.end(bytes);
+  });
+}
+
+function postprocessToolList(response, { inlineOnly, saveRoot, pdfPython }) {
   const tools = response?.result?.tools;
   if (!Array.isArray(tools)) return response;
   const advertiseSave = saveRoot && tools.some(tool => tool?.name === 'getMessage') &&
@@ -1341,6 +1375,7 @@ function postprocessToolList(response, { inlineOnly, saveRoot }) {
     return updated ? { ...tool, inputSchema: { ...tool.inputSchema, properties: updated } } : tool;
   }) : [...tools];
   if (advertiseSave) listed.push(SAVE_MESSAGE_TOOL);
+  if (advertiseSave && pdfPython && !tools.some(tool => tool?.name === PDF_TOOL.name)) listed.push(PDF_TOOL);
   return { ...response, result: { ...response.result, tools: listed } };
 }
 
@@ -1538,7 +1573,12 @@ function publishSaveFile(staged, destDir, name, { fsImpl, pathImpl, policy, used
   }
 }
 
-async function saveMessageToDisk({ args = {}, fetchMessage, saveRoot, ...options }) {
+async function saveMessageToDisk({ args = {}, fetchMessage, saveRoot, pdf, ...options }) {
+  if (pdf) {
+    if (!pdf.python) throw new Error('PDF export is disabled');
+    if (!['default', 'full'].includes(pdf.headers) || typeof pdf.embed !== 'boolean') throw new Error('Invalid PDF options');
+    if (Object.keys(args).some(key => !Object.hasOwn(PDF_TOOL.inputSchema.properties, key))) throw new Error('Unexpected PDF argument');
+  }
   if (!saveRoot) throw new Error(`saveMessage is disabled. Set ${SAVE_ROOT_ENV} to enable it.`);
   const { messageId, folderPath, destDir: requestedDir } = args;
   for (const [field, value] of Object.entries({ messageId, folderPath })) {
@@ -1551,9 +1591,9 @@ async function saveMessageToDisk({ args = {}, fetchMessage, saveRoot, ...options
   const lexicalPolicy = { windows: pathImpl.sep === '\\' };
   const root = readSaveRoot({ [SAVE_ROOT_ENV]: saveRoot }, pathImpl);
   const destination = checkSaveDestination(requestedDir, root, pathImpl, lexicalPolicy);
-  const writeEml = args.saveEml !== false;
+  const writeEml = !pdf && args.saveEml !== false;
   const writeAttachments = args.saveAttachments === true;
-  if (!writeEml && !writeAttachments) throw new Error('Enable saveEml or saveAttachments to save the message');
+  if (!pdf && !writeEml && !writeAttachments) throw new Error('Enable saveEml or saveAttachments to save the message');
 
   const context = createAttachmentContext({ ...options, maxAttachmentBytes: MAX_TOTAL_ATTACHMENT_BYTES });
   const { fsImpl } = context;
@@ -1594,6 +1634,11 @@ async function saveMessageToDisk({ args = {}, fetchMessage, saveRoot, ...options
   }
 
   try {
+    if (pdf) {
+      const bytes = await renderPdf(pdf.python, source.rawSource, pdf.headers, pdf.embed);
+      const name = sanitizeSaveFilename(source.subject || messageId, 'message');
+      return { pdfPath: writeOutput(`${name}.pdf`, bytes, true), size: bytes.length };
+    }
     if (writeEml) {
       let filename = sanitizeSaveFilename(
         [args.emlFilename, source.subject, messageId].find(value => typeof value === 'string' && value.trim()),
@@ -1785,10 +1830,14 @@ async function handleMessage(line, config = {}, forward = forwardToThunderbird) 
       return { jsonrpc: '2.0', id: message.id, result: { prompts: [] } };
   }
 
-  if (message.method === 'tools/call' && message.params?.name === SAVE_MESSAGE_TOOL.name) {
+  if (message.method === 'tools/call' && [SAVE_MESSAGE_TOOL.name, PDF_TOOL.name].includes(message.params?.name)) {
     try {
+      const args = message.params.arguments ?? {};
       const saved = await saveMessageToDisk({
-        args: message.params.arguments ?? {},
+        args,
+        pdf: message.params.name === PDF_TOOL.name ? {
+          python: config.pdfPython, headers: args.headers ?? 'default', embed: args.embedAttachments ?? false,
+        } : null,
         saveRoot: config.saveRoot,
         fetchMessage: request => forward(request, config),
         profileRoots: () => cachedCandidateList.map(candidate => candidate.data.profileRoots).flat().filter(Boolean),
