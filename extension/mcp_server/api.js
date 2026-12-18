@@ -14581,17 +14581,28 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               return undefined;
             }
 
-            function hasUnsupportedDraftInfo(value) {
-              return value.split(";").some((part, index) => {
+            // The first setting updateDraft cannot preserve, named in its
+            // refusal (with the formats this Thunderbird knows, for a
+            // deliveryformat), or undefined when every setting is ordinary.
+            function findUnsupportedDraftInfo(value) {
+              for (const [index, part] of value.split(";").entries()) {
                 const token = part.trim().toLowerCase();
-                if (!token || (index === 0 && token === "internal/draft")) return false;
+                if (!token || (index === 0 && token === "internal/draft")) continue;
+                const shown = token.slice(0, 80);
                 const setting = /^([a-z][a-z0-9-]*)\s*=\s*(.*)$/.exec(token);
-                if (!setting) return true;
+                if (!setting) return shown;
                 const [, key, state] = setting;
-                if (!state) return false;
-                if (key === "deliveryformat") return readDraftDeliveryFormat([token]) === undefined;
-                return state !== "0";
-              });
+                if (!state) continue;
+                if (key === "deliveryformat") {
+                  if (readDraftDeliveryFormat([token]) === undefined) {
+                    const known = Object.values(Ci.nsIMsgCompSendFormat ?? {});
+                    return `${shown}; known formats: ${known.join(", ") || "none"}`;
+                  }
+                } else if (state !== "0") {
+                  return shown;
+                }
+              }
+              return undefined;
             }
 
             // Match attachments by their position in this exact tree. Walk the
@@ -14745,10 +14756,12 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
                 const unsupportedHeader = ["reply-to", "disposition-notification-to", "return-receipt-to"]
                   .find(name => Object.hasOwn(headers, name));
-                const unpreservable = unsupportedHeader ||
-                  (headers["x-mozilla-draft-info"]?.some(hasUnsupportedDraftInfo) && "X-Mozilla-Draft-Info");
-                if (unpreservable) {
-                  return { error: `The draft has ${unpreservable} settings that updateDraft cannot preserve. Edit it in Thunderbird.` };
+                if (unsupportedHeader) {
+                  return { error: `The draft has ${unsupportedHeader} settings that updateDraft cannot preserve. Edit it in Thunderbird.` };
+                }
+                const draftInfo = headers["x-mozilla-draft-info"]?.map(findUnsupportedDraftInfo).find(Boolean);
+                if (draftInfo) {
+                  return { error: `The draft has X-Mozilla-Draft-Info settings (${draftInfo}) that updateDraft cannot preserve. Edit it in Thunderbird.` };
                 }
 
                 let customHeaders;
