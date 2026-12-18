@@ -14572,8 +14572,17 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             // The compose window stamps the delivery format it resolved on every
             // save (mail.default_send_format when the draft had none), so any
             // known format is ordinary: updateDraft keeps it instead of refusing.
+            // Named lookup only: in the experiment context Ci yields no own keys
+            // (see resolveXpcomConstant), so Object.values(Ci.nsIMsgCompSendFormat)
+            // was empty and every stored format, Unset included, was refused.
+            const SEND_FORMAT_NAMES = ["Auto", "PlainText", "HTML", "Both", "Unset"];
+            function knownDeliveryFormats() {
+              const formats = Ci.nsIMsgCompSendFormat;
+              return SEND_FORMAT_NAMES.map(name => formats?.[name]).filter(value => typeof value === "number");
+            }
+
             function readDraftDeliveryFormat(values) {
-              const formats = new Set(Object.values(Ci.nsIMsgCompSendFormat ?? {}));
+              const formats = new Set(knownDeliveryFormats());
               for (const value of values ?? []) {
                 const state = /(?:^|;)\s*deliveryformat\s*=\s*(\d+)\s*(?:;|$)/i.exec(value)?.[1];
                 if (state !== undefined && formats.has(Number(state))) return Number(state);
@@ -14595,8 +14604,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 if (!state) continue;
                 if (key === "deliveryformat") {
                   if (readDraftDeliveryFormat([token]) === undefined) {
-                    const known = Object.values(Ci.nsIMsgCompSendFormat ?? {});
-                    return `${shown}; known formats: ${known.join(", ") || "none"}`;
+                    return `${shown}; known formats: ${knownDeliveryFormats().join(", ") || "none"}`;
                   }
                 } else if (state !== "0") {
                   return shown;

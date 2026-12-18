@@ -20,10 +20,14 @@ const NSMSGKEY_NONE = 0xffffffff;
 const SEND_AT = "2027-02-01T12:00:00Z";
 const OTHER_DRAFTS_URI = "imap://other@example.test/Drafts";
 const PLAIN_DRAFT = { replaceMessageId: undefined, replaceFolderPath: undefined };
+const SEND_FORMATS = { Auto: 0, PlainText: 1, HTML: 2, Both: 3, Unset: 4 };
+// Like Ci in the experiment context: named access works, enumeration yields nothing.
+const namedOnly = constants => Object.defineProperties({}, Object.fromEntries(
+  Object.entries(constants).map(([name, value]) => [name, { value, enumerable: false }])));
 const Ci = {
   nsIPrefBranch: prefTypes,
   nsIMsgCompType: { New: 0, Draft: 9 },
-  nsIMsgCompSendFormat: { Auto: 0, PlainText: 1, HTML: 2, Both: 3, Unset: 4 },
+  nsIMsgCompSendFormat: namedOnly(SEND_FORMATS),
   nsIMsgComposeParams: Symbol("nsIMsgComposeParams"),
   nsIMsgCompDeliverMode: { Now: 0, SaveAsDraft: 4 },
   nsMsgMessageFlags: { Expunged: 8, IMAPDeleted: 0x200000 },
@@ -969,7 +973,7 @@ describe("updateDraft", () => {
 
   // The compose window stamps the format it resolved: mail.default_send_format
   // when the draft had none, so any known format is an ordinary saved draft.
-  for (const [name, format] of Object.entries(Ci.nsIMsgCompSendFormat)) {
+  for (const [name, format] of Object.entries(SEND_FORMATS)) {
     it(`keeps the ${name} delivery format of the stored draft`, async () => {
       const h = loadDraftTools({ raw: makeRawDraft(undefined, undefined, [`${DRAFT_INFO}${format}; attachmentreminder=0`]) });
       assert.equal((await h.update({ subject: "Change" })).replaceVerified, true);
