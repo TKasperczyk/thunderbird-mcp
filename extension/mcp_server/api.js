@@ -14355,7 +14355,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             async function saveDraftInternal({
               to, subject, body, cc, bcc, isHtml, from, attachments, inReplyTo, references,
               replaceMessageId, replaceFolderPath, includeSignature, sendAt, keepHtmlBody, headers, inlineImages,
-            }, { deadline, storedDraft, toolName = "saveDraft" }) {
+            }, { deadline, storedDraft, toolName = "saveDraft", deliveryFormat }) {
               try {
                 const customHeaders = resolveCustomHeaders(headers);
                 validateInlineImageMode(inlineImages, isHtml);
@@ -14406,6 +14406,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 composeFields.cc = cc || "";
                 composeFields.bcc = bcc || "";
                 composeFields.subject = subject || "";
+                if (deliveryFormat !== undefined) composeFields.deliveryFormat = deliveryFormat;
 
                 // Direct draft saves have no originalMsgURI to derive threading.
                 if (inReplyTo !== undefined) {
@@ -14568,18 +14569,48 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             const UPDATE_DRAFT_INLINE_ERROR = "The draft has inline images that updateDraft cannot preserve. Edit it in Thunderbird.";
             const DRAFT_RECIPIENT_HEADERS = ["to", "cc", "bcc"];
 
-            function hasUnsupportedDraftInfo(value) {
-              const unsetFormat = Ci.nsIMsgCompSendFormat?.Unset;
-              return value.split(";").some((part, index) => {
+            // The compose window stamps the delivery format it resolved on every
+            // save (mail.default_send_format when the draft had none), so any
+            // known format is ordinary: updateDraft keeps it instead of refusing.
+            // Named lookup only: in the experiment context Ci yields no own keys
+            // (see resolveXpcomConstant), so Object.values(Ci.nsIMsgCompSendFormat)
+            // was empty and every stored format, Unset included, was refused.
+            const SEND_FORMAT_NAMES = ["Auto", "PlainText", "HTML", "Both", "Unset"];
+            function knownDeliveryFormats() {
+              const formats = Ci.nsIMsgCompSendFormat;
+              return SEND_FORMAT_NAMES.map(name => formats?.[name]).filter(value => typeof value === "number");
+            }
+
+            function readDraftDeliveryFormat(values) {
+              const formats = new Set(knownDeliveryFormats());
+              for (const value of values ?? []) {
+                const state = /(?:^|;)\s*deliveryformat\s*=\s*(\d+)\s*(?:;|$)/i.exec(value)?.[1];
+                if (state !== undefined && formats.has(Number(state))) return Number(state);
+              }
+              return undefined;
+            }
+
+            // The first setting updateDraft cannot preserve, named in its
+            // refusal (with the formats this Thunderbird knows, for a
+            // deliveryformat), or undefined when every setting is ordinary.
+            function findUnsupportedDraftInfo(value) {
+              for (const [index, part] of value.split(";").entries()) {
                 const token = part.trim().toLowerCase();
-                if (!token || (index === 0 && token === "internal/draft")) return false;
+                if (!token || (index === 0 && token === "internal/draft")) continue;
+                const shown = token.slice(0, 80);
                 const setting = /^([a-z][a-z0-9-]*)\s*=\s*(.*)$/.exec(token);
-                if (!setting) return true;
+                if (!setting) return shown;
                 const [, key, state] = setting;
-                if (!state || state === "0") return false;
-                // Thunderbird writes its Unset enum as a nonzero number.
-                return key !== "deliveryformat" || unsetFormat === undefined || state !== String(unsetFormat);
-              });
+                if (!state) continue;
+                if (key === "deliveryformat") {
+                  if (readDraftDeliveryFormat([token]) === undefined) {
+                    return `${shown}; known formats: ${knownDeliveryFormats().join(", ") || "none"}`;
+                  }
+                } else if (state !== "0") {
+                  return shown;
+                }
+              }
+              return undefined;
             }
 
             // Match attachments by their position in this exact tree. Walk the
@@ -14733,10 +14764,12 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
                 const unsupportedHeader = ["reply-to", "disposition-notification-to", "return-receipt-to"]
                   .find(name => Object.hasOwn(headers, name));
-                const unpreservable = unsupportedHeader ||
-                  (headers["x-mozilla-draft-info"]?.some(hasUnsupportedDraftInfo) && "X-Mozilla-Draft-Info");
-                if (unpreservable) {
-                  return { error: `The draft has ${unpreservable} settings that updateDraft cannot preserve. Edit it in Thunderbird.` };
+                if (unsupportedHeader) {
+                  return { error: `The draft has ${unsupportedHeader} settings that updateDraft cannot preserve. Edit it in Thunderbird.` };
+                }
+                const draftInfo = headers["x-mozilla-draft-info"]?.map(findUnsupportedDraftInfo).find(Boolean);
+                if (draftInfo) {
+                  return { error: `The draft has X-Mozilla-Draft-Info settings (${draftInfo}) that updateDraft cannot preserve. Edit it in Thunderbird.` };
                 }
 
                 let customHeaders;
@@ -14828,7 +14861,10 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   replaceMessageId: messageId, replaceFolderPath: folderPath, includeSignature: false, headers: customHeaders,
                   // Keep preformatted HTML and the signature already in it.
                   keepHtmlBody: body == null && oldBody.isHtml && useHtml,
-                }, { deadline, storedDraft: draft, toolName: UPDATE_DRAFT_TOOL });
+                }, {
+                  deadline, storedDraft: draft, toolName: UPDATE_DRAFT_TOOL,
+                  deliveryFormat: readDraftDeliveryFormat(headers["x-mozilla-draft-info"]),
+                });
                 // The predecessor can be gone now. Recheck the folder and
                 // tool permissions before disclosing any stored metadata.
                 checkAccess();

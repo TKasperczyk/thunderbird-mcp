@@ -20,10 +20,14 @@ const NSMSGKEY_NONE = 0xffffffff;
 const SEND_AT = "2027-02-01T12:00:00Z";
 const OTHER_DRAFTS_URI = "imap://other@example.test/Drafts";
 const PLAIN_DRAFT = { replaceMessageId: undefined, replaceFolderPath: undefined };
+const SEND_FORMATS = { Auto: 0, PlainText: 1, HTML: 2, Both: 3, Unset: 4 };
+// Like Ci in the experiment context: named access works, enumeration yields nothing.
+const namedOnly = constants => Object.defineProperties({}, Object.fromEntries(
+  Object.entries(constants).map(([name, value]) => [name, { value, enumerable: false }])));
 const Ci = {
   nsIPrefBranch: prefTypes,
   nsIMsgCompType: { New: 0, Draft: 9 },
-  nsIMsgCompSendFormat: { Unset: 4 },
+  nsIMsgCompSendFormat: namedOnly(SEND_FORMATS),
   nsIMsgComposeParams: Symbol("nsIMsgComposeParams"),
   nsIMsgCompDeliverMode: { Now: 0, SaveAsDraft: 4 },
   nsMsgMessageFlags: { Expunged: 8, IMAPDeleted: 0x200000 },
@@ -904,9 +908,11 @@ describe("updateDraft", () => {
     ["Reply-To", ["Reply-To: reply@example.test"], /reply-to/i],
     ["disposition receipt", ["Disposition-Notification-To: receipts@example.test"], /disposition-notification-to/i],
     ["return receipt", ["Return-Receipt-To: receipts@example.test"], /return-receipt-to/i],
-    ["draft settings", [`${DRAFT_INFO}0; receipt=1; vcard=1; DSN=1; attachreminder=1`], /X-Mozilla-Draft-Info/i],
-    ["delivery format override", [`${DRAFT_INFO}2`], /X-Mozilla-Draft-Info/i],
-    ["unknown active setting", [`${DRAFT_INFO}0; new-flag=1`], /X-Mozilla-Draft-Info/i],
+    ["draft settings", [`${DRAFT_INFO}0; receipt=1; vcard=1; DSN=1; attachreminder=1`],
+      /X-Mozilla-Draft-Info settings \(receipt=1\)/i],
+    ["unknown delivery format", [`${DRAFT_INFO}9`],
+      /X-Mozilla-Draft-Info settings \(deliveryformat=9; known formats: 0, 1, 2, 3, 4\)/i],
+    ["unknown active setting", [`${DRAFT_INFO}0; new-flag=1`], /X-Mozilla-Draft-Info settings \(new-flag=1\)/i],
   ]) {
     it(`refuses to drop ${name}`, async () => {
       const h = loadDraftTools({ raw: makeRawDraft(undefined, undefined, headers) });
@@ -951,6 +957,29 @@ describe("updateDraft", () => {
     const h = loadDraftTools({ raw: makeRawDraft(undefined, undefined, [`${DRAFT_INFO}${Ci.nsIMsgCompSendFormat.Unset}; attachreminder=0`]) });
     assert.equal((await h.update({ subject: "Change" })).replaceVerified, true);
   });
+
+  // saveDraft without a compose window leaves the format Unset, and Thunderbird
+  // folds the header it writes onto a second line.
+  it("allows the folded draft settings that saveDraft itself writes", async () => {
+    const header = "X-Mozilla-Draft-Info: internal/draft; vcard=0; receipt=0; DSN=0; uuencode=0;\r\n" +
+      ` attachmentreminder=0; deliveryformat=${Ci.nsIMsgCompSendFormat.Unset}`;
+    for (const raw of [makeRawDraft(undefined, undefined, [header]),
+      makeRawDraft(undefined, undefined, [header]).replaceAll(CRLF, "\n")]) {
+      const h = loadDraftTools({ raw });
+      const result = await h.update({ subject: "Change" });
+      assert.equal(result.replaceVerified, true, result.error);
+    }
+  });
+
+  // The compose window stamps the format it resolved: mail.default_send_format
+  // when the draft had none, so any known format is an ordinary saved draft.
+  for (const [name, format] of Object.entries(SEND_FORMATS)) {
+    it(`keeps the ${name} delivery format of the stored draft`, async () => {
+      const h = loadDraftTools({ raw: makeRawDraft(undefined, undefined, [`${DRAFT_INFO}${format}; attachmentreminder=0`]) });
+      assert.equal((await h.update({ subject: "Change" })).replaceVerified, true);
+      assert.equal(h.calls.sends[0][3].deliveryFormat, format);
+    });
+  }
 
   it("refuses an implicit From alias rewrite and permits an explicit identity change", async () => {
     const raw = makeRawDraft().replace("Sender <sender@example.test>", "Sender <alias@example.test>");
