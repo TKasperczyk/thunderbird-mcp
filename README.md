@@ -98,6 +98,12 @@ Header lookups first use the folder's Message-ID index. Misses share one coopera
 
 `searchByThread(messageId, folderPath, maxResults)` finds an anchor by Message-ID and reads its folder-local thread. It returns `threadId`, `anchorId`, `thread`, `total`, `scanned`, and `truncated`. The default limit is 100 headers, capped at 500. `notScanned: true` identifies an incomplete lookup or read. An unthreaded anchor returns its own header with `threadId: null` and `anchored: true`. Subject handling follows `getMessageHeaders`.
 
+Use `searchByThread` with `acrossFolders: true` to connect sent and
+received messages by their indexed Message-ID and shared References.
+The scan uses allowed local headers, deduplicates by ID and keeps the
+anchor. Missing or stripped references can split a conversation even
+when the scan completes. The default remains a folder-local thread.
+
 `getUnsubscribeInfo(messageId, folderPath)` checks the first 16 KiB of the stored local copy for `List-Unsubscribe` and `List-Unsubscribe-Post`. It returns sender-controlled `https` and `mailto` targets, `rejected` entries, and any warnings. It never follows links, sends email, or downloads a message. The `oneClick` flag requires an HTTPS target and one matching post header. The tool does not verify DKIM or the safety of a destination. Recorded-encrypted messages are withheld before the local copy is opened unless encrypted-message access is enabled.
 
 A saved search is a live view in Thunderbird's folder pane. Its message counts populate after it is first opened. MCP message tools read folder storage, not saved-search results; use `searchMessages` on the source folders for retrieval. Saved searches cannot be move/copy destinations or parents for `createFolder`/`moveFolder`.

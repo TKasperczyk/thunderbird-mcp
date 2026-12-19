@@ -2923,6 +2923,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
           properties: {
             messageId: { type: "string", minLength: 1, description: "Any message in the thread you want to fetch; surrounding angle brackets are optional" },
             folderPath: { type: "string", minLength: 1, description: "Folder URI containing the message" },
+            acrossFolders: { type: "boolean", description: "Search allowed folders for the anchor and messages sharing its RFC Message-ID or References. Uses local headers only. Missing references can split conversations. Returns folderPath per row." },
             maxResults: { type: "integer", minimum: 1, maximum: MAX_THREAD_RESULTS, description: `Cap on returned headers (default ${DEFAULT_THREAD_RESULTS}, max ${MAX_THREAD_RESULTS})` },
           },
           required: ["messageId", "folderPath"],
@@ -13628,7 +13629,76 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               return { thread };
             }
 
-            async function searchByThread(messageId, folderPath, maxResults) {
+            function conversationIds(hdr) {
+              const ids = [normalizeHeaderMessageId(hdr.messageId)];
+              if (typeof hdr.numReferences === "number") {
+                for (let i = 0; i < hdr.numReferences; i++) ids.push(normalizeHeaderMessageId(hdr.getStringReference(i)));
+              } else {
+                const refs = hdr.getStringProperty("references") || "";
+                for (const match of refs.matchAll(/<([^<>]+)>/g)) ids.push(match[1]);
+              }
+              return ids.filter(Boolean);
+            }
+
+            async function searchConversation(anchor, scan, maxResults) {
+              function anchorIds() {
+                const found = readLocatedMessage(anchor);
+                if (found.error) throw new Error(found.error);
+                return new Set(conversationIds(found.msgHdr));
+              }
+              const ids = anchorIds();
+              const members = new Map([[normalizeHeaderMessageId(anchor.id), anchor]]);
+              const visited = new Set();
+              let scanned = 0;
+              async function scanFolder(folder) {
+                if (searchTimeExpired(scan) || visited.has(folder.URI)) return;
+                visited.add(folder.URI);
+                if (!isFolderAccessible(folder)) { scan.truncated = true; return; }
+                if (!folder.isServer && !(folder.flags & (Ci.nsMsgFolderFlags.Virtual | Ci.nsMsgFolderFlags.ImapNoselect))) {
+                  const outcome = await scanFolderCooperatively(folder, scan, (hdr, key) => {
+                    const id = normalizeHeaderMessageId(hdr.messageId);
+                    if (!id || members.has(id) || !conversationIds(hdr).some(ref => ids.has(ref))) return;
+                    members.set(id, { id: hdr.messageId, folderPath: folder.URI, key, date: hdr.date || 0 });
+                  });
+                  scanned += outcome.scanned;
+                  if (!outcome.complete) scan.truncated = true;
+                }
+                if (folder.hasSubFolders) {
+                  for (const child of Array.from(folder.subFolders)) {
+                    if (searchTimeExpired(scan)) break;
+                    await scanFolder(child);
+                  }
+                }
+              }
+              for (const account of getAccessibleAccounts()) {
+                try { await scanFolder(account.incomingServer.rootFolder); }
+                catch { scan.truncated = true; }
+              }
+              const denied = getMessageReadAccessError("searchByThread", anchor);
+              if (denied) return { error: denied };
+              const current = readLocatedMessage(anchor);
+              if (current.error) return current;
+              const cap = Math.max(1, Math.min(MAX_THREAD_RESULTS, Math.floor(maxResults || DEFAULT_THREAD_RESULTS)));
+              const allowed = new Map();
+              const rows = [...members.values()].filter(row => {
+                if (!allowed.has(row.folderPath)) allowed.set(row.folderPath, !getAccessibleFolder(row.folderPath).error);
+                if (!allowed.get(row.folderPath)) scan.truncated = true;
+                return allowed.get(row.folderPath);
+              });
+              const date = row => row === anchor ? current.msgHdr.date : row.date;
+              const page = rows.sort((a, b) => date(b) - date(a)).slice(0, cap);
+              if (!page.includes(anchor)) page[page.length - 1] = anchor;
+              const thread = [];
+              for (const row of page) {
+                const found = readLocatedMessage(row);
+                if (found.error) { scan.truncated = true; continue; }
+                thread.push({ ...msgHdrToHeaderObject(found.msgHdr), folderPath: row.folderPath, messageId: row.id });
+              }
+              return { anchorId: anchor.id, thread, total: rows.length, scanned, acrossFolders: true,
+                truncated: scan.truncated || rows.length > cap, ...(scan.truncated && { notScanned: true }) };
+            }
+
+            async function searchByThread(messageId, folderPath, maxResults, acrossFolders) {
               try {
                 const scan = { deadline: Date.now() + SEARCH_TIME_BUDGET_MS, truncated: false };
                 const accessError = getMessageReadAccessError("searchByThread");
@@ -13637,6 +13707,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 if (located.error) return located;
                 const [anchor] = located.locations;
                 if (!anchor) return { error: `Message not found: ${messageId}` };
+                if (acrossFolders) return await searchConversation(anchor, scan, maxResults);
                 const snapshot = snapshotThread(anchor, scan);
                 if (snapshot.error) return snapshot;
                 const { folder, threadId, date, keys } = snapshot;
@@ -17593,7 +17664,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 case "batchGetMessageHeaders":
                   return await batchGetMessageHeaders(args.messageIds, args.folderPath);
                 case "searchByThread":
-                  return await searchByThread(args.messageId, args.folderPath, args.maxResults);
+                  return await searchByThread(args.messageId, args.folderPath, args.maxResults, args.acrossFolders);
                 case "getUnsubscribeInfo":
                   return await getUnsubscribeInfo(args.messageId, args.folderPath);
                 case "searchAttachments":
