@@ -111,7 +111,7 @@ describe("production Tool Access upgrade migration", () => {
     }
     assert.equal(runtime.calls.length, 0, "denials run before validation or handlers");
     assert.ok(required.every(name => listed.some(tool => tool.name === name)));
-    assert.ok(listed.every(tool => Object.keys(tool).sort().join(",") === "description,inputSchema,name"));
+    assert.ok(listed.every(tool => Object.keys(tool).every(key => ["name", "description", "inputSchema", "outputSchema", "annotations"].includes(key))));
   });
 
   it("blocks every 0.11.0 tool on the first list and calls after a customized 0.10.0 profile upgrade", async () => {
