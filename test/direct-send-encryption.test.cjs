@@ -71,7 +71,7 @@ function loadEncryptionTools(options = {}) {
       nsIMsgCompDeliverMode: { Now: 0, SaveAsDraft: 4 },
       nsITimer: { TYPE_ONE_SHOT: 0 },
     },
-    Services: { prefs },
+    Services: { prefs, uuid: { generateUUID: require('node:crypto').randomUUID } },
     Components: { isSuccessCode: status => status === 0 },
     ChromeUtils: {
       generateQI: () => () => {},

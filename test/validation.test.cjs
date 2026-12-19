@@ -1895,6 +1895,7 @@ function makeOutboundMailRuntime(options = {}) {
     MailServices: { headerParser: composeHeaderParser, accounts: { accounts: [{ key: 'account', identities: [{ key: 'sender' }, { key: 'id1' }] }] } },
     Services: {
       prefs: makeDirectSendPrefs(),
+      uuid: { generateUUID: require('node:crypto').randomUUID },
       appinfo: { OS: options.os || 'Linux' },
       dirsvc: { get(key) {
         state.dirCalls++;
@@ -1970,6 +1971,38 @@ function makeOutboundMailRuntime(options = {}) {
   runtime._tempAttachFiles.add('/prior-call.txt');
   return { runtime, state };
 }
+
+it('returns the matching review window ID for identical messages opened out of order', () => {
+  const { runtime } = makeOutboundMailRuntime();
+  const windows = [];
+  runtime.getAccessibleAccounts = () => runtime.MailServices.accounts.accounts;
+  runtime.Services.wm = { getEnumerator: () => windows };
+  const pending = new Set();
+  runtime.Cc['@mozilla.org/timer;1'].createInstance = () => ({
+    initWithCallback(callback) { this.callback = callback; pending.add(this); },
+    cancel() { pending.delete(this); },
+  });
+  runtime.Cc['@mozilla.org/messengercompose;1'].getService = () => ({
+    OpenComposeWindowWithParams(_, params) {
+      const doc = { body: { isContentEditable: true, innerHTML: 'body' } };
+      windows.unshift({
+        document: { getElementById: () => ({ value: params.composeFields.subject }) },
+        getBrowser: () => ({ contentDocument: doc }),
+        gMsgCompose: { type: 0, editor: {}, identity: params.identity, compFields: params.composeFields },
+      });
+    },
+  });
+  const request = { to: 'to@example.com', subject: 'Same title', body: 'body', isHtml: false };
+  const first = runtime.composeMail(request);
+  const second = runtime.composeMail(request);
+  assert.ok(first.windowId && second.windowId);
+  assert.notEqual(first.windowId, second.windowId);
+  assert.equal(pending.size, 2);
+  for (const timer of pending) timer.callback();
+  assert.equal(pending.size, 0);
+  for (const win of windows) win.gMsgCompose.compFields = {};
+  assert.deepEqual(Array.from(runtime.listComposeWindows(), w => w.windowId), [second.windowId, first.windowId]);
+});
 
 // Reuse the existing HTTP fixture below for validation + dispatch tests.
 function dispatchHttpBody(state, body) {
