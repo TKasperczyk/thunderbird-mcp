@@ -181,7 +181,7 @@ function makeHarness({ roots = [makeFolder("INBOX", { count: 3 })], onYield, glo
           },
         },
       },
-      Ci: { nsMsgMessageFlags: { Expunged: EXPUNGED, Offline: OFFLINE }, nsMsgFolderFlags: FOLDER_FLAGS,
+      Ci: { nsMsgMessageFlags: { Expunged: EXPUNGED, Replied: 2, Offline: OFFLINE }, nsMsgFolderFlags: FOLDER_FLAGS,
         nsIFolderListener: { event: 0x80 }, nsIMsgImapMailFolder: "imap", nsIMsgMailNewsUrl: "mail-url" },
       NetUtil: { readInputStreamToString: (stream, count) => stream.read(count) },
       MailServices: {
@@ -1933,5 +1933,32 @@ describe("getUnsubscribeInfo stored outer headers", () => {
     assert.deepEqual(Array.from(result.https, item => item.uri), [TARGET]);
     assert.deepEqual(Array.from(result.rejected, item => item.reason), ["insecure-scheme", "not-a-public-dns-name"]);
     assert.equal(result.oneClick, false);
+  });
+});
+
+describe("semantic mail filters", () => {
+  it("uses roles across allowed accounts and globally sorts before limiting", async () => {
+    const roots = ["a", "b", "c"].map((account, i) =>
+      makeFolder("Localized", { account, messages: [{ messageId: account, date: (3 - i) * 1000000 }] }));
+    const h = makeHarness({ roots });
+    roots.forEach(folder => { folder.flags = 0x200; });
+    h.allowedAccounts.delete("c");
+    const page = await h.search({ folderPath: undefined, folderRole: "sent", offset: 0, sortOrder: "asc", maxResults: 1 });
+    assert.equal(page.totalMatches, 2);
+    assert.equal(page.messages[0].id, "b");
+    assert.equal(roots[2].stats.headerReads, 0);
+    assert.match((await h.search({ folderRole: "sent" })).error, /folderPath/);
+    assert.match((await h.search({ folderPath: undefined, folderRole: "sent", searchBody: true })).error, /header search/);
+  });
+
+  it("matches an exact correspondent in either direction and honors the replied flag", async () => {
+    const folder = makeFolder("Mail", { messages: [
+      { author: "Bob <bob@example.org>" }, { recipients: "BOB@example.org" },
+      { ccList: "bob@example.org", flags: 2 }, { author: "otherbob@example.org" },
+    ] });
+    const h = makeHarness({ roots: [folder] });
+    const args = { correspondent: "bob@example.org" };
+    assert.equal((await h.search(args)).length, 3);
+    assert.equal((await h.search({ ...args, unansweredOnly: true })).length, 2);
   });
 });
