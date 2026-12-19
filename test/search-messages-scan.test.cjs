@@ -181,7 +181,7 @@ function makeHarness({ roots = [makeFolder("INBOX", { count: 3 })], onYield, glo
           },
         },
       },
-      Ci: { nsMsgMessageFlags: { Expunged: EXPUNGED, Offline: OFFLINE }, nsMsgFolderFlags: FOLDER_FLAGS,
+      Ci: { nsMsgMessageFlags: { Expunged: EXPUNGED, Replied: 2, Offline: OFFLINE }, nsMsgFolderFlags: FOLDER_FLAGS,
         nsIFolderListener: { event: 0x80 }, nsIMsgImapMailFolder: "imap", nsIMsgMailNewsUrl: "mail-url" },
       NetUtil: { readInputStreamToString: (stream, count) => stream.read(count) },
       MailServices: {
@@ -341,6 +341,18 @@ describe("searchMessages production scan and pagination", () => {
       assert.deepEqual(await h.search({ query, unreadOnly: true }), []);
     }
   });
+});
+
+it("summarizes the whole matching period before pagination", async () => {
+  const folder = makeFolder("Inbox", { messages: [
+    { isRead: true, isFlagged: false }, { flags: 2 }, { isRead: true, isFlagged: false },
+  ] });
+  const result = await makeHarness({ roots: [folder] }).search({
+    summary: true, maxResults: 1, startDate: "1970-01-01T00:00:02Z",
+  });
+  assert.equal(result.count, 2);
+  assert.deepEqual(result.summary, { unread: 1, flagged: 1, replied: 1 });
+  assert.ok(!result.messages);
 });
 
 describe("searchMessages counts and folder freshness", () => {
