@@ -1,7 +1,7 @@
 # Thunderbird MCP
 
 [![CI](https://github.com/TKasperczyk/thunderbird-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/TKasperczyk/thunderbird-mcp/actions/workflows/ci.yml)
-[![Tools](https://img.shields.io/badge/49_Tools-email%2C_compose%2C_filters%2C_calendar%2C_contacts-blue.svg)](#what-you-can-do)
+[![Tools](https://img.shields.io/badge/55_Tools-email%2C_compose%2C_filters%2C_calendar%2C_contacts-blue.svg)](#what-you-can-do)
 [![Localhost Only](https://img.shields.io/badge/Privacy-localhost_only-green.svg)](#security)
 [![Thunderbird](https://img.shields.io/badge/Thunderbird-128%2B-0a84ff.svg)](https://www.thunderbird.net/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-grey.svg)](LICENSE)
@@ -18,7 +18,7 @@ Give your AI assistant full access to Thunderbird -- search mail, compose messag
 
 ## Why?
 
-Thunderbird has no official API for AI tools. Your AI assistant can't read your email, can't help you draft replies, can't organize your inbox. This extension fixes that -- it exposes 53 tools over MCP so any compatible AI (Claude, GPT, local models) can work with your mail the way you'd expect.
+Thunderbird has no official API for AI tools. Your AI assistant can't read your email, can't help you draft replies, can't organize your inbox. This extension fixes that -- it exposes 55 tools over MCP so any compatible AI (Claude, GPT, local models) can work with your mail the way you'd expect.
 
 Compose sends and event/task creation require review by default because **Block `skipReview`** starts enabled. The separate, default-off **Allow attendee-free events to skip review** option lets you automate attendee-free event creation while keeping the block enabled. The block also refuses `saveDraft` with `sendAt` for scheduled delivery through Send Later; plain drafts remain available. Re-enabling the block does not cancel already scheduled drafts. While enabled, meetings with attendees other than the calendar user are read-only through MCP, and adding attendees is blocked because calendar servers can email invitations, updates, or cancellations without review. Automatic Forward/Reply filter actions have a separate opt-in, disabled by default.
 
@@ -142,6 +142,8 @@ Structured MIME extraction keeps the first body's representation outside multipa
 
 | Tool | Description |
 |------|-------------|
+| `listComposeWindows` | List editable new message windows with IDs, revisions, subjects and identity IDs |
+| `updateComposeWindow` | Edit the subject or body of a listed message in place, leaving it open for review |
 | `sendMail` | Compose a new email -- opens a review window; direct sending requires explicitly disabling the `skipReview` safety block |
 | `dryRunCompose` | Read-only `sendMail` preflight with the same arguments and first refusal: resolves identity, counts effective recipients, inspects attachments, and assesses encoded size. Requires `sendMail` enabled |
 | `saveDraft` | Save a draft and return its Message-ID. Supports threading headers, verified replacement, and delayed delivery through Send Later (`sendAt`). |
@@ -152,6 +154,22 @@ Structured MIME extraction keeps the first body's representation outside multipa
 `sendMail`, `replyToMessage`, and `forwardMessage` open a window for you to review and edit before sending by default. The **Block `skipReview`** preference is on by default, so `skipReview: true` is rejected until you explicitly disable the preference. The block also rejects `saveDraft` with `sendAt`. Direct sends and scheduled drafts are subject to the identity encryption checks under [Send Safety](#access-control). Attachments can be file paths or inline base64 objects.
 
 Direct sends go through Thunderbird's compose pipeline without opening a window, so provider senders such as Owl apply. The selected identity's Reply-To, automatic Cc/Bcc, return receipt, delivery status notification (DSN), and vCard settings apply too. Automatic Cc/Bcc addresses are not echoed; `dryRunCompose` includes them in its recipient counts.
+
+**Editing an open message**
+
+When `sendMail` opens a review window, it returns a `windowId`. Match this ID in `listComposeWindows` even if several messages have the same subject. Use the exact `windowId` and `revision` of the intended message. If the choice is unclear, ask the user. For example, to add a link before the signature, call `updateComposeWindow` with the following arguments.
+
+```json
+{
+  "windowId": "<windowId from the listing>",
+  "revision": "<revision from the same listing>",
+  "appendText": "\nhttps://example.org/tasks/42\n"
+}
+```
+
+Use `find` and `replacement` together to change one exact, unique fragment within a single text node outside quotes and signatures. An empty replacement deletes the fragment. Body edits insert literal text in both HTML and plain text messages. Either operation can include a new `subject`. Omit both body operations to edit just the subject. Recipients and attachments stay in place. The tool never sends, saves or closes the message. Thunderbird's usual autosave still applies.
+
+The listing includes manually opened new messages for allowed identities. It omits replies, forwards, reopened drafts and busy windows. It exposes subjects, but no body text. Both tools require `sendMail` access and updates also require listing access. After a subject, body or identity change, list again and confirm the intended edit before retrying.
 
 Use `dryRunCompose` before `sendMail` to check the add-on's preparation without sending, saving, opening a window, creating native attachments, or writing/removing files. It takes the same arguments (including identity-based `isHtml` defaults) and reports the same first preflight refusal. This is not an SMTP or provider delivery check and does not predict other Thunderbird prompts or later changes to settings/files.
 
@@ -543,7 +561,7 @@ thunderbird-mcp/
 │   ├── options.js              # Settings page logic
 │   ├── icons/                  # Extension icons
 │   └── mcp_server/
-│       ├── api.js              # All 49 MCP tools + auth + access control
+│       ├── api.js              # All 55 MCP tools + auth + access control
 │       └── schema.json
 ├── test/                       # Test suite (node:test, zero dependencies)
 └── scripts/

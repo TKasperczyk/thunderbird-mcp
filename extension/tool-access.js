@@ -7,6 +7,8 @@
 // Options page binds it to the window. No preference or DOM access lives here.
 this.ToolAccess = (() => {
   const dependencies = Object.freeze({
+    listComposeWindows: Object.freeze(["sendMail"]),
+    updateComposeWindow: Object.freeze(["listComposeWindows"]),
     dryRunCompose: Object.freeze(["sendMail"]),
     updateDraft: Object.freeze(["saveDraft"]),
   });
@@ -37,6 +39,8 @@ this.ToolAccess = (() => {
     getUnsubscribeInfo: "0.11.0",
     repairFolder: "0.11.0",
     updateDraft: "0.11.0",
+    listComposeWindows: "0.12.0",
+    updateComposeWindow: "0.12.0",
   });
   const stateVersion = 1;
   // Searched version comparisons and preference parsers: none handles our

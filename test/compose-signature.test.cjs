@@ -111,7 +111,7 @@ function loadComposeTools(identity = { htmlSigText: "Team signature" }, options 
   calls.reviews = [];
   const folder = { URI: DRAFTS_URI, getFlag: () => true };
   Object.assign(api, {
-    Services: { prefs: makeDirectSendPrefs() },
+    Services: { prefs: makeDirectSendPrefs(), uuid: { generateUUID: require('node:crypto').randomUUID } },
     MailServices: { headerParser: composeHeaderParser, accounts: { accounts: [{ key: "account", identities: [{ key: "sender" }] }] } },
     setComposeIdentity(params) { params.identity = { key: "sender", draftsFolderURI: DRAFTS_URI, ...identity }; },
     resolveComposeFormat: (_identity, isHtml) => ({ useHtml: isHtml === true, format: 0 }),

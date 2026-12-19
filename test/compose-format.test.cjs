@@ -81,7 +81,7 @@ function loadComposeFormat(composeHtml, options = {}) {
       } : ({ MsgHdrToMimeMessage: (msg, _listener, callback) => callback(msg, { contentType: "text/plain", body: "Original <text>\nSecond line" }) }),
     },
     Components: { isSuccessCode: status => status === 0 },
-    Services: { prefs: makeDirectSendPrefs() },
+    Services: { prefs: makeDirectSendPrefs(), uuid: { generateUUID: require('node:crypto').randomUUID } },
     MailServices: { headerParser: composeHeaderParser, accounts: { accounts: [{ key: "account", identities: [identity] }] } },
     Cc: {
       "@mozilla.org/timer;1": { createInstance: () => ({ initWithCallback() {}, cancel() {} }) },

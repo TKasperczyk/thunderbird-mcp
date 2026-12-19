@@ -87,6 +87,8 @@ const ALL_TOOLS = [
   { name: "displayMessage", group: "messages", crud: "read" },
   { name: "refreshFolder", group: "messages", crud: "read" },
   { name: "repairFolder", group: "messages", crud: "update" },
+  { name: "listComposeWindows", group: "messages", crud: "read" },
+  { name: "updateComposeWindow", group: "messages", crud: "update" },
   { name: "sendMail", group: "messages", crud: "create" },
   { name: "replyToMessage", group: "messages", crud: "create" },
   { name: "forwardMessage", group: "messages", crud: "create" },
@@ -128,6 +130,20 @@ const ALL_TOOLS = [
 ];
 
 // ── Tests ─────────────────────────────────────────────────────────────
+
+describe("live compose tool access", () => {
+  for (const disabled of ["sendMail", "listComposeWindows", "updateComposeWindow"]) {
+    it(`blocks live updates when ${disabled} is disabled`, async () => {
+      const runtime = loadPrivacyRuntime({ initial: { PREF_DISABLED_TOOLS: JSON.stringify([disabled]) } });
+      const { result } = await runtime.http("tools/list");
+      const names = result.tools.map(tool => tool.name);
+      assert.equal(names.includes("listComposeWindows"), disabled === "updateComposeWindow");
+      assert.ok(!names.includes("updateComposeWindow"));
+      const call = await runtime.http("tools/call", { name: "updateComposeWindow", arguments: {} });
+      assert.match(call.error.message, /Tool is disabled/);
+    });
+  }
+});
 
 describe("updateDraft tool access", () => {
   for (const disabledTool of ["saveDraft", "updateDraft"]) {
