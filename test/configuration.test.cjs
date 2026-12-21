@@ -171,6 +171,72 @@ it('rejects credentials in setup arguments at the HTTP validation boundary', asy
   assert.equal(runtime.calls.length, 0);
 });
 
+it('copies automatic recipient and sent copy settings and asks for local key selection', () => {
+  const c = setupAuth();
+  const account = c.getAccessibleAccounts()[0];
+  account.defaultIdentity = Object.assign(c.identity, {
+    email: 'main@example.org', doCc: true, doCcList: 'cc@example.org', doBcc: true,
+    doBccList: 'bcc@example.org', doFcc: false, signMail: true, encryptionPolicy: 2,
+  });
+  const alias = { key: 'id2', copy() {} };
+  account.addIdentity = item => account.identities.push(item);
+  c.MailServices.accounts = { createIdentity: () => alias, saveAccountInfo() {} };
+  vm.runInNewContext(section('PROFILE RESOURCES'), c);
+  const request = { accountId: 'a1', email: 'alias@example.org', fullName: 'Alias' };
+  const preview = c.createIdentity(request);
+  assert.equal(preview.automaticBcc, true);
+  assert.doesNotMatch(JSON.stringify(preview), /bcc@example/);
+  assert.equal(account.identities.length, 1);
+  const result = c.createIdentity({ ...request, apply: true });
+  assert.match(result.userAction, /OpenPGP.*S\/MIME/);
+  for (const key of ['doCc', 'doCcList', 'doBcc', 'doBccList', 'doFcc']) assert.equal(alias[key], c.identity[key]);
+});
+
+it('creates each named local resource once and enforces the contact write switch', () => {
+  const c = setupAuth();
+  const directories = [], calendars = [];
+  c.Ci.nsIAbManager = { JS_DIRECTORY_TYPE: 101 };
+  c.isContactWriteAllowed = () => false;
+  c.MailServices.ab = {
+    directories,
+    newAddressBook(dirName, _uri, dirType) {
+      directories.push({ dirName, dirType, UID: 'book1' });
+      return 0;
+    },
+    getDirectoryFromId: n => directories[n],
+  };
+  c.Services.io = { newURI: v => v };
+  c.cal = { manager: {
+    getCalendars: () => calendars,
+    registerCalendar: obj => calendars.push(obj),
+    createCalendar: type => ({
+      type, id: 'calendar1', setProperty(k, v) { this[k] = v; }, getProperty(k) { return this[k]; },
+    }),
+  } };
+  vm.runInNewContext(section('PROFILE RESOURCES'), c);
+  assert.ok(c.createAddressBook({ name: 'Work' }).error);
+  c.isContactWriteAllowed = () => true;
+  assert.equal(c.createAddressBook({ name: 'Work' }).created, true);
+  assert.equal(c.createAddressBook({ name: 'Work' }).created, false);
+  assert.equal(directories.length, 1);
+  const desired = { name: 'Work', color: '#113355', suppressAlarms: true };
+  assert.equal(c.configureCalendar(desired).applied, false);
+  assert.equal(calendars.length, 0);
+  assert.equal(c.configureCalendar({ ...desired, apply: true }).applied, true);
+  assert.equal(c.configureCalendar({ ...desired, apply: true }).applied, false);
+  assert.equal(calendars.length, 1);
+  assert.equal(calendars[0].color, desired.color);
+});
+
+it('blocks all configuration tools by default even if the tool catalog enables them', async () => {
+  const runtime = require('./helpers/privacy-access.cjs').loadPrivacyRuntime();
+  for (const name of ['getConfiguration', 'applyConfiguration', 'createAccount', 'requestAuthentication',
+    'getAuthenticationStatus', 'cancelAuthentication', 'openSettings', 'createAddressBook', 'createIdentity', 'configureCalendar']) {
+    assert.match((await runtime.callTool(name, {})).error, /Allow profile configuration/);
+  }
+  assert.equal(runtime.calls.length, 0);
+});
+
 it('requires explicit permission and unrestricted access', () => {
   const c = setup();
   assert.equal(c.configurationAllowed(), false);

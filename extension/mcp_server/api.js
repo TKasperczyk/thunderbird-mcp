@@ -2664,6 +2664,18 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
     const profileSettings = {
       density: ["mail.uidensity", ["compact", "normal", "relaxed"]],
       layout: ["mail.pane_config.dynamic", ["classic", "wide", "vertical"]],
+      messageList: ["mail.threadpane.listview", ["cards", "table"]],
+      sumSubfolders: ["mail.folderpane.sumSubfolders"],
+      loadTabsInBackground: ["mail.tabs.loadInBackground"],
+      scrollToNewMessage: ["mailnews.scroll_to_new_message"],
+      alertPreview: ["mail.biff.alert.show_preview"],
+      alertSender: ["mail.biff.alert.show_sender"],
+      alertSubject: ["mail.biff.alert.show_subject"],
+      paragraphMode: ["mail.compose.default_to_paragraph"],
+      attachmentReminder: ["mail.compose.attachment_reminder"],
+      aggressiveAttachmentReminder: ["mail.compose.attachment_reminder_aggressive"],
+      notifyLargeAttachments: ["mail.compose.big_attachments.notify"],
+      inlineAttachments: ["mail.inline_attachments"],
       autoHideTabs: ["mail.tabs.autoHide"],
       condensedAddresses: ["mail.showCondensedAddresses"],
       correspondents: ["mail.threadpane.use_correspondents"],
@@ -2691,6 +2703,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
         max ? { type: "integer", minimum: kind, maximum: max } : flag])));
     const accountFields = {
       prettyName: label, doBiff: flag, biffMinutes: { type: "integer", minimum: 1, maximum: 1440 },
+      offlineDownload: flag, autoSyncOfflineStores: flag, limitOfflineMessageSize: flag,
+      maxMessageSize: { type: "integer", minimum: 1, maximum: 1048576 },
+      autoSyncMaxAgeDays: { type: "integer", minimum: -1, maximum: 36500 },
       loginAtStartUp: flag, downloadOnBiff: flag,
     };
     const identityFields = {
@@ -2828,6 +2843,40 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
         },
       };
       const definitions = [
+      {
+        name: "createIdentity",
+        group: "system", crud: "create",
+        title: "Add Sender Identity",
+        description: "Preview an alias including automatic Cc/Bcc and sent copy settings. Review those settings locally. Select OpenPGP keys and S/MIME certificates in Thunderbird before use. Set apply=true to add it. Requires Allow profile configuration.",
+        inputSchema: objectSchema({ accountId: label, email: label, fullName: label, apply: flag }, ["accountId", "email", "fullName"]),
+      },
+      {
+        name: "createAddressBook",
+        group: "contacts", crud: "create",
+        title: "Create Local Address Book",
+        description: "Create or reuse a local address book by name. Requires Allow profile configuration and Allow contact writes. Use requestAuthentication for CardDAV.",
+        inputSchema: objectSchema({ name: label }, ["name"]),
+      },
+      {
+        name: "configureCalendar",
+        group: "calendar", crud: "update",
+        title: "Configure Calendar",
+        description: "Preview or apply calendar properties by calendarId. Without an ID, create or reuse a local calendar by name. Requires Allow profile configuration. Use requestAuthentication for CalDAV.",
+        inputSchema: objectSchema({
+          calendarId: label, name: label, color: label, suppressAlarms: flag, apply: flag,
+          refreshInterval: { type: "integer", enum: [0, 1, 5, 10, 15, 30, 60, 120, 360, 720, 1440] },
+        }),
+      },
+      {
+        name: "openSettings",
+        group: "system", crud: "update",
+        title: "Open Thunderbird Settings",
+        description: "Open a native settings page for local user action. For account pages supply accountId. Returns no page content.",
+        inputSchema: objectSchema({ page: { type: "string", enum: [
+          "general", "compose", "privacy", "calendar", "chat", "addons", "account",
+          "server", "copies", "addressing", "offline", "junk", "encryption", "smtp",
+        ] }, accountId: label }, ["page"]),
+      },
       {
         name: "createAccount",
         group: "system", crud: "create",
@@ -17999,6 +18048,104 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             }
             // END NATIVE SETUP
 
+            // BEGIN PROFILE RESOURCES
+            function createIdentity({ accountId, email, fullName, apply }) {
+              const account = configurationAccounts().find(a => a.key === accountId);
+              if (!account?.defaultIdentity || !setupText(fullName) || !setupText(email) ||
+                  !/^[^@\s<>,;]+@[^@\s<>,;]+$/.test(email)) return { error: "Invalid account, name or address" };
+              const existing = account.identities.find(i => i.email.toLowerCase() === email.toLowerCase());
+              if (existing) return { created: false, identityId: existing.key };
+              const source = account.defaultIdentity;
+              const inherited = {
+                inherits: source.key, automaticCc: source.doCc, automaticBcc: source.doBcc, saveSentCopy: source.doFcc,
+                signMail: source.signMail, encryptionPolicy: source.encryptionPolicy,
+                userAction: "Review automatic recipients and select OpenPGP keys or S/MIME certificates locally before sending.",
+              };
+              if (apply !== true) return { created: false, accountId, email, fullName, ...inherited };
+              const identity = MailServices.accounts.createIdentity();
+              identity.copy(source);
+              identity.doCcList = source.doCcList;
+              identity.doCc = source.doCc;
+              identity.doBccList = source.doBccList;
+              identity.doBcc = source.doBcc;
+              identity.doFcc = source.doFcc;
+              identity.fullName = fullName;
+              identity.email = email;
+              identity.valid = true;
+              account.addIdentity(identity);
+              MailServices.accounts.saveAccountInfo();
+              return { created: true, identityId: identity.key, ...inherited };
+            }
+
+            function createAddressBook({ name }) {
+              if (!isContactWriteAllowed()) return { error: "Enable Allow contact writes" };
+              if (!setupText(name)) return { error: "Invalid address book name" };
+              const manager = MailServices.ab;
+              const type = Ci.nsIAbManager.JS_DIRECTORY_TYPE;
+              const matches = Array.from(manager.directories).filter(book => book.dirName === name);
+              if (matches.length) {
+                if (matches.length !== 1 || matches[0].dirType !== type) return { error: "Name already in use" };
+                return { created: false, addressBookId: matches[0].UID };
+              }
+              const pref = manager.newAddressBook(name, "", type);
+              return { created: true, addressBookId: manager.getDirectoryFromId(pref).UID };
+            }
+
+            function configureCalendar({ calendarId, name, color, suppressAlarms, refreshInterval, apply }) {
+              if (!cal || (name !== undefined && !setupText(name)) || (!calendarId && !name) ||
+                  (color !== undefined && !/^#[0-9a-f]{6}$/i.test(color))) return { error: "Invalid calendar name or color" };
+              const matches = cal.manager.getCalendars().filter(c => calendarId ? c.id === calendarId : c.name === name);
+              if (matches.length > 1 || (calendarId && !matches.length) || (!calendarId && matches.length && matches[0].type !== "storage")) {
+                return { error: "Use an existing calendar ID or a unique local calendar name" };
+              }
+              let [calendar] = matches;
+              const create = !calendar;
+              const fields = { name, color, suppressAlarms, refreshInterval };
+              const changes = [];
+              for (const [field, after] of Object.entries(fields)) {
+                if (after == null) continue;
+                const before = create ? null : field === "name" ? calendar.name : calendar.getProperty(field);
+                if (before !== after) changes.push({ field, before, after });
+              }
+              if (apply !== true || !changes.length) return { calendarId: calendar?.id, create, applied: false, changes };
+              if (create) calendar = cal.manager.createCalendar("storage", Services.io.newURI("moz-storage-calendar://"));
+              function write(field, value) {
+                if (field === "name") calendar.name = value;
+                else if (value == null) calendar.deleteProperty(field);
+                else calendar.setProperty(field, value);
+              }
+              const undo = [];
+              try {
+                for (const step of changes) {
+                  undo.push(step);
+                  write(step.field, step.after);
+                }
+                if (create) cal.manager.registerCalendar(calendar);
+              } catch {
+                if (!create) for (const step of undo.reverse()) write(step.field, step.before);
+                return { error: "Check calendar settings after a failed update" };
+              }
+              return { calendarId: calendar.id, created: create, applied: true, changes };
+            }
+
+            async function openSettings({ page, accountId }) {
+              const win = Services.wm.getMostRecentWindow("mail:3pane");
+              if (!win) return { error: "Open the main Thunderbird window" };
+              const panes = { general: "paneGeneral", compose: "paneCompose", privacy: "panePrivacy", calendar: "paneCalendar", chat: "paneChat" };
+              const accountPages = { account: null, server: "am-server.xhtml", copies: "am-copies.xhtml", addressing: "am-addressing.xhtml",
+                offline: "am-offline.xhtml", junk: "am-junk.xhtml", encryption: "am-e2e.xhtml", smtp: "am-smtp.xhtml" };
+              if (Object.hasOwn(accountPages, page)) {
+                const account = configurationAccounts().find(a => a.key === accountId);
+                if (!account) return { error: "Supply a mail account ID" };
+                await win.MsgAccountManager(accountPages[page], account.incomingServer);
+              } else if (accountId) return { error: "Account ID is only for account pages" };
+              else if (page === "addons") win.openAddonsMgr();
+              else if (Object.hasOwn(panes, page)) await win.openPreferencesTab(panes[page]);
+              else return { error: "Unknown settings page" };
+              return { opened: page };
+            }
+            // END PROFILE RESOURCES
+
             // BEGIN TOOL DISPATCH
             async function callTool(name, args) {
               const group = buildTools().find(tool => tool.name === name)?.group;
@@ -18023,6 +18170,17 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 case "cancelAuthentication":
                   try { return handleSetup(name, args); }
                   catch { return { error: "Native setup unavailable" }; }
+                case "createIdentity":
+                case "configureCalendar":
+                case "createAddressBook":
+                case "openSettings":
+                  if (!configurationAllowed()) return { error: "Enable Allow profile configuration with unrestricted account access." };
+                  try {
+                    if (name === "createIdentity") return createIdentity(args);
+                    if (name === "createAddressBook") return createAddressBook(args);
+                    if (name === "configureCalendar") return configureCalendar(args);
+                    return await openSettings(args);
+                  } catch { return { error: "Check the selected resource and Thunderbird settings." }; }
                 case "listAccounts":
                   return listAccounts();
                 case "listFolders":

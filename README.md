@@ -367,6 +367,24 @@ remain under user control. An expired or cancelled request stops tracking
 the result and can leave a dialog open.
 
 
+### Calendars, address books and sender identities
+
+These tools also require **Allow profile configuration** and unrestricted
+account access. Use Tool Access to disable individual operations.
+
+| Tool | Purpose |
+|---|---|
+| `createIdentity` | Preview an alias with `accountId`, `email` and `fullName`. Review the default identity's automatic Cc/Bcc recipients locally. Set `apply: true` to copy those recipients, sent copy settings and signing and encryption preferences. Select OpenPGP keys and S/MIME certificates separately in Thunderbird before sending. |
+| `createAddressBook` | Create or reuse a local book by `name`. Requires **Allow contact writes**. |
+| `configureCalendar` | Preview or apply changes to name, color, alarms and refresh interval. Give `calendarId` for existing calendars. Omit it for a local calendar selected by name. |
+| `openSettings` | Open general, compose, privacy, calendar, chat or add-on settings. With an account ID open its server, copies, addressing, synchronization, junk, encryption or SMTP page. Changes on these pages are made locally. |
+
+Use `requestAuthentication` for the network calendar and address book wizards.
+These wizards return `unconfirmed` on closure. Verify the intended resource
+in Thunderbird before proceeding. Other resources may have been added
+concurrently.
+
+
 ### Access Control
 
 | Tool | Description |

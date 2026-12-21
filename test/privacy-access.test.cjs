@@ -154,10 +154,13 @@ describe("Calendar and address-book access at the production tool dispatcher", (
       const resources = runtime.tools.filter(tool => ["calendar", "contacts"].includes(tool.group));
       for (const tool of resources) {
         const result = await runtime.callTool(tool.name, directArgs);
-        if (tool.group === group) assert.equal(result.handled, tool.name);
+        if (tool.group === group && ["configureCalendar", "createAddressBook"].includes(tool.name)) {
+          assert.match(result.error, /Allow profile configuration/);
+        } else if (tool.group === group) assert.equal(result.handled, tool.name);
         else assert.match(result.error, /Account restrictions block/);
       }
-      assert.equal(runtime.calls.length, resources.filter(tool => tool.group === group).length);
+      assert.equal(runtime.calls.length, resources.filter(tool => tool.group === group &&
+        !["configureCalendar", "createAddressBook"].includes(tool.name)).length);
       assert.ok(runtime.calls.some(call => call.args.includes(
         group === "calendar" ? directArgs.calendarId : directArgs.contactId
       )), "direct resource IDs reach handlers only after the grant");
@@ -167,6 +170,7 @@ describe("Calendar and address-book access at the production tool dispatcher", (
   for (const raw of [undefined, "", "[]"]) {
     it(`allows all resource tools without configured restrictions: ${String(raw)}`, async () => {
       const runtime = loadPrivacyRuntime({ initial: raw === undefined ? {} : { PREF_ALLOWED_ACCOUNTS: raw } });
+      runtime.values.set("extensions.thunderbird-mcp.allowConfiguration", true);
       const resources = runtime.tools.filter(tool => ["calendar", "contacts"].includes(tool.group));
       for (const tool of resources) {
         assert.equal((await runtime.callTool(tool.name, directArgs)).handled, tool.name);
