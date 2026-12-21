@@ -1733,6 +1733,27 @@ describe("exact parsed address search", () => {
   }
 });
 
+it("joins RFC references across folders without matching unrelated local thread IDs", async () => {
+  const sent = makeFolder("Sent", { messages: [{ messageId: "root@local" }] });
+  const inbox = makeFolder("INBOX", { messages: [
+    { messageId: "unrelated@local", threadId: 0 },
+    { messageId: "reply@local", numReferences: 1, getStringReference: () => "root@local" },
+  ] });
+  const hidden = makeFolder("Hidden", { account: "denied", messages: [
+    { messageId: "secret@local", properties: { references: "<root@local>" } },
+  ] });
+  const h = makeHarness({ roots: [makeFolder("root", { isServer: true, children: [sent, inbox] }), hidden] });
+  h.allowedAccounts.delete("denied");
+  const pending = h.runtime.callTool("searchByThread", {
+    messageId: "reply@local", folderPath: inbox.URI, acrossFolders: true,
+  });
+  await h.clock.flush();
+  const result = await pending;
+  assert.deepEqual(Array.from(result.thread, m => m.messageId), ["reply@local", "root@local"]);
+  assert.equal(result.thread[1].folderPath, sent.URI);
+  assert.equal(hidden.stats.headerReads, 0);
+});
+
 describe("folder-scoped message lookups and threads", () => {
   async function thread(h, folder, args = {}) {
     const pending = h.runtime.callTool("searchByThread", { messageId: "<m-0@example.com>", folderPath: folder.URI, ...args });
