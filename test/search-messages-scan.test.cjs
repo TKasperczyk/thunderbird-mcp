@@ -673,6 +673,19 @@ describe("searchMessages counts and folder freshness", () => {
   });
 });
 
+it("projects cached previews and reads links only on request with bulk read access", async () => {
+  const h = makeHarness();
+  const compact = await h.search({ fields: ["subject", "preview"] });
+  assert.deepEqual(Object.keys(compact.messages[0]).sort(), ["folderPath", "id", "preview", "subject"]);
+  h.runtime.getConfiguredGetMessagesLimit = () => 1;
+  h.runtime.getMessages = async refs => ({ messages: refs.map(() => ({ body: "See [task](https://example.org/42)." })) });
+  const result = await h.search({ fields: ["links"] });
+  assert.equal(result.messages.length, 1);
+  assert.deepEqual(result.messages[0].links, ["https://example.org/42"]);
+  h.disabledTools.add("getMessages");
+  assert.match((await h.search({ fields: ["links"] })).error, /requires getMessages/);
+});
+
 describe("searchMessages rows cap address lists", () => {
   const LONG = ["a@x.example", "\"Doe, John\" <j@x.example>", "c@x.example", "d@x.example", "e@x.example"].join(", ");
   const SHORTENED = 'a@x.example, "Doe, John" <j@x.example>, c@x.example (+2 more)';

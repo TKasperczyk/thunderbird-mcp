@@ -88,6 +88,14 @@ Starting in 0.10.0, `searchMessages` and `getRecentMessages` shorten each recipi
 
 Lists with at most three mailboxes and full-mode output keep their previous text, including any encoded Cc names. Longer lists are parsed from the original headers and rendered with decoded names; quoting and group labels may change. If parsing or rendering fails, that field keeps its full text and the message remains in the results. The cap therefore limits recipient count in successfully formatted summaries, not bytes in every response.
 
+Request `fields: ["subject", "date", "links"]` to avoid returning whole
+messages. Selecting fields returns a page object with message IDs even
+when `offset` is omitted. `preview` uses at most 256 cached characters.
+`links` requires `getMessages`, may fetch mail, and scans the
+first 65,536 characters of each rendered body for up to ten simple HTTP(S)
+URLs. Inspect `linksUnavailable` and `linksTruncated`. Pages with links
+are capped at three messages or the lower bulk-read limit.
+
 `refreshFolder` returns `status: "loaded"` when Thunderbird reports loading; `updateConfirmed: true` additionally means a folder-update URL reported success. An unconfirmed first load, including a native busy update or synchronous "No update ran" notification, gets one trailing update within the caller's remaining timeout. Concurrent callers share that update without extending their individual deadlines. The final outcome can still be unconfirmed, fail or time out; generic providers that expose only loaded events cannot confirm server success. `netMessageDelta` is the net count change during this call, not a count of arrivals. Account roots, saved searches and no-select folders are refused. News folders are skipped. Refresh reports `localStore: true` for Local Folders, POP and RSS, which can load their local summaries offline.
 
 `repairFolder(folderPath, timeoutMs)` marks the local summary invalid, closes and backs up the database, and asks Thunderbird to rebuild it from the stored messages. `indexRebuilt: true` means Thunderbird reported the folder loaded. Busy folders are refused or report an in-flight conflict. Refresh and repair on the same folder use separate completion waits and cannot run concurrently.
