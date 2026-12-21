@@ -31,6 +31,24 @@ function loadReply(options = {}) {
   };
   const composeIdentity = Object.hasOwn(options, "composeIdentity") ? options.composeIdentity : identity;
   const folder = { server: {}, getUriForMsg: () => "message-uri", getMsgInputStream: () => ({ close() {} }) };
+  const msgHdr = {
+    folder,
+    messageId: "original@example.com",
+    getStringProperty: name => (name === "references" ? (options.references || "") : ""),
+    ...(options.msgHdr || {}),
+  };
+  const composeFields = {
+    to: "",
+    cc: "",
+    bcc: "",
+    subject: "",
+    body: "",
+    references: undefined,
+    headers: new Map(),
+    setHeader(name, value) {
+      this.headers.set(name, value);
+    },
+  };
   const destination = Object.hasOwn(options, "destination") ? options.destination : {
     URI: DRAFTS_URI,
     server: { accountKey: "allowed" },
@@ -64,7 +82,7 @@ function loadReply(options = {}) {
     isAccountAllowed: key => key === "allowed" && access.destination,
     Cc: {
       "@mozilla.org/messengercompose/composeparams;1": { createInstance: () => ({}) },
-      "@mozilla.org/messengercompose/composefields;1": { createInstance: () => ({ setHeader() {} }) },
+      "@mozilla.org/messengercompose/composefields;1": { createInstance: () => composeFields },
       "@mozilla.org/timer;1": { createInstance() {
         const timer = {
           cancelled: false,
@@ -76,9 +94,9 @@ function loadReply(options = {}) {
       } },
     },
     isToolEnabled(name) { return name === "saveDraft" ? access.saveDraft : access.reply; },
-    readLocatedMessage() { return access.original ? { msgHdr: { folder } } : { error: "Original account access denied" }; },
+    readLocatedMessage() { return access.original ? { msgHdr } : { error: "Original account access denied" }; },
     isSkipReviewBlocked: () => blocked,
-    findMessage() { calls.finds++; return access.original ? { msgHdr: { folder }, folder, location: { folderPath: folder.URI, key: 0, id: "original@example.test" } }
+    findMessage() { calls.finds++; return access.original ? { msgHdr, folder, location: { folderPath: folder.URI, key: 0, id: "original@example.test" } }
       : { error: "Original account access denied" }; },
     materializeAttachmentDescs: descs => descs,
     filePathsToAttachDescs(attachments) {
@@ -159,7 +177,7 @@ function loadReply(options = {}) {
   const reply = args => sandbox.dispatchTool("replyToMessage", {
     messageId: "original@example.com", folderPath: "imap://example/INBOX", body: "reply text", saveAsDraft: true, ...args,
   });
-  return { reply, calls, identity, access };
+  return { reply, calls, identity, access, composeFields, msgHdr };
 }
 
 describe("replyToMessage saveAsDraft", () => {
@@ -373,5 +391,77 @@ describe("replyToMessage saveAsDraft", () => {
     assert.equal(Object.hasOwn(calls.windows[0], "DisplaySaveFolderDlg"), false);
     calls.windows[0].completeSave(0);
     assert.notEqual(calls.windows[0].closed, true);
+  });
+});
+
+describe("replyToMessage direct-send threading headers", () => {
+  const ancestors = ["root@example.com", "mid@example.com", "parent@example.com"];
+
+  it("appends the original's parsed references chain instead of replacing it", async () => {
+    const { reply, composeFields } = loadReply({ blocked: false, msgHdr: {
+      numReferences: ancestors.length,
+      getStringReference: index => ancestors[index],
+    } });
+    const result = await reply({ saveAsDraft: false, skipReview: true });
+    assert.equal(result.success, true);
+    assert.equal(composeFields.references,
+      "<root@example.com> <mid@example.com> <parent@example.com> <original@example.com>");
+    assert.equal(composeFields.headers.get("In-Reply-To"), "<original@example.com>");
+  });
+
+  it("falls back to the stored references string and brackets bare IDs", async () => {
+    const { reply, composeFields } = loadReply({
+      blocked: false,
+      references: "root@example.com <parent@example.com>",
+    });
+    await reply({ saveAsDraft: false, skipReview: true });
+    assert.equal(composeFields.references, "<root@example.com> <parent@example.com> <original@example.com>");
+  });
+
+  it("treats zero parsed references as no ancestors, matching getHeaderParentId", async () => {
+    const { reply, composeFields } = loadReply({
+      blocked: false,
+      references: "<root@example.com>",
+      msgHdr: { numReferences: 0 },
+    });
+    await reply({ saveAsDraft: false, skipReview: true });
+    assert.equal(composeFields.references, "<original@example.com>");
+  });
+
+  it("writes only the original's own Message-ID for a thread's first message", async () => {
+    const { reply, composeFields } = loadReply({ blocked: false });
+    await reply({ saveAsDraft: false, skipReview: true });
+    assert.equal(composeFields.references, "<original@example.com>");
+    assert.equal(composeFields.headers.get("In-Reply-To"), "<original@example.com>");
+  });
+
+  it("keeps the thread root and the newest IDs when the chain exceeds the ID limit", async () => {
+    const ids = Array.from({ length: 130 }, (_, index) => `m-${index}@example.com`);
+    const { reply, composeFields } = loadReply({ blocked: false, msgHdr: {
+      numReferences: ids.length,
+      getStringReference: index => ids[index],
+    } });
+    await reply({ saveAsDraft: false, skipReview: true });
+    const written = composeFields.references.split(" ");
+    assert.equal(written.length, 100);
+    assert.equal(written[0], "<m-0@example.com>");
+    assert.equal(written[1], "<m-32@example.com>");
+    assert.equal(written.at(-1), "<original@example.com>");
+    assert.equal(composeFields.headers.get("In-Reply-To"), "<original@example.com>");
+  });
+
+  it("drops middle entries until the chain fits the 16,384-character limit", async () => {
+    const long = Array.from({ length: 40 }, (_, index) => `${"a".repeat(480)}-${index}@example.com`);
+    const { reply, composeFields } = loadReply({ blocked: false, msgHdr: {
+      numReferences: long.length,
+      getStringReference: index => long[index],
+    } });
+    await reply({ saveAsDraft: false, skipReview: true });
+    assert.ok(composeFields.references.length <= 16384, "references must fit saveDraft's limit");
+    const written = composeFields.references.split(" ");
+    assert.ok(written.length < 41, "middle entries must be dropped");
+    assert.equal(written[0], `<${long[0]}>`);
+    assert.equal(written.at(-1), "<original@example.com>");
+    assert.equal(composeFields.headers.get("In-Reply-To"), "<original@example.com>");
   });
 });
