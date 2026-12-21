@@ -2868,6 +2868,25 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
         }),
       },
       {
+        name: "configureFolderView",
+        group: "folders", crud: "update",
+        title: "Configure Folder View",
+        description: "Inspect the current mail folder tab and preview sorting, grouping, column visibility or folder pane changes. Set apply=true to update the visible folder. Use returned column IDs.",
+        inputSchema: objectSchema({
+          folderPath: label, apply: flag, folderPaneVisible: flag,
+          sortColumn: label, order: { type: "string", enum: ["ascending", "descending"] },
+          grouping: { type: "string", enum: ["flat", "threaded", "grouped"] },
+          visibleColumns: { type: "array", items: label, minItems: 1, maxItems: 100 },
+        }, ["folderPath"]),
+      },
+      {
+        name: "configureTheme",
+        group: "system", crud: "update",
+        title: "Choose Built-in Theme",
+        description: "Inspect the active theme and preview or apply a built-in light, dark or system theme. Requires Allow profile configuration.",
+        inputSchema: objectSchema({ theme: { type: "string", enum: ["system", "light", "dark"] }, apply: flag }),
+      },
+      {
         name: "openSettings",
         group: "system", crud: "update",
         title: "Open Thunderbird Settings",
@@ -18192,6 +18211,76 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             }
             // END FILTER PREVIEW
 
+            // BEGIN APPEARANCE
+            async function configureTheme({ theme, apply }) {
+              const ids = { system: "default-theme@mozilla.org", light: "thunderbird-compact-light@mozilla.org",
+                dark: "thunderbird-compact-dark@mozilla.org" };
+              const { AddonManager } = ChromeUtils.importESModule("resource://gre/modules/AddonManager.sys.mjs");
+              const themes = await AddonManager.getAddonsByTypes(["theme"]);
+              const active = Object.keys(ids).find(key => themes.some(t => t.id === ids[key] && t.isActive)) || "custom";
+              if (!theme || theme === active || apply !== true) return { active, requested: theme, applied: false };
+              const target = themes.find(t => t.id === ids[theme] && t.isBuiltin);
+              if (!target || !configurationAllowed() || !isToolEnabled("configureTheme")) return { error: "Built-in theme unavailable" };
+              await target.enable();
+              return target.isActive ? { applied: true, active: theme } : { error: "Theme change unconfirmed" };
+            }
+
+            function configureFolderView(args) {
+              const tab = getTabmail(Services.wm.getMostRecentWindow("mail:3pane"))?.currentTabInfo;
+              if (tab?.mode.name !== "mail3PaneTab" || !isFolderAccessible(tab.folder) ||
+                  tab.folder.URI !== args.folderPath || tab.folder.isServer || tab.folder.flags & Ci.nsMsgFolderFlags.Virtual) {
+                return { error: "Select the requested mail folder first" };
+              }
+              const pane = tab.chromeBrowser.contentWindow;
+              const { threadPane, sortController, paneLayout } = pane;
+              const state = () => ({
+                sortColumn: pane.gViewWrapper.primarySortColumnId,
+                order: pane.gViewWrapper.isSortedDescending ? "descending" : "ascending",
+                grouping: pane.gViewWrapper.showGroupedBySort ? "grouped" : pane.gViewWrapper.showThreaded ? "threaded" : "flat",
+                folderPaneVisible: !paneLayout.folderPaneSplitter.isCollapsed,
+                visibleColumns: threadPane.columns.filter(c => !c.hidden).map(c => c.id),
+              });
+              const columns = threadPane.columns.map(c => ({ id: c.id, sortable: !!c.sortKey }));
+              const before = state();
+              const after = { ...before };
+              for (const key of Object.keys(before)) if (args[key] != null) after[key] = args[key];
+              if (args.sortColumn && !columns.some(c => c.id === args.sortColumn && c.sortable)) return { error: "Unknown sort column" };
+              if (args.visibleColumns) {
+                const wanted = new Set(args.visibleColumns);
+                after.visibleColumns = columns.filter(c => wanted.has(c.id)).map(c => c.id);
+                if (!wanted.has("subjectCol") || after.visibleColumns.length !== args.visibleColumns.length) {
+                  return { error: "Choose unique column IDs including subjectCol" };
+                }
+              }
+              if (args.apply !== true || JSON.stringify(before) === JSON.stringify(after)) return { applied: false, columns, before, after };
+              const change = (current, next) => {
+                if (current.sortColumn !== next.sortColumn && !sortController.sortThreadPane(next.sortColumn)) throw new Error("Cannot sort");
+                if (state().order !== next.order) {
+                  if (next.order === "ascending") sortController.sortAscending();
+                  else sortController.sortDescending();
+                }
+                if (state().grouping !== next.grouping) {
+                  if (next.grouping === "threaded") sortController.sortThreaded();
+                  else if (next.grouping === "grouped") sortController.groupBySort();
+                  else sortController.sortUnthreaded();
+                }
+                if (JSON.stringify(current.visibleColumns) !== JSON.stringify(next.visibleColumns)) {
+                  for (const col of threadPane.columns) col.hidden = !next.visibleColumns.includes(col.id);
+                  threadPane.persistColumnStates();
+                  threadPane.updateColumns(true);
+                }
+                threadPane.restoreSortIndicator();
+                paneLayout.folderPaneSplitter.isCollapsed = !next.folderPaneVisible;
+              };
+              try {
+                change(before, after);
+                if (JSON.stringify(state()) === JSON.stringify(after)) return { applied: true, before, after };
+              } catch { /* Restore the previous visible state below. */ }
+              change(state(), before);
+              return { error: "View change unconfirmed", restored: JSON.stringify(state()) === JSON.stringify(before) };
+            }
+            // END APPEARANCE
+
             // BEGIN TOOL DISPATCH
             async function callTool(name, args) {
               const group = buildTools().find(tool => tool.name === name)?.group;
@@ -18216,12 +18305,16 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 case "cancelAuthentication":
                   try { return handleSetup(name, args); }
                   catch { return { error: "Native setup unavailable" }; }
+                case "configureTheme":
+                case "configureFolderView":
                 case "createIdentity":
                 case "configureCalendar":
                 case "createAddressBook":
                 case "openSettings":
                   if (!configurationAllowed()) return { error: "Enable Allow profile configuration with unrestricted account access." };
                   try {
+                    if (name === "configureTheme") return await configureTheme(args);
+                    if (name === "configureFolderView") return configureFolderView(args);
                     if (name === "createIdentity") return createIdentity(args);
                     if (name === "createAddressBook") return createAddressBook(args);
                     if (name === "configureCalendar") return configureCalendar(args);

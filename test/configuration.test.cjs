@@ -258,6 +258,33 @@ it('previews a bounded set of accessible headers without persisting or applying 
   assert.ok(ctx.previewFilter({ conditions }).error);
 });
 
+it('previews folder view changes and refuses stale paths or unknown columns', () => {
+  const columns = [{ id: 'subjectCol', sortKey: 'bySubject' }, { id: 'dateCol', sortKey: 'byDate' }];
+  const pane = {
+    threadPane: { columns, persistColumnStates() {}, updateColumns() {}, restoreSortIndicator() {} },
+    paneLayout: { folderPaneSplitter: { isCollapsed: false } },
+    gViewWrapper: { primarySortColumnId: 'dateCol', showThreaded: true },
+  };
+  const ctx = {
+    Ci: { nsMsgFolderFlags: { Virtual: 1 } },
+    Services: { wm: { getMostRecentWindow: () => ({}) } },
+    isFolderAccessible: folder => folder.URI === 'inbox',
+    getTabmail: () => ({ currentTabInfo: {
+      mode: { name: 'mail3PaneTab' }, folder: { URI: 'inbox' }, chromeBrowser: { contentWindow: pane },
+    } }),
+  };
+  vm.runInNewContext(section('APPEARANCE'), ctx);
+  const desired = { folderPath: 'inbox', visibleColumns: ['subjectCol'], folderPaneVisible: false };
+  assert.ok(ctx.configureFolderView({ ...desired, folderPath: 'stale' }).error);
+  assert.ok(ctx.configureFolderView({ ...desired, visibleColumns: ['unknown'] }).error);
+  assert.equal(ctx.configureFolderView(desired).applied, false);
+  assert.equal(pane.paneLayout.folderPaneSplitter.isCollapsed, false);
+  assert.equal(ctx.configureFolderView({ ...desired, apply: true }).applied, true);
+  assert.equal(columns[1].hidden, true);
+  assert.equal(pane.paneLayout.folderPaneSplitter.isCollapsed, true);
+  assert.equal(ctx.configureFolderView({ ...desired, apply: true }).applied, false);
+});
+
 it('requires explicit permission and unrestricted access', () => {
   const c = setup();
   assert.equal(c.configurationAllowed(), false);

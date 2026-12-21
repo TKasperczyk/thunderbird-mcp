@@ -12,6 +12,7 @@ this.ToolAccess = (() => {
     createAccount: Object.freeze(["getAuthenticationStatus"]),
     requestAuthentication: Object.freeze(["getAuthenticationStatus"]),
     cancelAuthentication: Object.freeze(["getAuthenticationStatus"]),
+    configureFolderView: Object.freeze(["getMessageHeaders"]),
     configureCalendar: Object.freeze(["listCalendars"]),
     previewFilter: Object.freeze(["listFilters", "getMessageHeaders", "searchMessages"]),
   });
@@ -50,6 +51,8 @@ this.ToolAccess = (() => {
     configureCalendar: "0.12.0",
     openSettings: "0.12.0",
     previewFilter: "0.12.0",
+    configureTheme: "0.12.0",
+    configureFolderView: "0.12.0",
     getUnsubscribeInfo: "0.11.0",
     repairFolder: "0.11.0",
     updateDraft: "0.11.0",

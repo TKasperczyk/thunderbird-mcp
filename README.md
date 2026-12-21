@@ -396,6 +396,18 @@ in Thunderbird before proceeding. Other resources may have been added
 concurrently.
 
 
+### Appearance
+
+`configureTheme` switches between Thunderbird's built-in `system`, `light`
+and `dark` themes. `configureFolderView` takes the current folder's
+`folderPath`. Call it first to discover column IDs and the existing view.
+Use `visibleColumns` including `subjectCol`, `folderPaneVisible`, `sortColumn`,
+`order` and `grouping` to preview a change. Both tools require **Allow profile
+configuration**. Add `apply: true` to update the UI. Column visibility applies
+to table view. Use `applyConfiguration` with `settings.messageList` set to
+`table` or `cards` to switch the layout.
+
+
 ### Access Control
 
 | Tool | Description |
