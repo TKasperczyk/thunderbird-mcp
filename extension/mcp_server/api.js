@@ -2814,6 +2814,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
           type: "object",
           properties: {
             query: { type: "string", description: "Text to search. Multi-word queries are AND-of-tokens: every word must appear somewhere across subject/author/recipients/ccList/preview (or inside the selected field when an operator is used). Prefix with 'from:', 'subject:', 'to:', or 'cc:' to restrict matching to one field (e.g. 'from:Alice Smith' requires both tokens in the author field). A single full email address with from:, to: or cc: (optionally mailto:) matches a parsed mailbox exactly, ignoring case. Partial values still match by substring. Use mid: (alias messageid:) for an exact, case-preserving RFC Message-ID, e.g. mid:<Id@example.org>. This looks up local indexes and cannot be combined with searchBody:true. Use empty string to match all." },
+            folderRole: { type: "string", enum: ["inbox", "sent", "drafts", "archive", "trash", "junk"], description: "Search special folders across allowed accounts. Archive includes descendants by default. Other roles match only the folder unless includeSubfolders is true. Incompatible with folderPath and searchBody." },
+            correspondent: { type: "string", minLength: 1, description: "Exact email address in From, To or Cc, in either direction. Header search only." },
+            unansweredOnly: { type: "boolean", description: "Exclude messages marked Replied by Thunderbird. This flag cannot prove a reply is due. Header search only." },
             folderPath: { type: "string", description: "Optional folder URI (from listFolders) to limit search to that folder and its subfolders. Scoped header searches may wait up to 5 seconds for the named selectable IMAP folder's sync, within the search budget. Descendants, mid: lookups and searchBody do not wait. Count/page objects can include folderRefresh with status, joinedInFlight, updateConfirmed, warning or error; only updateConfirmed:true confirms server success. Plain arrays are unchanged." },
             startDate: { type: "string", description: "Filter messages on or after this ISO 8601 date" },
             endDate: { type: "string", description: "Filter messages on or before this ISO 8601 date. Date-only strings (e.g. '2024-01-15') include the full day." },
@@ -7520,7 +7523,16 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               return 1;
             }
 
-            async function searchMessages(query, folderPath, startDate, endDate, maxResults, offset, sortOrder, unreadOnly, flaggedOnly, tag, includeSubfolders, countOnly, searchBody, dedupByMessageId, fullRecipients) {
+            async function searchMessages(query, folderPath, startDate, endDate, maxResults, offset, sortOrder, unreadOnly, flaggedOnly, tag, includeSubfolders, countOnly, searchBody, dedupByMessageId, fullRecipients, options = {}) {
+              const { folderRole, correspondent, unansweredOnly } = options;
+              if (folderRole && folderPath) return { error: "Choose folderRole or folderPath." };
+              if (searchBody && (folderRole || correspondent || unansweredOnly)) {
+                return { error: "folderRole, correspondent and unansweredOnly require header search." };
+              }
+              const mailbox = correspondent?.trim().toLowerCase();
+              if (correspondent != null && !MAILBOX_ADDRESS_PATTERN.test(mailbox)) {
+                return { error: "Use a single email address for correspondent." };
+              }
 	              const idOperator = /^(?:mid|messageid):/i.exec(query);
               let indexedId;
               if (idOperator) {
@@ -7603,6 +7615,10 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   const keywords = (msgHdr.getStringProperty("keywords") || "").split(/\s+/);
                   if (!keywords.includes(tag)) return;
                 }
+                if (unansweredOnly && (msgHdr.flags & Ci.nsMsgMessageFlags.Replied)) return;
+                if (mailbox && !["author", "recipients", "ccList"].some(field =>
+                  MailServices.headerParser.parseEncodedHeaderW(msgHdr[field] || "")
+                    .some(address => address.email?.toLowerCase() === mailbox))) return;
                 if (failedQuery) return;
                 let requiresEncryptedAccess = false;
                 if (exactAddress) {
@@ -7638,8 +7654,11 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               }
 
               let visitedFolders = 0;
+              const visited = new Set();
               let syncedFolder = null;
               async function searchFolder(folder) {
+                if (visited.has(folder.URI)) return;
+                visited.add(folder.URI);
                 if (visitedFolders++ > 0) {
                   await new Promise(resolve => Services.tm.dispatchToMainThread(resolve));
                 }
@@ -7666,7 +7685,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 }
 
                 try {
-                  const recurse = includeSubfolders !== false; // default true
+                  const recurse = includeSubfolders ?? (!folderRole || folderRole === "archive");
                   if (recurse && folder.hasSubFolders) {
                     // Do not retain a native folder iterator across recursive awaits.
                     for (const subfolder of Array.from(folder.subFolders)) {
@@ -7679,22 +7698,40 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 }
               }
 
-              if (folderPath) {
-                const result = getAccessibleFolder(folderPath);
-                if (result.error) return result;
-                // Only the named, selectable IMAP folder waits. This consumes
-                // the search budget; descendants retain their background refresh.
-                const folder = result.folder;
-                if (!indexedId && !searchTimeExpired(scan) && folder.server?.type === "imap" && !folder.isServer &&
-                    !(folder.flags & (Ci.nsMsgFolderFlags.Virtual | Ci.nsMsgFolderFlags.ImapNoselect))) {
-                  const remaining = scan.deadline - Date.now();
-                  if (remaining > 0) {
-                    scan.folderRefresh = await waitForFolderRefresh(folder, Math.min(SEARCH_SYNC_TIMEOUT_MS, remaining),
-                      { requireFreshUpdate: true });
-                    if (scan.folderRefresh.updateConfirmed === true) syncedFolder = folder;
+              if (folderRole || folderPath) {
+                const paths = [];
+                if (folderRole) {
+                  const flags = { inbox: 0x1000, sent: 0x200, drafts: 0x400, archive: 0x4000, trash: 0x100, junk: 0x40000000 };
+                  if (!Object.hasOwn(flags, folderRole)) return { error: "Unknown folderRole." };
+                  function collect(folder) {
+                    if (searchTimeExpired(scan)) return;
+                    try {
+                      if (folder.flags & Ci.nsMsgFolderFlags.Virtual) return;
+                      if (!folder.isServer && (folder.flags & flags[folderRole])) paths.push(folder.URI);
+                      if (folder.hasSubFolders) for (const child of folder.subFolders) collect(child);
+                    } catch { scan.truncated = true; }
                   }
+                  for (const account of getAccessibleAccounts()) collect(account.incomingServer.rootFolder);
+                } else paths.push(folderPath);
+                for (const path of paths) {
+                  if (searchTimeExpired(scan)) break;
+                  if (visited.has(path)) continue;
+                  const result = getAccessibleFolder(path);
+                  if (result.error) return result;
+                  const folder = result.folder;
+                  if (!indexedId && !searchTimeExpired(scan) && folder.server?.type === "imap" && !folder.isServer &&
+                      !(folder.flags & (Ci.nsMsgFolderFlags.Virtual | Ci.nsMsgFolderFlags.ImapNoselect))) {
+                    const remaining = scan.deadline - Date.now();
+                    if (remaining > 0) {
+                      const refresh = await waitForFolderRefresh(folder, Math.min(SEARCH_SYNC_TIMEOUT_MS, remaining),
+                        { requireFreshUpdate: true });
+                      if (paths.length === 1) scan.folderRefresh = refresh;
+                      else if (!refresh.updateConfirmed) scan.truncated = true;
+                      if (refresh.updateConfirmed === true) syncedFolder = folder;
+                    }
+                  }
+                  await searchFolder(result.folder);
                 }
-                await searchFolder(result.folder);
               } else {
                 for (const account of getAccessibleAccounts()) {
                   if (searchTimeExpired(scan)) break;
@@ -17583,7 +17620,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 case "listFolders":
                   return listFolders(args.accountId, args.folderPath, args.format, args.favoritesOnly);
                 case "searchMessages":
-                  return await searchMessages(args.query || "", args.folderPath, args.startDate, args.endDate, args.maxResults, args.offset, args.sortOrder, args.unreadOnly, args.flaggedOnly, args.tag, args.includeSubfolders, args.countOnly, args.searchBody, args.dedupByMessageId, args.fullRecipients);
+                  return await searchMessages(args.query || "", args.folderPath, args.startDate, args.endDate, args.maxResults, args.offset, args.sortOrder, args.unreadOnly, args.flaggedOnly, args.tag, args.includeSubfolders, args.countOnly, args.searchBody, args.dedupByMessageId, args.fullRecipients, args);
                 case "getMessage":
                   return await getMessage(args.messageId, args.folderPath, args.saveAttachments, args.bodyFormat, args.rawSource, args.includeInlineImages);
                 case "getMessages":

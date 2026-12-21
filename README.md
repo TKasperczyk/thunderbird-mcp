@@ -110,6 +110,14 @@ Deletion detaches the view once without deleting storage, saves the updated save
 
 `searchMessages` scans cooperatively with a best-effort 20-second budget. Header searches collect and sort matches before pagination, including those beyond 10,000; only the returned page loads full result fields. `countOnly` returns a best-effort count of currently resolvable, non-expunged collected candidates, respecting `dedupByMessageId` and including candidates beyond the requested page. It rechecks candidates cooperatively without loading result content. If the deadline cuts that recheck short, only validated candidates count and the response reports `truncated: true`; the count can be zero if collection already used the budget. Counts need not equal a page's length or `totalMatches`, which describes collected candidates before page hydration. Folders can change during a search, even if no truncation is reported. Opening a native database and taking its key snapshot are synchronous and cannot be interrupted by this budget.
 
+For the oldest sent message use `searchMessages` with
+`{"query":"","folderRole":"sent","sortOrder":"asc","maxResults":1,"offset":0}`.
+Roles cover accessible accounts regardless of localized folder names. Choose
+`inbox`, `sent`, `drafts`, `archive`, `trash` or `junk` instead of a folder URI.
+Only archives include subfolders by default. Use `correspondent` for one
+exact From, To or Cc address and `unansweredOnly` to exclude messages
+Thunderbird marked as replied. These filters work with header search.
+
 Use `mid:CaseSensitive@example.org` or `messageid:<CaseSensitive@example.org>` to look up that ID in each accessible folder's local index. A percent-encoded separator such as `%40` is decoded once. When the operand already has `@`, literal percent escapes are preserved. The lookup uses the usual filters, pagination, and `dupLocations`, preferring Inbox and ordinary folders over Gmail All Mail for duplicate hits. This operator does not request a refresh and is incompatible with `searchBody: true`.
 
 For `from:`, `to:`, and `cc:`, one full address such as `from:mailto:ann@example.org` matches a parsed mailbox case-insensitively. Thunderbird decodes encoded headers during parsing. Partial addresses, names, and domains keep the usual substring matching.
