@@ -1,7 +1,7 @@
 # Thunderbird MCP
 
 [![CI](https://github.com/TKasperczyk/thunderbird-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/TKasperczyk/thunderbird-mcp/actions/workflows/ci.yml)
-[![Tools](https://img.shields.io/badge/49_Tools-email%2C_compose%2C_filters%2C_calendar%2C_contacts-blue.svg)](#what-you-can-do)
+[![Tools](https://img.shields.io/badge/MCP_Tools-email%2C_compose%2C_filters%2C_calendar%2C_contacts-blue.svg)](#what-you-can-do)
 [![Localhost Only](https://img.shields.io/badge/Privacy-localhost_only-green.svg)](#security)
 [![Thunderbird](https://img.shields.io/badge/Thunderbird-128%2B-0a84ff.svg)](https://www.thunderbird.net/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-grey.svg)](LICENSE)
@@ -18,7 +18,7 @@ Give your AI assistant full access to Thunderbird -- search mail, compose messag
 
 ## Why?
 
-Thunderbird has no official API for AI tools. Your AI assistant can't read your email, can't help you draft replies, can't organize your inbox. This extension fixes that -- it exposes 53 tools over MCP so any compatible AI (Claude, GPT, local models) can work with your mail the way you'd expect.
+Thunderbird has no official API for AI tools. Your AI assistant can't read your email, can't help you draft replies, can't organize your inbox. This extension fixes that -- it exposes tools over MCP so any compatible AI (Claude, GPT, local models) can work with your mail the way you'd expect.
 
 Compose sends and event/task creation require review by default because **Block `skipReview`** starts enabled. The separate, default-off **Allow attendee-free events to skip review** option lets you automate attendee-free event creation while keeping the block enabled. The block also refuses `saveDraft` with `sendAt` for scheduled delivery through Send Later; plain drafts remain available. Re-enabling the block does not cancel already scheduled drafts. While enabled, meetings with attendees other than the calendar user are read-only through MCP, and adding attendees is blocked because calendar servers can email invitations, updates, or cancellations without review. Automatic Forward/Reply filter actions have a separate opt-in, disabled by default.
 
@@ -298,6 +298,37 @@ If a series cannot be expanded safely with a bounded count, expansion fails, or 
 
 Each event includes `organizer: { id, commonName }`, up to 100 `attendees`, `attendeeCount` with the full count, and `myParticipationStatus` (empty when unavailable). Do not use a truncated attendee list as an update replacement, since that would remove the omitted attendees.
 
+### Profile configuration
+
+Enable **Allow profile configuration** in the add-on options only for trusted
+clients. These tools require unrestricted account access. Tool Access also
+applies. Keep a copy of the profile before making large changes.
+
+| Tool | Purpose |
+|---|---|
+| `getConfiguration` | Read supported preferences, tag definitions, mail account options and identity settings. Free text such as signatures may contain personal data. |
+| `applyConfiguration` | Preview a patch, then repeat with `apply: true` to commit it. The response includes the old and new values. Repeating an unchanged patch performs no writes. |
+
+```json
+{
+  "settings": { "density": "compact", "defaultView": "threaded", "defaultSort": 18, "defaultSortOrder": "descending" },
+  "accounts": [{ "id": "account2", "doBiff": true, "biffMinutes": 5 }],
+  "identities": [{ "id": "id1", "signatureText": "Regards, Alex" }],
+  "tags": [{ "key": "mcp-review", "name": "Review", "color": "#336699" }]
+}
+```
+
+Use IDs from the current profile. Use `listFolders` for favorite flags and
+folder URIs. Pass `favorites: [{folderPath, favorite}]` to change them.
+Default views apply to new folders. Existing folder views can override them.
+Plain text signature updates refuse file and HTML signatures. To rename a tag
+supply its existing key and new name. Removing a tag definition with
+`remove: true` leaves keywords on messages. Create new tags with lowercase
+`mcp-` keys. On write failure the tool attempts to undo earlier changes.
+Verify the result with a fresh read. Exported values cover supported fields
+only and are specific to the profile.
+
+
 ### Access Control
 
 | Tool | Description |
@@ -543,7 +574,7 @@ thunderbird-mcp/
 │   ├── options.js              # Settings page logic
 │   ├── icons/                  # Extension icons
 │   └── mcp_server/
-│       ├── api.js              # All 49 MCP tools + auth + access control
+│       ├── api.js              # MCP tools + auth + access control
 │       └── schema.json
 ├── test/                       # Test suite (node:test, zero dependencies)
 └── scripts/

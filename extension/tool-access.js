@@ -34,6 +34,8 @@ this.ToolAccess = (() => {
     listVirtualFolders: "0.10.0",
     deleteVirtualFolder: "0.10.0",
     searchByThread: "0.11.0",
+    getConfiguration: "0.12.0",
+    applyConfiguration: "0.12.0",
     getUnsubscribeInfo: "0.11.0",
     repairFolder: "0.11.0",
     updateDraft: "0.11.0",

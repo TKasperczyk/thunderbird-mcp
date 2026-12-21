@@ -72,6 +72,8 @@ function normalizeGetMessagesLimit(value) {
 }
 
 const ALL_TOOLS = [
+  { name: "getConfiguration", group: "system", crud: "read" },
+  { name: "applyConfiguration", group: "system", crud: "update" },
   { name: "listAccounts", group: "system", crud: "read" },
   { name: "listFolders", group: "system", crud: "read" },
   { name: "getAccountAccess", group: "system", crud: "read" },

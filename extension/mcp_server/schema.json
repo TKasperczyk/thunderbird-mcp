@@ -137,6 +137,18 @@
         ]
       },
       {
+        "name": "getAllowConfiguration",
+        "type": "function",
+        "async": true,
+        "parameters": []
+      },
+      {
+        "name": "setAllowConfiguration",
+        "type": "function",
+        "async": true,
+        "parameters": [{ "name": "allowConfiguration", "type": "boolean" }]
+      },
+      {
         "name": "getAllowContactWrites",
         "type": "function",
         "async": true,

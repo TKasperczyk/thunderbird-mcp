@@ -689,6 +689,15 @@ const loadFilterSendActionsPref = bindOptInPreference({
   write: value => browser.mcpServer.setAllowFilterSendActions(value),
 });
 
+const loadConfigurationPref = bindOptInPreference({
+  key: "allowConfiguration",
+  buttonId: "saveConfigurationBtn",
+  statusId: "saveConfigurationStatus",
+  read: () => browser.mcpServer.getAllowConfiguration(),
+  write: value => browser.mcpServer.setAllowConfiguration(value),
+});
+loadConfigurationPref().catch(() => console.error("Could not load configuration permission"));
+
 // BEGIN OPTIONS CONTACT WRITES
 const loadContactWritesPref = bindOptInPreference({
   key: "allowContactWrites",
