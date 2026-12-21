@@ -2825,6 +2825,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             tag: { type: "string", description: "Filter by tag keyword (e.g. '$label1' for Important, or a custom tag). Only messages with this tag are returned." },
             includeSubfolders: { type: "boolean", description: "If false, only search the specified folder — not its subfolders. Default: true." },
             countOnly: { type: "boolean", description: "If true, return a best-effort count of currently resolvable, non-expunged collected candidates, respecting dedupByMessageId and including candidates beyond the requested page. Rechecks yield without hydrating result content. If the search deadline interrupts validation, only validated rows count and truncated:true is returned; this count can be zero." },
+            summary: { type: "boolean", description: "Return counts for the entire header search, including unread, flagged and replied. Combine with startDate and endDate for a period summary. No message bodies." },
             searchBody: { type: "boolean", description: "If true, search full message bodies using Thunderbird's Gloda index (slower but finds text beyond the ~200 char preview). Requires query. IMAP accounts need offline sync enabled for body indexing. Gloda supplies relevance-limited candidates without a completeness indicator; object responses report truncated:true. Without offset, message results remain a plain array without completeness information. Narrow the text query; use header search when header/preview matching is sufficient." },
             dedupByMessageId: { type: "boolean", description: "If false, return every folder/label location for messages found in multiple folders. Default: true, which collapses the same RFC Message-ID into one row and lists the other folder paths in dupLocations." },
             fullRecipients: { type: "boolean", description: fullRecipientsDescription },
@@ -4391,6 +4392,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 // Validate only within the original search budget. Keep primitive
                 // candidates across yields, never native databases or headers.
                 const countsByAccount = new Map();
+                const emptyCounts = () => ({ count: 0, unread: 0, flagged: 0, replied: 0 });
                 // Block scope in an async frame can retain native handles while
                 // suspended. Keep every database/header in a synchronous call.
                 function validateCountChunk(index) {
@@ -4415,10 +4417,20 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     if (searchTimeExpired(scan)) break;
                     try {
                       const entry = databases.get(row.folderPath);
-                      if (getLiveMessageHeader(entry?.db, row._messageKey, row.id)) {
-                        const counts = countsByAccount.get(entry.accountKey) || { public: 0, protected: 0 };
-                        if (row._requiresEncryptedAccess) counts.protected++;
-                        else counts.public++;
+                      const header = getLiveMessageHeader(entry?.db, row._messageKey, row.id);
+                      if (header) {
+                        const counts = countsByAccount.get(entry.accountKey) ||
+                          { public: emptyCounts(), protected: emptyCounts() };
+                        const bucket = row._requiresEncryptedAccess ? counts.protected : counts.public;
+                        if (scan.summary) {
+                          const unread = !header.isRead;
+                          const flagged = header.isFlagged;
+                          const replied = header.flags & Ci.nsMsgMessageFlags.Replied;
+                          if (unread) bucket.unread++;
+                          if (flagged) bucket.flagged++;
+                          if (replied) bucket.replied++;
+                        }
+                        bucket.count++;
                         countsByAccount.set(entry.accountKey, counts);
                         continue;
                       }
@@ -4441,16 +4453,19 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 // totals. Never reopen folders after the validation deadline.
                 const allowedAccounts = new Set(getAllowedAccountIds());
                 allowEncrypted = isPrivacyOptInEnabled(PREF_ALLOW_ENCRYPTED_MESSAGES);
-                let count = 0;
+                const totals = emptyCounts();
                 for (const [accountKey, counts] of countsByAccount) {
                   if (allowedAccounts.size && !allowedAccounts.has(accountKey)) {
                     scan.truncated = true;
                     continue;
                   }
-                  count += counts.public + (allowEncrypted ? counts.protected : 0);
-                  if (!allowEncrypted && counts.protected) scan.truncated = true;
+                  for (const key of Object.keys(totals)) {
+                    totals[key] += counts.public[key] + (allowEncrypted ? counts.protected[key] : 0);
+                  }
+                  if (!allowEncrypted && counts.protected.count) scan.truncated = true;
                 }
-                response = { count };
+                const { count, ...summary } = totals;
+                response = scan.summary ? { count, summary } : { count };
               } else {
                 finalResults.sort((a, b) => sortOrder === "asc" ? a._dateTs - b._dateTs : b._dateTs - a._dateTs);
                 response = paginate(finalResults, offset, effectiveLimit);
@@ -7520,7 +7535,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               return 1;
             }
 
-            async function searchMessages(query, folderPath, startDate, endDate, maxResults, offset, sortOrder, unreadOnly, flaggedOnly, tag, includeSubfolders, countOnly, searchBody, dedupByMessageId, fullRecipients) {
+            async function searchMessages(query, folderPath, startDate, endDate, maxResults, offset, sortOrder, unreadOnly, flaggedOnly, tag, includeSubfolders, countOnly, searchBody, dedupByMessageId, fullRecipients, summary = false) {
+              if (summary && searchBody) return { error: "Summary requires header search." };
 	              const idOperator = /^(?:mid|messageid):/i.exec(query);
               let indexedId;
               if (idOperator) {
@@ -7535,7 +7551,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 	                if (!query) return { error: "searchBody requires a non-empty query" };
 	                return glodaBodySearch(query, folderPath, startDate, endDate, maxResults, offset, sortOrder, unreadOnly, flaggedOnly, tag, countOnly, dedupByMessageId, fullRecipients);
 	              }
-	              const scan = { deadline: Date.now() + SEARCH_TIME_BUDGET_MS, truncated: false };
+              const scan = { deadline: Date.now() + SEARCH_TIME_BUDGET_MS, truncated: false, summary };
 	              const results = [];
 	              const lowerQuery = indexedId ? "" : (query || "").toLowerCase();
 	              const hasQuery = !!lowerQuery;
@@ -17583,7 +17599,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 case "listFolders":
                   return listFolders(args.accountId, args.folderPath, args.format, args.favoritesOnly);
                 case "searchMessages":
-                  return await searchMessages(args.query || "", args.folderPath, args.startDate, args.endDate, args.maxResults, args.offset, args.sortOrder, args.unreadOnly, args.flaggedOnly, args.tag, args.includeSubfolders, args.countOnly, args.searchBody, args.dedupByMessageId, args.fullRecipients);
+                  return await searchMessages(args.query || "", args.folderPath, args.startDate, args.endDate, args.maxResults, args.offset, args.sortOrder, args.unreadOnly, args.flaggedOnly, args.tag, args.includeSubfolders, args.countOnly || args.summary, args.searchBody, args.dedupByMessageId, args.fullRecipients, args.summary);
                 case "getMessage":
                   return await getMessage(args.messageId, args.folderPath, args.saveAttachments, args.bodyFormat, args.rawSource, args.includeInlineImages);
                 case "getMessages":
