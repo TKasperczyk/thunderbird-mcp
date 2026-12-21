@@ -9,6 +9,12 @@ this.ToolAccess = (() => {
   const dependencies = Object.freeze({
     dryRunCompose: Object.freeze(["sendMail"]),
     updateDraft: Object.freeze(["saveDraft"]),
+    createAccount: Object.freeze(["getAuthenticationStatus"]),
+    requestAuthentication: Object.freeze(["getAuthenticationStatus"]),
+    cancelAuthentication: Object.freeze(["getAuthenticationStatus"]),
+    configureFolderView: Object.freeze(["getMessageHeaders"]),
+    configureCalendar: Object.freeze(["listCalendars"]),
+    previewFilter: Object.freeze(["listFilters", "getMessageHeaders", "searchMessages"]),
   });
   // Permanent inventory, not a default for unregistered names. Every later
   // tool needs one introduction entry, even if another tool already blocks it.
@@ -34,6 +40,19 @@ this.ToolAccess = (() => {
     listVirtualFolders: "0.10.0",
     deleteVirtualFolder: "0.10.0",
     searchByThread: "0.11.0",
+    getConfiguration: "0.12.0",
+    applyConfiguration: "0.12.0",
+    createAccount: "0.12.0",
+    requestAuthentication: "0.12.0",
+    getAuthenticationStatus: "0.12.0",
+    cancelAuthentication: "0.12.0",
+    createIdentity: "0.12.0",
+    createAddressBook: "0.12.0",
+    configureCalendar: "0.12.0",
+    openSettings: "0.12.0",
+    previewFilter: "0.12.0",
+    configureTheme: "0.12.0",
+    configureFolderView: "0.12.0",
     getUnsubscribeInfo: "0.11.0",
     repairFolder: "0.11.0",
     updateDraft: "0.11.0",

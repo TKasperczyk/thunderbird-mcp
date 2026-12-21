@@ -1,7 +1,7 @@
 # Thunderbird MCP
 
 [![CI](https://github.com/TKasperczyk/thunderbird-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/TKasperczyk/thunderbird-mcp/actions/workflows/ci.yml)
-[![Tools](https://img.shields.io/badge/49_Tools-email%2C_compose%2C_filters%2C_calendar%2C_contacts-blue.svg)](#what-you-can-do)
+[![Tools](https://img.shields.io/badge/MCP_Tools-email%2C_compose%2C_filters%2C_calendar%2C_contacts-blue.svg)](#what-you-can-do)
 [![Localhost Only](https://img.shields.io/badge/Privacy-localhost_only-green.svg)](#security)
 [![Thunderbird](https://img.shields.io/badge/Thunderbird-128%2B-0a84ff.svg)](https://www.thunderbird.net/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-grey.svg)](LICENSE)
@@ -18,7 +18,7 @@ Give your AI assistant full access to Thunderbird -- search mail, compose messag
 
 ## Why?
 
-Thunderbird has no official API for AI tools. Your AI assistant can't read your email, can't help you draft replies, can't organize your inbox. This extension fixes that -- it exposes 53 tools over MCP so any compatible AI (Claude, GPT, local models) can work with your mail the way you'd expect.
+Thunderbird has no official API for AI tools. Your AI assistant can't read your email, can't help you draft replies, can't organize your inbox. This extension fixes that -- it exposes tools over MCP so any compatible AI (Claude, GPT, local models) can work with your mail the way you'd expect.
 
 Compose sends and event/task creation require review by default because **Block `skipReview`** starts enabled. The separate, default-off **Allow attendee-free events to skip review** option lets you automate attendee-free event creation while keeping the block enabled. The block also refuses `saveDraft` with `sendAt` for scheduled delivery through Send Later; plain drafts remain available. Re-enabling the block does not cancel already scheduled drafts. While enabled, meetings with attendees other than the calendar user are read-only through MCP, and adding attendees is blocked because calendar servers can email invitations, updates, or cancellations without review. Automatic Forward/Reply filter actions have a separate opt-in, disabled by default.
 
@@ -298,6 +298,116 @@ If a series cannot be expanded safely with a bounded count, expansion fails, or 
 
 Each event includes `organizer: { id, commonName }`, up to 100 `attendees`, `attendeeCount` with the full count, and `myParticipationStatus` (empty when unavailable). Do not use a truncated attendee list as an update replacement, since that would remove the omitted attendees.
 
+### Previewing filter conditions
+
+Call `previewFilter` with a `folderPath` and the proposed `conditions` from
+`createFilter`. The native matcher checks at most 1000 local headers or two
+seconds of work in database order. Inspect `truncated` and `skipped` before
+using the match count. Encrypted messages with recorded protection are skipped
+unless access is enabled. No rule is saved and no actions run. This preview
+covers indexed headers only. Body, arbitrary header and address book lookups
+are unavailable.
+
+
+### Profile configuration
+
+Enable **Allow profile configuration** in the add-on options only for trusted
+clients. These tools require unrestricted account access. Tool Access also
+applies. Keep a copy of the profile before making large changes.
+
+| Tool | Purpose |
+|---|---|
+| `getConfiguration` | Read supported preferences, tag definitions, mail account options and identity settings. Free text such as signatures may contain personal data. |
+| `applyConfiguration` | Preview a patch, then repeat with `apply: true` to commit it. The response includes the old and new values. Repeating an unchanged patch performs no writes. |
+
+```json
+{
+  "settings": { "density": "compact", "defaultView": "threaded", "defaultSort": 18, "defaultSortOrder": "descending" },
+  "accounts": [{ "id": "account2", "doBiff": true, "biffMinutes": 5 }],
+  "identities": [{ "id": "id1", "signatureText": "Regards, Alex" }],
+  "tags": [{ "key": "mcp-review", "name": "Review", "color": "#336699" }]
+}
+```
+
+Use IDs from the current profile. Use `listFolders` for favorite flags and
+folder URIs. Pass `favorites: [{folderPath, favorite}]` to change them.
+Default views apply to new folders. Existing folder views can override them.
+Plain text signature updates refuse file and HTML signatures. To rename a tag
+supply its existing key and new name. Removing a tag definition with
+`remove: true` leaves keywords on messages. Create new tags with lowercase
+`mcp-` keys. On write failure the tool attempts to undo earlier changes.
+Verify the result with a fresh read. Exported values cover supported fields
+only and are specific to the profile.
+
+
+### Native setup and sign-in
+
+The same configuration permission is required for these tools. Enter passwords,
+OAuth approvals and one-time codes only in Thunderbird. MCP clients must ask
+the user to complete these steps locally and poll by request ID. Never ask
+the user to paste a secret into a conversation.
+
+| Tool | Purpose |
+|---|---|
+| `createAccount` | Give `email` and `fullName` to prefill the Account Hub discovery form. For manual setup also specify both TLS servers. Thunderbird asks for local confirmation before creating the account. |
+| `requestAuthentication` | Use `incoming` or `smtp` with an account ID for native verification, or `calendar` or `addressBook` to open a setup wizard. |
+| `getAuthenticationStatus` | Poll the latest request by `requestId`. `configured` indicates mail account creation. A wizard that closes without a confirmed result returns `unconfirmed`. Only a successful server check returns `authenticated`. |
+| `cancelAuthentication` | Stop waiting. Close any remaining native prompt locally. Creation already in progress cannot be undone by this call. |
+
+Manual mail setup example for `createAccount`
+
+```json
+{
+  "email": "alex@example.org", "fullName": "Alex", "protocol": "imap",
+  "incoming": { "hostname": "imap.example.org", "port": 993, "security": "tls", "authentication": "password" },
+  "outgoing": { "hostname": "smtp.example.org", "port": 587, "security": "starttls", "authentication": "password" }
+}
+```
+
+The authentication field selects a method. Use `oauth2` for supported providers.
+The login name defaults to the email address. Override `username` per server.
+Manual POP3 setup keeps server copies even after local deletion or aging.
+SMTP verification uses Thunderbird's default server when the identity has
+no explicit selection. Use the discovery wizard for shared SMTP servers.
+For manual setup, verify
+the server names locally before approving. After creation, check incoming
+and outgoing separately. A failed check leaves the account available for
+correction. The server tracks one request in memory for up to ten minutes.
+After a restart inspect existing accounts before retrying. Native dialogs
+remain under user control. An expired or cancelled request stops tracking
+the result and can leave a dialog open.
+
+
+### Calendars, address books and sender identities
+
+These tools also require **Allow profile configuration** and unrestricted
+account access. Use Tool Access to disable individual operations.
+
+| Tool | Purpose |
+|---|---|
+| `createIdentity` | Preview an alias with `accountId`, `email` and `fullName`. Review the default identity's automatic Cc/Bcc recipients locally. Set `apply: true` to copy those recipients, sent copy settings and signing and encryption preferences. Select OpenPGP keys and S/MIME certificates separately in Thunderbird before sending. |
+| `createAddressBook` | Create or reuse a local book by `name`. Requires **Allow contact writes**. |
+| `configureCalendar` | Preview or apply changes to name, color, alarms and refresh interval. Give `calendarId` for existing calendars. Omit it for a local calendar selected by name. |
+| `openSettings` | Open general, compose, privacy, calendar, chat or add-on settings. With an account ID open its server, copies, addressing, synchronization, junk, encryption or SMTP page. Changes on these pages are made locally. |
+
+Use `requestAuthentication` for the network calendar and address book wizards.
+These wizards return `unconfirmed` on closure. Verify the intended resource
+in Thunderbird before proceeding. Other resources may have been added
+concurrently.
+
+
+### Appearance
+
+`configureTheme` switches between Thunderbird's built-in `system`, `light`
+and `dark` themes. `configureFolderView` takes the current folder's
+`folderPath`. Call it first to discover column IDs and the existing view.
+Use `visibleColumns` including `subjectCol`, `folderPaneVisible`, `sortColumn`,
+`order` and `grouping` to preview a change. Both tools require **Allow profile
+configuration**. Add `apply: true` to update the UI. Column visibility applies
+to table view. Use `applyConfiguration` with `settings.messageList` set to
+`table` or `cards` to switch the layout.
+
+
 ### Access Control
 
 | Tool | Description |
@@ -543,7 +653,7 @@ thunderbird-mcp/
 │   ├── options.js              # Settings page logic
 │   ├── icons/                  # Extension icons
 │   └── mcp_server/
-│       ├── api.js              # All 49 MCP tools + auth + access control
+│       ├── api.js              # MCP tools + auth + access control
 │       └── schema.json
 ├── test/                       # Test suite (node:test, zero dependencies)
 └── scripts/

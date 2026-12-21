@@ -455,6 +455,18 @@
   </div>
 </div>
 
+<div class="section">
+  <h2>Thunderbird configuration</h2>
+  <p>Allow clients to inspect and change profile settings, manage mail accounts,
+    tags and identities, and start native setup and sign-in. Only enable this for
+    trusted clients. Enter credentials exclusively in Thunderbird.</p>
+  <label><input type="checkbox" id="allowConfiguration" disabled> Allow profile configuration</label>
+  <div class="save-row">
+    <button id="saveConfigurationBtn" disabled>Save</button>
+    <span id="saveConfigurationStatus" class="save-status"></span>
+  </div>
+</div>
+
 <script src="tool-access.js"></script>
 <script src="options.js"></script>
 </body>
