@@ -279,6 +279,9 @@ describe('bridge request outcomes', () => {
     ['getMessage', {}],
     ['getMessages', {}],
     ['displayMessage', {}],
+    ['getTab', {}],
+    ['activateTab', { tabId: 'message' }],
+    ['openTab', { type: 'message' }],
   ]) {
     it(`${name} ${JSON.stringify(args)} outlasts the extension's 120 s server fetch`, async () => {
       const { runtime, requests } = loadRequests();
@@ -292,6 +295,8 @@ describe('bridge request outcomes', () => {
 
   for (const message of [
     toolCall('listFolders'),
+    toolCall('openTab', { type: 'folder' }),
+    toolCall('listTabs'),
     toolCall('sendMail'),
     ...['sendMail', 'replyToMessage', 'forwardMessage'].flatMap((name) =>
       [false, 'false', 1, 'TRUE', ' true', 'true ', 'yes'].map((skipReview) => toolCall(name, { skipReview }))

@@ -343,6 +343,14 @@ describe("Text returned by the production dispatcher", () => {
     });
   }
 
+  it("cleans senders in tab lists consistently with message authors", () => {
+    const runtime = loadPrivacyRuntime();
+    const sender = "Al\u202Eic\u200Be";
+    const result = runtime.sanitizeToolResultText({ tabs: [{ sender, message: { author: sender } }] });
+    assert.equal(result.tabs[0].sender, "Alice");
+    assert.equal(result.tabs[0].sender, result.tabs[0].message.author);
+  });
+
   it("cleans calendar/account/folder names, category lists, and columnar names while preserving paths", async () => {
     const runtime = loadPrivacyRuntime();
     const hidden = "na\u202Eme\u{E0041}";

@@ -559,6 +559,21 @@ describe("batch deadline, output budgets, and current permissions", () => {
 });
 
 describe("display and automatic draft entrypoints", () => {
+  it("allows view confirmation after an on-time message fetch near the read deadline", async () => {
+    const h = loadRead({ uncached: true, deferFetch: true, deferDisplay: true });
+    const pending = h.api.displayMessage(h.hdr.messageId, "folder", "tab");
+    await flush();
+    h.calls.startFetch();
+    h.clock.now += TIME - 1000;
+    h.calls.deliverRaw(CLEAR);
+    h.calls.stopFetch();
+    await flush();
+    h.clock.now += 2000;
+    h.display.header = h.hdr;
+    h.display.poll();
+    assert.equal((await pending).success, true);
+  });
+
   for (const mode of ["3pane", "tab", "window"]) {
     it(`reads back the requested message before confirming display in ${mode}`, async () => {
       const h = loadRead({ deferDisplay: true });
