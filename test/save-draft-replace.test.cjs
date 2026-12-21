@@ -12,6 +12,9 @@ const { SEND_LATER_NOW, SEND_LATER_READY, SEND_LATER_HEADER_PARSER, makeSendLate
 const source = fs.readFileSync(path.resolve(__dirname, "../extension/mcp_server/api.js"), "utf8");
 const DRAFTS_URI = "imap://user@example.test/Drafts";
 const DEFAULT_FCC = "mailbox://nobody@Local%20Folders/Sent";
+const CUSTOM_FCC = "imap://user@example.test/Custom-Sent";
+const LOCAL_CUSTOM_FCC = "mailbox://nobody@Local%20Folders/Custom-Sent";
+const OTHER_ACCOUNT_FCC = "imap://archive@example.test/Project-Sent";
 const OLD_ID = "old-draft-id";
 const NEW_ID = "new-draft@example.test";
 const OLD_KEY = 1;
@@ -27,7 +30,9 @@ const Ci = {
   nsIMsgComposeParams: Symbol("nsIMsgComposeParams"),
   nsIMsgCompDeliverMode: { Now: 0, SaveAsDraft: 4 },
   nsMsgMessageFlags: { Expunged: 8, IMAPDeleted: 0x200000 },
-  nsMsgFolderFlags: { Drafts: 0x400 },
+  nsMsgFolderFlags: {
+    Drafts: 0x400, Sent: 0x200, Queue: 0x800, Virtual: 0x20, ImapNoselect: 0x01000000,
+  },
   nsITimer: { TYPE_ONE_SHOT: 0 },
 };
 
@@ -40,15 +45,32 @@ function snippet(name) {
   return source.slice(start, end);
 }
 
+function makeFileableFolder(URI, overrides = {}) {
+  const isLocal = URI.startsWith("mailbox://");
+  return {
+    URI,
+    isServer: false,
+    canFileMessages: true,
+    flags: 0,
+    server: { type: isLocal ? "none" : "imap" },
+    accountKey: isLocal ? "account-local" : "account-1",
+    getFlag(flag) { return (this.flags & flag) !== 0; },
+    isSpecialFolder(flag) { return (this.flags & flag) !== 0; },
+    ...overrides,
+  };
+}
+
 function loadDraftTools(options = {}) {
   const clock = makeSendLaterClock();
   const calls = {
     finds: [], accessible: [], flags: [], sends: [], attachments: [], bodies: [],
     timerCancels: 0, queueTimers: [], deletes: [], views: [], refreshes: [], reads: [],
+    readOptions: [],
   };
   const folder = options.folder || {
     URI: DRAFTS_URI,
     server: { type: options.serverType || "none" },
+    accountKey: "account-1",
     updateFolder() { assert.fail("draft visibility must use waitForFolderRefresh"); },
     getUriForMsg: hdr => `mailbox-message://drafts#${hdr.messageKey}`,
     getFlag(flag) { calls.flags.push(flag); return options.draftsFlag !== false; },
@@ -79,7 +101,54 @@ function loadDraftTools(options = {}) {
     key: "identity-1", email: "sender@example.test", fullName: "Sender", draftFolder: DRAFTS_URI,
     doFcc: true, fccFolderURI: DEFAULT_FCC,
   };
+  const accounts = options.accounts || [{ key: "account-1", identities: [identity] }];
+  const foldersByUri = new Map();
+  for (const candidate of options.folders || []) {
+    foldersByUri.set(candidate.lookupUri || candidate.URI, candidate);
+  }
   const destination = options.destination || folder;
+  // Build an independent persisted message from the native compose fields.
+  // Mutations below model lost headers or parts in a successful copy.
+  function serializeSavedDraft([, sender, accountKey, fields, , , , , type, body]) {
+    const lines = ["Message-ID: " + fields.messageId, "X-Identity-Key: " + sender.key];
+    if (accountKey) lines.push("X-Account-Key: " + accountKey);
+    const add = (name, value, structured = true) => {
+      if (!value) return;
+      const encoded = /[^\p{ASCII}]/u.test(value)
+        ? mimeConverter.encodeMimePartIIStr_UTF8(value, structured, name.length + 2, 72) : value;
+      lines.push(name + ": " + encoded);
+    };
+    for (const name of ["From", "To", "Cc", "Bcc"]) add(name, fields[name.toLowerCase()]);
+    add("Reply-To", fields.replyTo);
+    add("Subject", fields.subject, false);
+    add("FCC", fields.fcc || (sender.doFcc && (sender.fccFolderURI || sender.fccFolder)), false);
+    add("References", fields.references);
+    for (const [name, value] of fields.headers) add(name, value, false);
+    lines.push("MIME-Version: 1.0");
+    const mixed = fields.attachments.length > 0;
+    if (mixed) lines.push('Content-Type: multipart/mixed; boundary="saved"', "", "--saved");
+    lines.push("Content-Type: " + type + "; charset=UTF-8");
+    const bytes = Buffer.from(body.replace(/\r?\n/g, "\r\n"));
+    if (options.savedBodyEncoding === "base64") {
+      lines.push("Content-Transfer-Encoding: base64", "", bytes.toString("base64"));
+    } else if (options.savedBodyEncoding === "quoted-printable") {
+      lines.push("Content-Transfer-Encoding: quoted-printable", "", bytes.toString("hex").replace(/../g, "=$&"));
+    } else {
+      lines.push("", bytes.toString());
+    }
+    for (const att of fields.attachments) {
+      lines.push("--saved", "Content-Type: " + att.contentType, 'Content-Disposition: attachment; filename="' + att.name + '"',
+        "Content-Transfer-Encoding: base64", "", att.base64 || att.content);
+    }
+    if (mixed) lines.push("--saved--");
+    const saved = Buffer.from([...lines, ""].join("\r\n")).toString("latin1");
+    return options.transformSavedRaw ? options.transformSavedRaw(saved) : saved;
+  }
+  const isAccountAllowed = key => {
+    if (options.accountDenied) return false;
+    if (options.allowedAccounts) return options.allowedAccounts.includes(key);
+    return true;
+  };
   const sandbox = {
     Ci, NSMSGKEY_NONE,
     Date: clock.Date, TextDecoder, atob, btoa,
@@ -92,11 +161,12 @@ function loadDraftTools(options = {}) {
     VIEW_READBACK_TIMEOUT_MS: 5000,
     isSkipReviewBlocked: () => options.blocked === true,
     isToolEnabled: name => !(options.disabledTools || []).includes(name),
+    isAccountAllowed,
     __tbMcpSendLaterInfo: Object.hasOwn(options, "info") ? options.info : SEND_LATER_READY,
     Components: { isSuccessCode: status => status === 0 },
     ChromeUtils: { generateQI: () => () => {} },
     MailServices: {
-      accounts: { accounts: [{ key: "account-1", identities: [identity] }] },
+      accounts: { accounts },
       mimeConverter,
       headerParser: options.headerParser || {
         parseDecodedHeader: (value, preserveGroups) => preserveGroups
@@ -146,14 +216,14 @@ function loadDraftTools(options = {}) {
       return timer;
     },
     isLocalMessageStore: candidate => candidate.server?.type === "none",
-    isFolderAccessible: () => !options.accountDenied,
+    isFolderAccessible: candidate => !!candidate && isAccountAllowed(candidate.accountKey || "account-1"),
     waitForFolderRefresh(_folder, timeoutMs) {
       calls.refreshes.push(timeoutMs);
       options.onRefresh?.(rows, successor);
       return Promise.resolve({ status: "loaded" });
     },
     readLocatedMessage(location) {
-      if (options.accountDenied) return { error: "Account access denied" };
+      if (options.accountDenied || !sandbox.isFolderAccessible(folder)) return { error: "Account access denied" };
       const msgHdr = rows.get(location.key);
       return msgHdr?.messageId === location.id ? { msgHdr, folder, location } : { error: "Message not found at original key" };
     },
@@ -170,9 +240,20 @@ function loadDraftTools(options = {}) {
       return row?.messageId === id && !(row.flags & Ci.nsMsgMessageFlags.Expunged) ? row : null;
     },
     hasRecordedEncryption: () => options.recordedEncryption === true,
-    classifyRawMessageReadSafety: () => options.safety || "clear",
+    classifyRawMessageReadSafety: raw => options.classifyRaw
+      ? options.classifyRaw(raw) : (options.safety || "clear"),
     isSameStoredMessage: (a, b) => a === b,
-    findIdentity: value => value === identity.key || value === identity.email ? identity : null,
+    findIdentity(value) {
+      for (const account of accounts) {
+        if (!isAccountAllowed(account.key)) continue;
+        for (const id of account.identities || []) {
+          if (id && (id.key === value || (id.email || "").toLowerCase() === String(value || "").toLowerCase())) {
+            return id;
+          }
+        }
+      }
+      return null;
+    },
     formatBodyHtml: text => `<p>${text}</p>`,
     findMessage(messageId, folderPath) {
       calls.finds.push({ messageId, folderPath });
@@ -187,11 +268,24 @@ function loadDraftTools(options = {}) {
       if (options.accessThrows) throw options.accessThrows;
       if (options.accessError) return { error: options.accessError };
       if (options.accountDenied) return { error: "Account access denied" };
-      return { folder: destination };
+      if (foldersByUri.has(uri)) {
+        const matched = foldersByUri.get(uri);
+        if (!sandbox.isFolderAccessible(matched)) {
+          return { error: `Account not accessible for folder: ${uri}` };
+        }
+        return { folder: matched };
+      }
+      if (uri === destination.URI || uri === folder.URI) {
+        if (!sandbox.isFolderAccessible(destination)) {
+          return { error: `Account not accessible for folder: ${uri}` };
+        }
+        return { folder: destination };
+      }
+      return { error: `Folder not found: ${uri}` };
     },
     setComposeIdentity(params, from) {
       calls.from = from;
-      params.identity = identity;
+      params.identity = (from && sandbox.findIdentity(from)) || identity;
       return options.identityError ? { error: options.identityError } : null;
     },
     resolveComposeFormat: (_identity, isHtml) => ({ useHtml: isHtml === true, format: 0 }),
@@ -199,12 +293,13 @@ function loadDraftTools(options = {}) {
       calls.bodies.push({ body, selectedIdentity, useHtml, isHtml, includeSignature });
       return body || "";
     },
-    materializeAttachmentDescs: descs => descs,
+    materializeAttachmentDescs: descs => descs.map(({ inlineBase64: _bytes, ...desc }) => desc),
     filePathsToAttachDescs(attachments = [], { dryRun = false } = {}) {
       calls.attachments.push(attachments);
       if (options.attachmentError) throw new Error(options.attachmentError);
       return {
-        descs: dryRun ? (attachments || []).map(a => typeof a === "string" ? { name: path.basename(a) } : a) : attachments || [],
+        descs: dryRun ? (attachments || []).map(a => typeof a === "string"
+          ? { name: path.basename(a) } : { ...a, inlineBase64: a.base64 || a.content }) : attachments || [],
         failed: [],
       };
     },
@@ -212,6 +307,7 @@ function loadDraftTools(options = {}) {
   };
   vm.createContext(sandbox);
   vm.runInContext([
+    snippet("OUTBOX DESTINATION GUARD"),
     snippet("OUTBOUND INLINE IMAGE HELPERS"), snippet("CUSTOM HEADER HELPERS"), snippet("OUTBOUND ATTACHMENT LIMITS"),
     snippet("TWO DIGIT PADDING"), snippet("DIRECT SEND ENCRYPTION GUARD"),
     snippet("MESSAGE ID LOOKUP HELPERS"), snippet("INLINE ATTACHMENT BASE64 HELPERS"),
@@ -226,12 +322,19 @@ function loadDraftTools(options = {}) {
     calls.convertedHtml = html;
     return html.replace(/<[^>]*>/g, "");
   };
-  sandbox.readCompleteRawMessage = msgHdr => {
+  sandbox.readCompleteRawMessage = (msgHdr, readOpts) => {
     calls.reads.push(msgHdr);
+    calls.readOptions.push(readOpts);
+    if (msgHdr === successor) {
+      readOpts.checkAccess();
+      options.onReadback?.();
+      if (options.readbackError) throw options.readbackError;
+      return Promise.resolve(options.savedRaw ?? serializeSavedDraft(calls.sends.at(-1)));
+    }
     return options.rawPending || Promise.resolve(options.raw);
   };
   return {
-    api: sandbox, calls, hdr, identity, clock, rows,
+    api: sandbox, calls, hdr, successor, identity, clock, rows,
     save(args = {}) {
       return sandbox.dispatchTool("saveDraft", {
         to: "new@example.test", subject: "New subject", body: "New body", isHtml: false,
@@ -901,7 +1004,7 @@ describe("updateDraft", () => {
   });
 
   for (const [name, headers, error] of [
-    ["Reply-To", ["Reply-To: reply@example.test"], /reply-to/i],
+    ["secondary Fcc2", [`Fcc2: ${CUSTOM_FCC}`], /fcc2/i],
     ["disposition receipt", ["Disposition-Notification-To: receipts@example.test"], /disposition-notification-to/i],
     ["return receipt", ["Return-Receipt-To: receipts@example.test"], /return-receipt-to/i],
     ["draft settings", [`${DRAFT_INFO}0; receipt=1; vcard=1; DSN=1; attachreminder=1`], /X-Mozilla-Draft-Info/i],
@@ -923,19 +1026,21 @@ describe("updateDraft", () => {
       const result = await h.update({ subject: "Change" });
       assert.equal(result.replaceVerified, true, result.error);
       assert.equal(h.calls.sends[0][3].subject, "Change");
+      assert.equal(h.calls.sends[0][3].fcc, undefined);
     });
   }
 
   for (const [label, headers, doFcc] of [
-    ["a custom Sent folder", ["Fcc: mailbox://nobody@Local%20Folders/Custom-Sent"], true],
     ["a no-copy override", ["Fcc: nocopy://"], true],
     ["duplicate Fcc headers", [`Fcc: ${DEFAULT_FCC}`, `FCC: ${DEFAULT_FCC}`], true],
     ["a non-empty Fcc with identity copying disabled", [`Fcc: ${DEFAULT_FCC}`], false],
+    ["an empty override when filing is enabled", ["Fcc:"], true],
+    ["an unavailable custom Sent folder", ["Fcc: mailbox://nobody@Local%20Folders/Missing-Sent"], true],
   ]) {
     it(`refuses ${label}`, async () => {
       const h = loadDraftTools({ raw: makeRawDraft(undefined, undefined, headers) });
       h.identity.doFcc = doFcc;
-      assert.match((await h.update({ subject: "Change" })).error, /custom or multiple Fcc/);
+      assert.match((await h.update({ subject: "Change" })).error, /Fcc/i);
       assertNoComposeSideEffects(h.calls);
       assert.deepEqual(h.calls.deletes, []);
     });
@@ -1064,6 +1169,505 @@ describe("updateDraft", () => {
       assert.deepEqual(h.calls.deletes, []);
     });
   }
+});
+
+describe("updateDraft Reply-To and custom Fcc preservation", () => {
+  const LONG_REFS = Array.from({ length: 24 }, (_, i) => `<thread-msg-${String(i).padStart(2, "0")}@example.test>`).join(" ");
+
+  it("preserves Reply-To equal to From and distinct Reply-To with default Sent behavior", async () => {
+    for (const [label, replyToHeader, expectedEmail, expectedName] of [
+      ["equal with display name", "Reply-To: Sender <sender@example.test>", "sender@example.test", "Sender"],
+      ["equal bare address", "Reply-To: sender@example.test", "sender@example.test", ""],
+      ["distinct display name", 'Reply-To: "Doe, Jane" <reply@example.test>', "reply@example.test", "Doe, Jane"],
+      ["RFC 2047 Q Unicode", "Reply-To: =?UTF-8?Q?Zo=C3=AB_M=C3=BCller?= <reply@example.test>", "reply@example.test", "Zoë Müller"],
+      ["RFC 2047 B CJK", "Reply-To: =?UTF-8?B?5byg5LiJ?= <reply@example.test>", "reply@example.test", "张三"],
+      ["Unicode EAI/IDN mailbox", "Reply-To: =?UTF-8?Q?Zo=C3=AB?= <zoë@münchen.example>", "zoë@münchen.example", "Zoë"],
+      ["quoted specials in display name", 'Reply-To: "Team: Support (West)" <support@example.test>', "support@example.test", "Team: Support (West)"],
+    ]) {
+      const raw = Buffer.from(makeRawDraft("Body text\r\n-- \r\nSignature", "text/plain", [
+        replyToHeader, "X-Project: Atlas",
+      ]), "utf8").toString("latin1");
+      const h = loadDraftTools({ raw });
+      const result = await h.update({ subject: "Updated subject" });
+      assert.equal(result.replaceVerified, true, `${label}: ${result.error || result.warning}`);
+      const fields = h.calls.sends[0][3];
+      const { headerParser } = loadThunderbirdHeaderParser();
+      const parsed = headerParser.parseEncodedHeaderW(fields.replyTo);
+      assert.equal(parsed.length, 1, label);
+      assert.equal(parsed[0].name, expectedName, label);
+      assert.equal(parsed[0].email, expectedEmail, label);
+      assert.equal(fields.fcc, undefined, `${label}: default Sent must remain unset`);
+      assert.equal(fields.subject, "Updated subject");
+      assert.match(fields.to, /jane@example.test/);
+      assert.equal(fields.cc, "carol@example.test");
+      assert.equal(fields.bcc, "bcc@example.test");
+      assert.equal(fields.headers.get("In-Reply-To"), "<parent@example.test>");
+      assert.equal(fields.references, "<root@example.test> <parent@example.test>");
+      assert.equal(fields.headers.get("X-Project"), "Atlas");
+      assert.deepEqual(h.calls.reads, [h.hdr, h.successor, h.hdr]);
+      assert.equal(h.calls.reads[1], h.successor);
+      assert.equal(typeof h.calls.readOptions[1]?.checkAccess, "function");
+      assert.equal(Number.isFinite(h.calls.readOptions[1]?.deadline), true);
+    }
+  });
+
+  it("preserves raw UTF-8 multi-address folded Reply-To", async () => {
+    const raw = Buffer.from(makeRawDraft(undefined, undefined, [
+      `Reply-To: Zoë <reply@example.test>,${CRLF} 张三 <team@example.test>`,
+    ]), "utf8").toString("latin1");
+    const h = loadDraftTools({ raw });
+    const result = await h.update({ subject: "Change" });
+    assert.equal(result.replaceVerified, true, result.error || result.warning);
+    const { headerParser } = loadThunderbirdHeaderParser();
+    const parsed = headerParser.parseEncodedHeaderW(h.calls.sends[0][3].replyTo);
+    assert.deepEqual(Array.from(parsed, ({ name, email }) => ({ name, email })), [
+      { name: "Zoë", email: "reply@example.test" },
+      { name: "张三", email: "team@example.test" },
+    ]);
+  });
+
+  for (const [label, uri, folderOverrides, doFcc] of [
+    ["same-account IMAP custom Fcc", CUSTOM_FCC, { accountKey: "account-1", server: { type: "imap" } }, true],
+    ["legitimate cross-account Local Folders Fcc", LOCAL_CUSTOM_FCC, { accountKey: "account-local", server: { type: "none" } }, true],
+    ["legitimate cross-account accessible mail account Fcc", OTHER_ACCOUNT_FCC, { accountKey: "account-2", server: { type: "imap" } }, true],
+    ["percent-encoded Unicode Fcc", "imap://user@example.test/Sent-%E4%B8%AD%E6%96%87", { accountKey: "account-1", server: { type: "imap" } }, true],
+  ]) {
+    it(`preserves ${label}`, async () => {
+      const target = makeFileableFolder(uri, folderOverrides);
+      const h = loadDraftTools({
+        raw: makeRawDraft(undefined, undefined, [`Fcc: ${uri}`]),
+        folders: [target],
+        accounts: [
+          { key: "account-1", identities: [] },
+          { key: "account-2", identities: [] },
+          { key: "account-local", identities: [] },
+        ],
+      });
+      h.api.MailServices.accounts.accounts[0].identities.push(h.identity);
+      h.identity.doFcc = doFcc;
+      const result = await h.update({ subject: "Change" });
+      assert.equal(result.replaceVerified, true, result.error || result.warning);
+      assert.equal(h.calls.sends[0][3].fcc, uri);
+      assert.equal(h.calls.sends[0][3].replyTo, undefined);
+      assert.equal(h.calls.reads[1], h.successor);
+    });
+  }
+
+  for (const [label, makeFccHeader] of [
+    ["raw UTF-8 Unicode Fcc URI", uri => Buffer.from(`Fcc: ${uri}`, "utf8").toString("latin1")],
+    ["RFC 2047 folded Unicode Fcc URI", uri => {
+      const { mimeConverter } = loadThunderbirdHeaderParser();
+      return `FCC: ${mimeConverter.encodeMimePartIIStr_UTF8(uri, false, 6, 72)}`;
+    }],
+  ]) {
+    it(`preserves ${label}`, async () => {
+      const uri = "imap://user@example.test/项目文件夹/子文件夹/2026-Sent-Archive-VeryLongFolderName";
+      const target = makeFileableFolder(uri, { accountKey: "account-1", server: { type: "imap" } });
+      const raw = makeRawDraft(undefined, undefined, [makeFccHeader(uri)]);
+      const h = loadDraftTools({ raw, folders: [target] });
+      const result = await h.update({ subject: "Change" });
+      assert.equal(result.replaceVerified, true, result.error || result.warning);
+      assert.equal(h.calls.sends[0][3].fcc, uri);
+    });
+  }
+
+  it("preserves Reply-To and custom Fcc together with Cc/Bcc, long References, HTML signature, attachments and X-headers on non-offline IMAP", async () => {
+    const html = "<p>Body text</p><div class=\"moz-signature\">-- <br>Sender Sig</div>";
+    const parts = [
+      "--draft-boundary", "Content-Type: text/html", "", html,
+      "--draft-boundary", ...PDF_PART, "--draft-boundary--",
+    ];
+    const target = makeFileableFolder(LOCAL_CUSTOM_FCC, { accountKey: "account-local", server: { type: "none" } });
+    const raw = [
+      "From: Sender <sender@example.test>",
+      "To: Jane <jane@example.test>",
+      "Cc: Carol <carol@example.test>",
+      "Bcc: Secret <bcc@example.test>",
+      "Reply-To: =?UTF-8?Q?Zo=C3=AB?= <reply@example.test>",
+      `FCC: ${LOCAL_CUSTOM_FCC}`,
+      "Subject: Original subject",
+      "X-Identity-Key: identity-1",
+      "X-Account-Key: account-1",
+      "X-Project: Atlas",
+      "In-Reply-To: <thread-msg-23@example.test>",
+      `References: ${LONG_REFS.replace(/ /g, `${CRLF} `)}`,
+      "MIME-Version: 1.0",
+      'Content-Type: multipart/mixed; boundary="draft-boundary"',
+      "", parts.join(CRLF), "",
+    ].join(CRLF);
+    const h = loadDraftTools({
+      raw, serverType: "imap", outerHeaders: null, folders: [target],
+    });
+    const result = await h.update({ subject: "New subject" });
+    assert.equal(result.replaceVerified, true, result.error || result.warning);
+    assert.deepEqual(Array.from(result.changed), ["subject"]);
+    assert.deepEqual(Array.from(result.attachments), [PDF_ATTACHMENT.name]);
+    const args = h.calls.sends[0];
+    const fields = args[3];
+    assert.equal(fields.subject, "New subject");
+    assert.equal(fields.replyTo, "Zoë <reply@example.test>");
+    assert.equal(fields.fcc, LOCAL_CUSTOM_FCC);
+    assert.equal(fields.to, "Jane <jane@example.test>");
+    assert.equal(fields.cc, "Carol <carol@example.test>");
+    assert.equal(fields.bcc, "Secret <bcc@example.test>");
+    assert.equal(fields.headers.get("In-Reply-To"), "<thread-msg-23@example.test>");
+    assert.equal(fields.references, LONG_REFS);
+    assert.equal(fields.headers.get("X-Project"), "Atlas");
+    assert.equal(args[8], "text/html");
+    assert.equal(args[9], html);
+    assert.deepEqual(fields.attachments.map(item => ({ ...item })), [PDF_ATTACHMENT]);
+    assert.deepEqual(h.calls.reads, [h.hdr, h.successor, h.hdr]);
+  });
+
+  it("allows explicit from naming the unchanged identity on a draft with Reply-To and custom Fcc", async () => {
+    const target = makeFileableFolder(CUSTOM_FCC);
+    const h = loadDraftTools({
+      raw: makeRawDraft(undefined, undefined, ["Reply-To: reply@example.test", `Fcc: ${CUSTOM_FCC}`]),
+      folders: [target],
+    });
+    const result = await h.update({ from: "sender@example.test", subject: "Change" });
+    assert.equal(result.replaceVerified, true, result.error || result.warning);
+    assert.deepEqual(Array.from(result.changed), ["subject"]);
+    assert.equal(h.calls.from, h.identity.key);
+    assert.equal(h.calls.sends[0][3].replyTo, "reply@example.test");
+    assert.equal(h.calls.sends[0][3].fcc, CUSTOM_FCC);
+  });
+
+  it("ignores caller-supplied Reply-To and Fcc on saveDraft and updateDraft", async () => {
+    const forged = { replyTo: "wrong@example.test", fcc: CUSTOM_FCC };
+    const first = loadDraftTools();
+    const next = loadDraftTools({ raw: makeRawDraft() });
+    assert.equal((await first.save({ ...PLAIN_DRAFT, ...forged })).success, true);
+    assert.equal((await next.update({ subject: "Edited", ...forged })).replaceVerified, true);
+    for (const args of [...first.calls.sends, ...next.calls.sends]) {
+      assert.equal(args[3].replyTo, undefined);
+      assert.equal(args[3].fcc, undefined);
+    }
+  });
+
+  for (const [label, headers] of [
+    ["multiple Reply-To headers", ["Reply-To: a@example.test", "Reply-To: b@example.test"]],
+    ["empty Reply-To", ["Reply-To:"]],
+    ["whitespace Reply-To", ["Reply-To:   "]],
+    ["address group", ["Reply-To: Team: a@example.test, b@example.test;"]],
+    ["empty address group", ["Reply-To: undisclosed-recipients:;"]],
+    ["non-email token", ["Reply-To: not-an-email"]],
+    ["empty angle brackets", ["Reply-To: Name <>"]],
+    ["invalid double-dot domain", ["Reply-To: a@example..test"]],
+    ["invalid leading-dot domain", ["Reply-To: a@.example.test"]],
+    ["space inside angle brackets", ["Reply-To: <bad email@example.test>"]],
+    ["multiple unquoted @ signs", ["Reply-To: a@b@c.test"]],
+    ["trailing comma", ["Reply-To: a@example.test,"]],
+    ["semicolon separator", ["Reply-To: a@example.test; b@example.test"]],
+    ["trailing garbage after >", ["Reply-To: <a@example.test> extra"]],
+    ["multiple angle pairs", ["Reply-To: Name <a@example.test> <b@example.test>"]],
+    ["unquoted comment", ["Reply-To: a@example.test (Comment)"]],
+    ["unterminated quote", ['Reply-To: "Jane <a@example.test>']],
+    ["NUL control char", ["Reply-To: a@example.test\x00"]],
+    ["invalid non-UTF-8 byte", ["Reply-To: Zo\xff <a@example.test>"]],
+    ["undecodable RFC 2047 charset", ["Reply-To: =?UNKNOWN-CHARSET?B?YWJj?= <a@example.test>"]],
+    ["malformed RFC 2047 Q-encoding", ["Reply-To: =?UTF-8?Q?Broken=ZZ?= <a@example.test>"]],
+    ["corrupt RFC 2047 UTF-8 bytes", ["Reply-To: =?UTF-8?Q?=FF?= <a@example.test>"]],
+    ["encoded newline", ["Reply-To: =?UTF-8?Q?bad=0Abcc?= <a@example.test>"]],
+    ["encoded NUL", ["Reply-To: =?UTF-8?B?YWJjAA==?= <a@example.test>"]],
+    ["mixed valid and invalid", ["Reply-To: a@example.test, bad"]],
+  ]) {
+    it(`rejects invalid Reply-To: ${label}`, async () => {
+      const h = loadDraftTools({ raw: makeRawDraft(undefined, undefined, headers) });
+      assert.match((await h.update({ subject: "Change" })).error, /Reply-To/i);
+      assertNoComposeSideEffects(h.calls);
+      assert.deepEqual(h.calls.deletes, []);
+    });
+  }
+
+  for (const [label, uri, folderStub, extraOptions] of [
+    ["no-copy override (uppercase)", "NOCOPY://", null],
+    ["non-URI text", "Custom-Sent", null],
+    ["multiple space-separated URIs", `${CUSTOM_FCC} ${LOCAL_CUSTOM_FCC}`, null],
+    ["control character in Fcc", `${CUSTOM_FCC}\x00`, null],
+    ["invalid raw UTF-8 in Fcc", "imap://user@example.test/Bad\xff", null],
+    ["undecodable RFC 2047 Fcc", "=?UNKNOWN-CHARSET?B?YWJj?=", null],
+    ["missing folder", CUSTOM_FCC, null],
+    ["restricted cross-account folder", "imap://secret@corp.test/Sent",
+      makeFileableFolder("imap://secret@corp.test/Sent", { accountKey: "account-secret" }),
+      { allowedAccounts: ["account-1"] }],
+    ["restricted Local Folders", LOCAL_CUSTOM_FCC,
+      makeFileableFolder(LOCAL_CUSTOM_FCC, { accountKey: "account-local" }),
+      { allowedAccounts: ["account-1"] }],
+    ["URI mismatch on resolved folder", CUSTOM_FCC,
+      makeFileableFolder("imap://user@example.test/Other-Sent", { lookupUri: CUSTOM_FCC })],
+    ["account root", "imap://user@example.test",
+      makeFileableFolder("imap://user@example.test", { isServer: true })],
+    ["Outbox folder", "mailbox://nobody@Local%20Folders/Unsent%20Messages",
+      makeFileableFolder("mailbox://nobody@Local%20Folders/Unsent%20Messages", { flags: Ci.nsMsgFolderFlags.Queue })],
+    ["subfolder inside Outbox", "mailbox://nobody@Local%20Folders/Unsent%20Messages/Sub",
+      makeFileableFolder("mailbox://nobody@Local%20Folders/Unsent%20Messages/Sub", {
+        isSpecialFolder: flag => flag === Ci.nsMsgFolderFlags.Queue,
+      })],
+    ["virtual saved-search folder", "imap://user@example.test/SavedSearch",
+      makeFileableFolder("imap://user@example.test/SavedSearch", { flags: Ci.nsMsgFolderFlags.Virtual })],
+    ["non-selectable IMAP folder", "imap://user@example.test/Namespace",
+      makeFileableFolder("imap://user@example.test/Namespace", { flags: Ci.nsMsgFolderFlags.ImapNoselect })],
+    ["non-fileable read-only folder", CUSTOM_FCC,
+      makeFileableFolder(CUSTOM_FCC, { canFileMessages: false })],
+    ["missing folder flags", CUSTOM_FCC,
+      makeFileableFolder(CUSTOM_FCC, { flags: undefined })],
+    ["unreadable folder flags", CUSTOM_FCC,
+      Object.defineProperty(makeFileableFolder(CUSTOM_FCC), "flags", { get() { throw new Error("unreadable"); } })],
+    ["NNTP newsgroup folder", "news://news.example.test/comp.mail",
+      makeFileableFolder("news://news.example.test/comp.mail", { server: { type: "nntp" } })],
+    ["RSS feed folder", "mailbox://nobody@Feeds/News",
+      makeFileableFolder("mailbox://nobody@Feeds/News", { server: { type: "rss" } })],
+  ]) {
+    it(`rejects invalid/unsafe custom Fcc: ${label}`, async () => {
+      const h = loadDraftTools({
+        raw: makeRawDraft(undefined, undefined, [`Fcc: ${uri}`]),
+        folders: folderStub ? [folderStub] : [],
+        ...extraOptions,
+      });
+      const result = await h.update({ subject: "Change" });
+      assert.match(result.error, /Fcc/i);
+      assert.doesNotMatch(JSON.stringify(result), /secret@corp\.test/);
+      assertNoComposeSideEffects(h.calls);
+      assert.deepEqual(h.calls.deletes, []);
+    });
+  }
+
+  it("does not fall back to a matching email for an ambiguous or inaccessible sender", async () => {
+    const raw = makeRawDraft(undefined, undefined, ["Reply-To: reply@example.test"]);
+    const key = "X-Identity-Key: identity-1";
+    for (const [stored, pattern] of [
+      [key + CRLF + key, /X-Identity-Key/], ["X-Identity-Key:", /X-Identity-Key/],
+      ["X-Identity-Key: stale", /X-Identity-Key/], ["X-Identity-Key: sender@example.test", /X-Identity-Key/],
+      ["X-Identity-Key: restricted", /X-Identity-Key/], ["", /cannot resolve/i],
+      [key + CRLF + "X-Account-Key: other", /X-Account-Key/],
+      [key + CRLF + "X-Account-Key: account-1" + CRLF + "X-Account-Key: account-1", /X-Account-Key/],
+      [key + CRLF + "In-Reply-To: <extra@example.test>", /multiple threading/],
+      [key + CRLF + "References: <extra@example.test>", /multiple threading/],
+    ]) {
+      const h = loadDraftTools({
+        raw: raw.replace(key + CRLF, stored ? stored + CRLF : ""), allowedAccounts: ["account-1"],
+      });
+      h.api.MailServices.accounts.accounts.push({ key: "other", identities: [{ ...h.identity, key: "restricted" }] });
+      assert.match((await h.update({ subject: "Change" })).error, pattern, stored);
+      assertNoComposeSideEffects(h.calls);
+    }
+    const one = loadDraftTools({ raw: raw.replace(key + CRLF, "") });
+    assert.equal((await one.update({ subject: "Change" })).replaceVerified, true);
+  });
+
+  it("rejects identity changes, ambiguous explicit From and alias rewrites", async () => {
+    for (const headers of [["Reply-To: reply@example.test"], ["Fcc: " + CUSTOM_FCC]]) {
+      const raw = makeRawDraft(undefined, undefined, headers);
+      const options = { raw, folders: [makeFileableFolder(CUSTOM_FCC)] };
+      const h = loadDraftTools(options);
+      const other = { ...h.identity, key: "id2", email: "other@example.test" };
+      h.api.MailServices.accounts.accounts[0].identities.push(other, { ...other, key: "id3" });
+      assert.match((await h.update({ from: "id2" })).error, /Cannot change sender identity/);
+      assert.match((await h.update({ from: other.email })).error, /Multiple accessible/);
+      options.raw = raw.replace("sender@example.test", "alias@example.test");
+      assert.match((await h.update({ from: h.identity.key })).error, /Cannot change sender identity/);
+      assertNoComposeSideEffects(h.calls);
+    }
+  });
+
+  for (const [label, extraHeaders, transformSavedRaw, pattern] of [
+    ["dropped Reply-To", ["Reply-To: reply@example.test"],
+      raw => raw.replace(/^Reply-To:.*\r\n/m, ""), /Reply-To/i],
+    ["altered Reply-To display name", ["Reply-To: =?UTF-8?Q?Zo=C3=AB?= <reply@example.test>"],
+      raw => raw.replace(/^Reply-To:.*\r\n/m, "Reply-To: Zoe <reply@example.test>\r\n"), /Reply-To/i],
+    ["unexpected injected Reply-To on custom Fcc", [`Fcc: ${CUSTOM_FCC}`],
+      raw => raw.replace("MIME-Version:", "Reply-To: surprise@example.test\r\nMIME-Version:"), /unexpected Reply-To/i],
+    ["TB 162 silent default Fcc override on custom Fcc", [`Fcc: ${CUSTOM_FCC}`],
+      raw => raw.replace(/^FCC:.*\r\n/m, `FCC: ${DEFAULT_FCC}\r\n`), /Fcc header does not match/i],
+    ["dropped Fcc on custom Fcc", [`Fcc: ${CUSTOM_FCC}`],
+      raw => raw.replace(/^FCC:.*\r\n/m, ""), /Fcc header is missing/i],
+    ["server-side Fcc rewrite on Reply-To + default Sent", ["Reply-To: reply@example.test"],
+      raw => raw.replace(/^FCC:.*\r\n/m, "FCC: imap://other@example.test/Wrong-Sent\r\n"), /default Sent folder/i],
+    ["unexpected Fcc2 header", ["Reply-To: reply@example.test"],
+      raw => raw.replace("MIME-Version:", `FCC2: ${CUSTOM_FCC}\r\nMIME-Version:`), /fcc2/i],
+    ["TB 162 truncated long References", ["Reply-To: reply@example.test", `Fcc: ${CUSTOM_FCC}`],
+      raw => raw.replace(/^References:.*\r\n/m, "References: <root@example.test>\r\n"), /References/i],
+    ["dropped In-Reply-To", ["Reply-To: reply@example.test"],
+      raw => raw.replace(/^In-Reply-To:.*\r\n/m, ""), /In-Reply-To/i],
+    ["wrong X-Identity-Key", ["Reply-To: reply@example.test"],
+      raw => raw.replace("X-Identity-Key: identity-1", "X-Identity-Key: identity-other"), /X-Identity-Key/],
+    ["wrong From address", ["Reply-To: reply@example.test"],
+      raw => raw.replace(/^From:.*\r\n/m, "From: other@example.test\r\n"), /From header/],
+    ["dropped Cc recipient", ["Reply-To: reply@example.test"],
+      raw => raw.replace(/^Cc:.*\r\n/m, ""), /cc header/i],
+    ["dropped Bcc recipient", ["Reply-To: reply@example.test"],
+      raw => raw.replace(/^Bcc:.*\r\n/m, ""), /bcc header/i],
+    ["altered Subject", ["Reply-To: reply@example.test"],
+      raw => raw.replace(/^Subject:.*\r\n/m, "Subject: Wrong\r\n"), /Subject/],
+    ["dropped custom X- header", ["Reply-To: reply@example.test", "X-Project: Atlas"],
+      raw => raw.replace(/^X-Project:.*\r\n/m, ""), /X-Project/],
+  ]) {
+    it(`retains the original draft on readback mismatch: ${label}`, async () => {
+      const target = makeFileableFolder(CUSTOM_FCC);
+      const h = loadDraftTools({
+        raw: makeRawDraft(undefined, undefined, extraHeaders),
+        folders: [target],
+        transformSavedRaw,
+      });
+      const result = await h.update({ subject: "Change" });
+      assert.equal(result.replaceVerified, false, label);
+      assert.match(result.warning, pattern, label);
+      assert.match(result.warning, /previous draft was preserved/i);
+      assert.deepEqual(h.calls.deletes, []);
+      assert.deepEqual(h.calls.views, []);
+      assert.equal(h.rows.get(OLD_KEY), h.hdr);
+    });
+  }
+
+  it("retains the original draft when readback fails or returns unsafe/empty MIME", async () => {
+    for (const [label, extra] of [
+      ["readback error", { readbackError: new Error("IMAP stream timeout") }],
+      ["empty saved MIME", { savedRaw: "" }],
+      ["unclear safety on saved MIME", { classifyRaw: raw => raw.includes("Subject: Change") ? "unknown" : "clear" }],
+    ]) {
+      const h = loadDraftTools({
+        raw: makeRawDraft(undefined, undefined, ["Reply-To: reply@example.test"]),
+        ...extra,
+      });
+      const result = await h.update({ subject: "Change" });
+      assert.equal(result.replaceVerified, false, label);
+      assert.match(result.warning, /previous draft was preserved/i, label);
+      assert.deepEqual(h.calls.deletes, []);
+      assert.equal(h.rows.get(OLD_KEY), h.hdr);
+    }
+  });
+
+  for (const phase of ["onReadback", "onClose"]) {
+    for (const [label, mutate] of [
+      ["successor disappeared", h => h.rows.delete(NEW_KEY)],
+      ["predecessor changed at the same key", (_, options) => { options.raw += "edited"; }],
+      ["predecessor opened in compose", (h, options) => {
+        const draftId = h.hdr.folder.getUriForMsg(h.hdr);
+        options.composeWindows = [{ gMsgCompose: { compFields: { draftId } } }];
+      }],
+      ["identity email changed", h => { h.identity.email = "other@example.test"; }],
+      ["Drafts folder changed", h => { h.identity.draftFolder = OTHER_DRAFTS_URI; }],
+      ["default Sent changed", h => { h.identity.fccFolderURI = CUSTOM_FCC; }],
+      ["sender removed", h => { h.api.MailServices.accounts.accounts[0].identities = []; }],
+      ["filing folder replaced", (_, options) => { options.folders[0].canFileMessages = false; }],
+    ]) {
+      it(`keeps the original when ${label} during ${phase}`, async () => {
+        const options = {
+          raw: makeRawDraft(undefined, undefined, ["Reply-To: reply@example.test", `Fcc: ${CUSTOM_FCC}`]),
+          folders: [makeFileableFolder(CUSTOM_FCC)],
+        };
+        const h = loadDraftTools(options);
+        options[phase] = () => mutate(h, options);
+        const result = await h.update({ subject: "Change" });
+        assert.ok(result.error || (result.replaceVerified === false && result.warning));
+        assert.deepEqual(h.calls.deletes, []);
+        assert.equal(h.rows.get(OLD_KEY), h.hdr);
+      });
+    }
+
+    for (const revoke of [{ disabledTools: ["saveDraft"] }, { disabledTools: ["updateDraft"] },
+      { accountDenied: true }, { allowedAccounts: ["account-1"] }]) {
+      it(`withholds metadata when access changes during ${phase}: ${JSON.stringify(revoke)}`, async () => {
+        const options = {
+          raw: makeRawDraft(undefined, undefined, [`Fcc: ${OTHER_ACCOUNT_FCC}`]),
+          folders: [makeFileableFolder(OTHER_ACCOUNT_FCC, { accountKey: "account-2" })],
+          [phase]: () => Object.assign(options, revoke),
+        };
+        const h = loadDraftTools(options);
+        const result = await h.update({ subject: "Change" });
+        assert.deepEqual(Object.keys(result), ["error"]);
+        assert.doesNotMatch(result.error, /archive@example\.test/);
+        assert.deepEqual(h.calls.deletes, []);
+      });
+    }
+  }
+
+  it("checks bytes of an added attachment using the content alias", async () => {
+    const h = loadDraftTools({
+      raw: makeRawDraft(undefined, undefined, ["Reply-To: reply@example.test"]),
+      transformSavedRaw: raw => raw.replace("ZXh0cmE=", "b3RoZXI="),
+    });
+    const result = await h.update({
+      addAttachments: [{ name: "added.txt", contentType: "text/plain", content: "ZXh0cmE=" }],
+    });
+    assert.equal(result.replaceVerified, false);
+    assert.match(result.warning, /attachments/i);
+    assert.deepEqual(h.calls.deletes, []);
+  });
+
+  it("verifies persisted MIME body, signature, and attachments across transfer encodings and intentional edits", async () => {
+    const sigHtml = "<p>Hello Café</p><div class=\"moz-signature\">-- <br>Sig</div>";
+    const makeHtmlMultipart = (headers = []) => [
+      ...RAW_HEADERS, ...headers,
+      'Content-Type: multipart/mixed; boundary="draft-boundary"', "",
+      "--draft-boundary", "Content-Type: text/html; charset=UTF-8", "", sigHtml,
+      "--draft-boundary", ...PDF_PART,
+      "--draft-boundary--", "",
+    ].join(CRLF);
+
+    for (const savedBodyEncoding of [undefined, "quoted-printable", "base64"]) {
+      const target = makeFileableFolder(CUSTOM_FCC);
+      const raw = Buffer.from(makeHtmlMultipart(["Reply-To: reply@example.test", `Fcc: ${CUSTOM_FCC}`]), "utf8").toString("latin1");
+      const h = loadDraftTools({ raw, folders: [target], savedBodyEncoding });
+      const result = await h.update({ subject: "Subject only" });
+      assert.equal(result.replaceVerified, true, `${savedBodyEncoding}: ${result.error || result.warning}`);
+      assert.equal(h.calls.deletes.length, 1);
+    }
+
+    // Intentional edits (body replacement, format conversion, adding/removing attachments) still verify cleanly.
+    {
+      const target = makeFileableFolder(CUSTOM_FCC);
+      const raw = Buffer.from(makeHtmlMultipart(["Reply-To: reply@example.test", `Fcc: ${CUSTOM_FCC}`]), "utf8").toString("latin1");
+      const added = { name: "extra.txt", contentType: "text/plain", base64: "ZXh0cmE=" };
+      const h = loadDraftTools({ raw, folders: [target] });
+      const result = await h.update({
+        body: "Edited plain body", isHtml: false,
+        removeAttachments: [PDF_ATTACHMENT.name], addAttachments: [added],
+      });
+      assert.equal(result.replaceVerified, true, result.error || result.warning);
+      assert.deepEqual(Array.from(result.attachments), [added.name]);
+    }
+  });
+
+  for (const [label, extraHeaders, transformSavedRaw, pattern] of [
+    ["replaced signature/body in persisted MIME", ["Reply-To: reply@example.test"],
+      raw => raw.replace("Stored body", "Tampered body without signature"), /body or signature/i],
+    ["altered attachment bytes in persisted MIME", ["Reply-To: reply@example.test"],
+      raw => raw.replace(PDF_ATTACHMENT.base64, "QkFEIQ=="), /attachments/i],
+    ["renamed attachment in persisted MIME", ["Reply-To: reply@example.test"],
+      raw => raw.replace(`filename="${PDF_ATTACHMENT.name}"`, 'filename="tampered.pdf"'), /attachments/i],
+    ["dropped attachment in persisted MIME", ["Reply-To: reply@example.test"],
+      raw => raw.replace(/--saved\r\nContent-Type: application\/pdf[\s\S]*?--saved--/, "--saved--"), /attachments/i],
+    ["missing successor Message-ID header", ["Reply-To: reply@example.test"],
+      raw => raw.replace(/^Message-ID:.*\r\n/m, ""), /Message-ID/i],
+    ["mismatched successor Message-ID header", ["Reply-To: reply@example.test"],
+      raw => raw.replace(`Message-ID: <${NEW_ID}>`, "Message-ID: <different@example.test>"), /Message-ID/i],
+    ["missing original default Fcc on Reply-To draft", ["Reply-To: reply@example.test", `FCC: ${DEFAULT_FCC}`],
+      raw => raw.replace(/^FCC:.*\r\n/m, ""), /Fcc header is missing/i],
+    ["changed original default Fcc on Reply-To draft", ["Reply-To: reply@example.test", `FCC: ${DEFAULT_FCC}`],
+      raw => raw.replace(`FCC: ${DEFAULT_FCC}`, "FCC: imap://user@example.test/Other-Sent"), /default Sent folder/i],
+  ]) {
+    it(`retains the original draft on persisted MIME mismatch: ${label}`, async () => {
+      const raw = label.includes("attachment")
+        ? [
+          ...RAW_HEADERS, ...extraHeaders,
+          'Content-Type: multipart/mixed; boundary="draft-boundary"', "",
+          "--draft-boundary", ...PLAIN_PART,
+          "--draft-boundary", ...PDF_PART,
+          "--draft-boundary--", "",
+        ].join(CRLF)
+        : makeRawDraft(undefined, undefined, extraHeaders);
+      const h = loadDraftTools({ raw, transformSavedRaw });
+      const result = await h.update({ subject: "Change" });
+      assert.equal(result.replaceVerified, false, label);
+      assert.match(result.warning, pattern, label);
+      assert.match(result.warning, /previous draft was preserved/i);
+      assert.deepEqual(h.calls.deletes, []);
+      assert.equal(h.rows.get(OLD_KEY), h.hdr);
+    });
+  }
+
 });
 
 describe("draft write queue", () => {

@@ -184,7 +184,11 @@ A replacement returns `replaceVerified: true` only after the current write creat
 
 `updateDraft` takes the stored `messageId`, its Drafts `folderPath`, and the fields to change. Omitted recipients, subject, sender identity, body and its format, attachments, and threading headers are preserved. Use an empty string to clear a recipient field, subject, or body. Set `isHtml` by itself to convert the stored body. Use `addAttachments` to add or replace attachments by name and `removeAttachments` to drop existing attachment names. The result includes `messageId`, `changed`, final attachment names in `attachments`, and the same replacement verification as `saveDraft`.
 
-`updateDraft` requires `saveDraft` to be enabled. It refuses protected drafts, unpreservable MIME parts or draft settings, Send Later headers, inline CID images, drafts open in a Thunderbird compose window, and updates that change nothing. A single `Fcc` matching the stored sender identity’s default Sent folder is supported. Drafts with a custom `Fcc` destination or multiple `Fcc` headers require editing in Thunderbird. To edit a draft with a custom From alias or recipient group through the tool, explicitly replace that field. Both draft tools share a queue with a 30-second wait limit.
+`updateDraft` requires `saveDraft` to be enabled. It refuses protected drafts, unpreservable MIME parts or draft settings, Send Later headers, inline CID images, drafts open in a Thunderbird compose window, and updates that change nothing. To edit a draft with a custom From alias or recipient group through the tool, explicitly replace that field. Both draft tools share a queue with a 30-second wait limit.
+
+With the same sender identity, `updateDraft` can keep a stored `Reply-To` and a single custom `Fcc` (sent-copy folder), separately or together. Both are read from the draft. The tool accepts no arguments to set them. An accessible folder in another mail account is allowed if it accepts filed messages. The identity’s default Sent folder is still supported. Duplicate headers, address groups in `Reply-To`, no-copy overrides and unavailable destinations require editing in Thunderbird.
+
+For these edits, the tool reads back the new message and checks the original again before removing it. If verification fails, check both copies in Drafts before retrying.
 
 ### Delayed delivery with Send Later
 
