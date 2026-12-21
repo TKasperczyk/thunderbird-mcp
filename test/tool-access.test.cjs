@@ -74,6 +74,10 @@ function normalizeGetMessagesLimit(value) {
 const ALL_TOOLS = [
   { name: "getConfiguration", group: "system", crud: "read" },
   { name: "applyConfiguration", group: "system", crud: "update" },
+  { name: "createAccount", group: "system", crud: "create" },
+  { name: "requestAuthentication", group: "system", crud: "update" },
+  { name: "getAuthenticationStatus", group: "system", crud: "read" },
+  { name: "cancelAuthentication", group: "system", crud: "update" },
   { name: "listAccounts", group: "system", crud: "read" },
   { name: "listFolders", group: "system", crud: "read" },
   { name: "getAccountAccess", group: "system", crud: "read" },

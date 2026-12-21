@@ -28,6 +28,149 @@ function setup() {
   return context;
 }
 
+function setupAuth() {
+  const c = setup();
+  const queue = [];
+  Object.assign(c, {
+    isPrivacyOptInEnabled: () => true, isToolEnabled: () => true,
+    stripInvisibleCharacters: v => v, queue,
+    Ci: { nsMsgSocketType: { SSL: 3, alwaysSTARTTLS: 2 }, nsMsgAuthMethod: { OAuth2: 10, passwordCleartext: 3 } },
+    Cr: { NS_ERROR_ABORT: -1 }, Components: { isSuccessCode: code => code === 0 },
+    ChromeUtils: { generateQI: () => () => {} },
+  });
+  Object.assign(c.Services, {
+    uuid: { generateUUID: () => 'request' }, tm: { dispatchToMainThread: fn => queue.push(fn) },
+    wm: { getMostRecentWindow: () => ({}) },
+  });
+  vm.runInNewContext(section('NATIVE SETUP'), c);
+  return c;
+}
+
+it('keeps POP3 server copies regardless of Thunderbird deletion defaults', async () => {
+  const c = setupAuth();
+  c.MailServices.accounts = { findServer: () => null };
+  c.MailServices.outgoingServer = { findServer: () => null };
+  c.identity.email = 'existing@example.org';
+  c.Services.prompt = { confirmEx: () => 0 };
+  let saved;
+  class AccountConfig {
+    incoming = { deleteByAgeFromServer: true, deleteOnServerWhenLocalDelete: true };
+    outgoing = {};
+    identity = {};
+  }
+  c.ChromeUtils.importESModule = () => ({
+    AccountConfig, CreateInBackend: { createAccountInBackend(config) { saved = config.incoming; return { key: 'a2' }; } },
+  });
+  const endpoint = { hostname: 'mail.example.org', port: 995, authentication: 'password', security: 'tls' };
+  const job = { status: 'pending', deadline: Date.now() + 10000 };
+  await c.provisionAccount({}, job, { protocol: 'pop3', email: 'new@example.org', fullName: 'Test',
+    incoming: endpoint, outgoing: { ...endpoint, port: 465 } });
+  assert.equal(job.status, 'configured');
+  assert.equal(saved.leaveMessagesOnServer, true);
+  assert.equal(saved.deleteByAgeFromServer, false);
+  assert.equal(saved.deleteOnServerWhenLocalDelete, false);
+});
+
+it('passes the mail window to incoming and SMTP verification on Thunderbird 160 and 161', async () => {
+  const c = setupAuth();
+  const msgWindow = {};
+  c.Services.wm.getMostRecentWindow = () => ({ msgWindow });
+  c.getAccessibleAccounts()[0].defaultIdentity = c.identity;
+  const verifyLogon = (listener, context) => {
+    assert.equal(context, msgWindow);
+    listener.OnStopRunningUrl(null, 0);
+  };
+  Object.assign(c.server, { socketType: 3, authMethod: 3, verifyLogon });
+  c.MailServices.outgoingServer = { getServerByIdentity: () => ({ socketType: 2, authMethod: 3, verifyLogon }) };
+  for (const service of ['incoming', 'smtp']) {
+    const job = { service, status: 'pending', deadline: Date.now() + 10000 };
+    await c.nativeSetup(job, { accountId: 'a1' });
+    assert.equal(job.status, 'authenticated');
+  }
+});
+
+it('uses native SMTP selection when the default identity has no explicit server', async () => {
+  const c = setupAuth();
+  const account = c.getAccessibleAccounts()[0];
+  account.defaultIdentity = { smtpServerKey: '' };
+  c.MailServices.outgoingServer = { getServerByIdentity(identity) {
+    assert.equal(identity, account.defaultIdentity);
+    return { socketType: 3, authMethod: 3, verifyLogon: listener => listener.OnStopRunningUrl(null, 0) };
+  } };
+  const job = { service: 'smtp', status: 'pending', deadline: Date.now() + 10000 };
+  await c.nativeSetup(job, { accountId: account.key });
+  assert.equal(job.status, 'authenticated');
+});
+
+it('never attributes unrelated calendar or address book creation to a wizard', async () => {
+  for (const service of ['calendar', 'addressBook']) {
+    const c = setupAuth();
+    const dialog = { open: true, closed: false, querySelector: () => ({ isConnected: true }) };
+    c.Services.wm.getMostRecentWindow = () => ({
+      openDialog: () => dialog, document: { querySelector: () => ({ modal: dialog }) },
+    });
+    const resources = [];
+    c.cal = { manager: { getCalendars: () => resources } };
+    c.MailServices.ab = { directories: resources };
+    const job = { service, status: 'pending', deadline: Date.now() + 10000 };
+    await c.nativeSetup(job, {});
+    resources.push({ UID: 'new', id: 'new' });
+    assert.equal(c.setupStatus(job).status, 'pending');
+    dialog.open = false;
+    dialog.closed = true;
+    assert.equal(c.setupStatus(job).status, 'unconfirmed');
+  }
+});
+
+it('uses native interactive verification without reading credentials or returning server output', () => {
+  const c = setupAuth();
+  Object.assign(c.server, { socketType: 3, authMethod: 3, verifyLogon(listener, interactive) {
+    assert.equal(interactive, true);
+    listener.OnStopRunningUrl({ errorMessage: 'private' }, 0);
+  } });
+  Object.defineProperty(c.server, 'password', { get() { throw new Error('password access'); } });
+  const result = c.handleSetup('requestAuthentication', { service: 'incoming', accountId: 'a1' });
+  assert.equal(result.status, 'pending');
+  assert.ok(c.handleSetup('requestAuthentication', { service: 'calendar' }).error);
+  c.queue.shift()();
+  const status = c.handleSetup('getAuthenticationStatus', result);
+  assert.equal(status.status, 'authenticated');
+  assert.doesNotMatch(JSON.stringify(status), /private/);
+});
+
+it('cancellation and expiry reject late success callbacks', () => {
+  const c = setupAuth();
+  const request = c.handleSetup('requestAuthentication', { service: 'incoming', accountId: 'a1' });
+  assert.equal(c.handleSetup('cancelAuthentication', request).status, 'cancelled');
+  c.queue.shift()();
+  assert.equal(c.handleSetup('getAuthenticationStatus', request).status, 'cancelled');
+  const job = { status: 'pending', deadline: Date.now() - 1000 };
+  c.finishSetup(job, 'authenticated');
+  assert.equal(job.status, 'expired');
+});
+
+it('requires TLS endpoints with valid ports and hostnames', () => {
+  const c = setupAuth();
+  const endpoint = { hostname: 'mail.example.org', port: 993, authentication: 'oauth2', security: 'tls' };
+  const make = patch => c.mailServerConfig({ ...endpoint, ...patch }, 'imap', 'qa@example.org');
+  assert.equal(make({}).auth, 10);
+  assert.equal(make({ security: 'starttls' }).socketType, 2);
+  for (const patch of [{ port: 0 }, { port: 65536 }, { hostname: 'user@host' }, { security: 'none' }]) {
+    assert.throws(() => make(patch));
+  }
+});
+
+it('rejects credentials in setup arguments at the HTTP validation boundary', async () => {
+  const runtime = require('./helpers/privacy-access.cjs').loadPrivacyRuntime();
+  for (const field of ['password', 'accessToken', 'otp']) {
+    const response = await runtime.http('tools/call', { name: 'createAccount',
+      arguments: { email: 'qa@example.org', fullName: 'Sample User', [field]: 'private' } });
+    assert.match(response.error.message, /Unknown parameter/);
+    assert.doesNotMatch(response.error.message, /private/);
+  }
+  assert.equal(runtime.calls.length, 0);
+});
+
 it('requires explicit permission and unrestricted access', () => {
   const c = setup();
   assert.equal(c.configurationAllowed(), false);

@@ -329,6 +329,44 @@ Verify the result with a fresh read. Exported values cover supported fields
 only and are specific to the profile.
 
 
+### Native setup and sign-in
+
+The same configuration permission is required for these tools. Enter passwords,
+OAuth approvals and one-time codes only in Thunderbird. MCP clients must ask
+the user to complete these steps locally and poll by request ID. Never ask
+the user to paste a secret into a conversation.
+
+| Tool | Purpose |
+|---|---|
+| `createAccount` | Give `email` and `fullName` to prefill the Account Hub discovery form. For manual setup also specify both TLS servers. Thunderbird asks for local confirmation before creating the account. |
+| `requestAuthentication` | Use `incoming` or `smtp` with an account ID for native verification, or `calendar` or `addressBook` to open a setup wizard. |
+| `getAuthenticationStatus` | Poll the latest request by `requestId`. `configured` indicates mail account creation. A wizard that closes without a confirmed result returns `unconfirmed`. Only a successful server check returns `authenticated`. |
+| `cancelAuthentication` | Stop waiting. Close any remaining native prompt locally. Creation already in progress cannot be undone by this call. |
+
+Manual mail setup example for `createAccount`
+
+```json
+{
+  "email": "alex@example.org", "fullName": "Alex", "protocol": "imap",
+  "incoming": { "hostname": "imap.example.org", "port": 993, "security": "tls", "authentication": "password" },
+  "outgoing": { "hostname": "smtp.example.org", "port": 587, "security": "starttls", "authentication": "password" }
+}
+```
+
+The authentication field selects a method. Use `oauth2` for supported providers.
+The login name defaults to the email address. Override `username` per server.
+Manual POP3 setup keeps server copies even after local deletion or aging.
+SMTP verification uses Thunderbird's default server when the identity has
+no explicit selection. Use the discovery wizard for shared SMTP servers.
+For manual setup, verify
+the server names locally before approving. After creation, check incoming
+and outgoing separately. A failed check leaves the account available for
+correction. The server tracks one request in memory for up to ten minutes.
+After a restart inspect existing accounts before retrying. Native dialogs
+remain under user control. An expired or cancelled request stops tracking
+the result and can leave a dialog open.
+
+
 ### Access Control
 
 | Tool | Description |

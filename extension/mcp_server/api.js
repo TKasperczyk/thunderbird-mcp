@@ -2699,6 +2699,11 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
       archiveEnabled: flag, archiveGranularity: { type: "integer", enum: [0, 1, 2] },
       archiveKeepFolderStructure: flag, fccFolderURI: label, draftsFolderURI: label, archivesFolderURI: label,
     };
+    const mailEndpoint = objectSchema({
+      hostname: label, username: label, port: { type: "integer", minimum: 1, maximum: 65535 },
+      security: { type: "string", enum: ["tls", "starttls"] },
+      authentication: { type: "string", enum: ["password", "oauth2"] },
+    }, ["hostname", "port", "security", "authentication"]);
     // END CONFIGURATION SCHEMAS
 
     function buildTools() {
@@ -2823,6 +2828,39 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
         },
       };
       const definitions = [
+      {
+        name: "createAccount",
+        group: "system", crud: "create",
+        title: "Set Up Mail Account",
+        description: "Open Thunderbird Account Hub for discovery. With both incoming and outgoing endpoints, request local approval to create a TLS mail account, then use requestAuthentication. Never supply secrets. Requires Allow profile configuration. Monitor with getAuthenticationStatus.",
+        inputSchema: objectSchema({
+          email: label, fullName: label, protocol: { type: "string", enum: ["imap", "pop3"] },
+          incoming: mailEndpoint, outgoing: mailEndpoint,
+        }, ["email", "fullName"]),
+      },
+      {
+        name: "requestAuthentication",
+        group: "system", crud: "update",
+        title: "Request Native Sign-in",
+        description: "Verify incoming mail or default identity SMTP by accountId, or open a calendar or address book wizard. Ask the user to sign in only in Thunderbird. No secrets. Poll getAuthenticationStatus.",
+        inputSchema: objectSchema({
+          service: { type: "string", enum: ["incoming", "smtp", "calendar", "addressBook"] }, accountId: label,
+        }, ["service"]),
+      },
+      {
+        name: "getAuthenticationStatus",
+        group: "system", crud: "read",
+        title: "Check Sign-in Status",
+        description: "Check the latest setup request. configured indicates a mail account. Calendar and address book wizards return unconfirmed when closed. Verify the result with the user. Only authenticated confirms a server login.",
+        inputSchema: objectSchema({ requestId: label }, ["requestId"]),
+      },
+      {
+        name: "cancelAuthentication",
+        group: "system", crud: "update",
+        title: "Stop Waiting for Sign-in",
+        description: "Stop tracking a pending request. Ask the user to dismiss any remaining Thunderbird dialogs. Does not remove accounts.",
+        inputSchema: objectSchema({ requestId: label }, ["requestId"]),
+      },
       {
         name: "getConfiguration",
         group: "system", crud: "read",
@@ -17666,7 +17704,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   for (const key of Object.keys(identityFields)) {
                     if (key === "signatureText") {
                       if (!identity.attachSignature && !identity.htmlSigFormat) item[key] = identity.htmlSigText;
-                    } else if (identity[key] !== "") item[key] = identity[key];
+                    } else if (identity[key] != null && identity[key] !== "") item[key] = identity[key];
                   }
                   identities.push(item);
                 }
@@ -17722,6 +17760,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     checkValue(value, fields[key]);
                     const path = section + "/" + id + "/" + key;
                     if (key.endsWith("FolderURI")) {
+                      if (target[key] === value) continue;
                       const { folder } = getAccessibleFolder(value);
                       if (!folder || folder.isServer || folder.server.key !== account.incomingServer.key ||
                           folder.URI !== value || !folder.canFileMessages) throw new Error("Invalid special folder");
@@ -17785,6 +17824,181 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             }
             // END PROFILE CONFIGURATION
 
+            // BEGIN NATIVE SETUP
+            // Only the latest operation is retained. No URLs, form contents or native
+            // error strings cross the MCP boundary.
+            let setupRequest = null;
+            function finishSetup(job, status, accountId) {
+              if (job.status !== "pending") return;
+              job.status = Date.now() >= job.deadline ? "expired" : status;
+              if (accountId && job.status === "configured") job.accountId = accountId;
+              job.poll = null;
+            }
+
+            function setupStatus(job) {
+              if (job.status === "pending") {
+                if (Date.now() >= job.deadline) finishSetup(job, "expired");
+                else job.poll?.();
+              }
+              const { requestId, status, service, accountId } = job;
+              return { requestId, status, service, accountId, ...(status === "pending" ? {
+                userAction: "Ask the user to review Thunderbird and sign in there if prompted. Never request credentials in chat.",
+              } : {}) };
+            }
+
+            function checkSetup(job) {
+              return job.status === "pending" && Date.now() < job.deadline && configurationAllowed() && isToolEnabled(job.tool);
+            }
+
+            function setupText(text) {
+              return typeof text === "string" && text.trim() === text && text.length > 0 && text.length <= 254 &&
+                !/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(text) && stripInvisibleCharacters(text) === text;
+            }
+
+            function mailServerConfig(endpoint, type, email) {
+              if (!endpoint || !setupText(endpoint.hostname) ||
+                  !endpoint.hostname.split(".").every(part => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(part)) ||
+                  !Number.isInteger(endpoint.port) || endpoint.port < 1 || endpoint.port > 65535 ||
+                  !["tls", "starttls"].includes(endpoint.security) || !["oauth2", "password"].includes(endpoint.authentication) ||
+                  !setupText(endpoint.username ?? email)) throw new Error("Invalid endpoint");
+              return {
+                type, username: endpoint.username ?? email, hostname: endpoint.hostname.toLowerCase(), port: endpoint.port,
+                socketType: endpoint.security === "tls" ? Ci.nsMsgSocketType.SSL : Ci.nsMsgSocketType.alwaysSTARTTLS,
+                auth: endpoint.authentication === "oauth2" ? Ci.nsMsgAuthMethod.OAuth2 : Ci.nsMsgAuthMethod.passwordCleartext,
+              };
+            }
+
+            async function provisionAccount(win, job, args) {
+              const { email, fullName, incoming, outgoing, protocol = "imap" } = args;
+              const input = mailServerConfig(incoming, protocol, email);
+              const output = mailServerConfig(outgoing, "smtp", email);
+              const exists = () => MailServices.accounts.findServer(input.username, input.hostname, protocol) ||
+                MailServices.outgoingServer.findServer(output.username, output.hostname, "smtp") ||
+                configurationAccounts().some(a => a.identities.some(i => i.email.toLowerCase() === email.toLowerCase()));
+              if (exists()) throw new Error("Server already configured");
+              const describe = (s, endpoint) => s.type.toUpperCase() + " " + s.hostname + ":" + s.port +
+                " (" + endpoint.security + ", " + endpoint.authentication + ")\nUsername: " + s.username;
+              const message = ["Create this mail account? Verify both servers before approving.", fullName, email,
+                describe(input, incoming), describe(output, outgoing), "Enter credentials only in Thunderbird sign-in dialogs."].join("\n\n");
+              const prompt = Services.prompt;
+              if (prompt.confirmEx(win, "Thunderbird MCP", message,
+                prompt.STD_YES_NO_BUTTONS | prompt.BUTTON_POS_1_DEFAULT, null, null, null, null, {}) !== 0 ||
+                  !checkSetup(job) || exists()) {
+                finishSetup(job, "cancelled");
+                return;
+              }
+              const { AccountConfig } = ChromeUtils.importESModule("resource:///modules/accountcreation/AccountConfig.sys.mjs");
+              const { CreateInBackend } = ChromeUtils.importESModule("resource:///modules/accountcreation/CreateInBackend.sys.mjs");
+              const config = new AccountConfig();
+              Object.assign(config.incoming, input, {
+                password: "", loginAtStartup: false, leaveMessagesOnServer: true,
+                deleteByAgeFromServer: false, deleteOnServerWhenLocalDelete: false,
+              });
+              Object.assign(config.outgoing, output, { password: "", addThisServer: true, useGlobalPreferredServer: false });
+              Object.assign(config.identity, { realname: fullName, emailAddress: email });
+              config.rememberPassword = false;
+              job.creating = true;
+              const account = await CreateInBackend.createAccountInBackend(config);
+              finishSetup(job, "configured", account.key);
+            }
+
+            async function nativeSetup(job, args) {
+              if (!checkSetup(job)) return finishSetup(job, "cancelled");
+              const win = Services.wm.getMostRecentWindow("mail:3pane");
+              if (!win) throw new Error("No mail window");
+              const { service } = job;
+              if (service === "incoming" || service === "smtp") {
+                const account = configurationAccounts().find(a => a.key === args.accountId);
+                if (!account) throw new Error("Missing account");
+                const smtp = service === "smtp";
+                const server = smtp ? MailServices.outgoingServer.getServerByIdentity(account.defaultIdentity) :
+                  account.incomingServer;
+                if (!server || ![Ci.nsMsgSocketType.SSL, Ci.nsMsgSocketType.alwaysSTARTTLS].includes(server.socketType) ||
+                    ![Ci.nsMsgAuthMethod.passwordCleartext, Ci.nsMsgAuthMethod.OAuth2].includes(server.authMethod)) {
+                  throw new Error("Unsupported server");
+                }
+                const listener = {
+                  QueryInterface: ChromeUtils.generateQI(["nsIUrlListener"]),
+                  OnStartRunningUrl() {},
+                  OnStopRunningUrl(_url, result) {
+                    finishSetup(job, result === Cr.NS_ERROR_ABORT ? "cancelled" :
+                      Components.isSuccessCode(result) ? "authenticated" : "failed");
+                  },
+                };
+                if (win.msgWindow) server.verifyLogon(listener, win.msgWindow);
+                else if (smtp) server.verifyLogon(listener);
+                else server.verifyLogon(listener, true);
+                return;
+              }
+              if (service === "calendar") {
+                const dialog = win.openDialog("chrome://calendar/content/calendar-creation.xhtml", "caEditServer",
+                  "chrome,titlebar,resizable,centerscreen", null);
+                job.poll = () => {
+                  if (dialog.closed) finishSetup(job, "unconfirmed");
+                };
+                return;
+              }
+              const mail = service === "mail";
+              if (mail && (args.incoming || args.outgoing)) return provisionAccount(win, job, args);
+              const hub = () => win.document.querySelector("account-hub-container")?.modal;
+              if (!hub()?.open) await win.openAccountHub(mail ? "MAIL" : "ADDRESS_BOOK");
+              const dialog = hub();
+              const view = dialog?.querySelector(mail ? "account-hub-email:not([hidden])" : "account-hub-address-book:not([hidden])");
+              if (!dialog?.open || !view || !checkSetup(job)) throw new Error("Setup unavailable");
+              if (mail) {
+                const form = view.querySelector("email-auto-form:not([hidden])");
+                if (!form) throw new Error("Another sign-in in progress");
+                const email = form.querySelector("#email");
+                if (email.value && email.value !== args.email) throw new Error("Form in use");
+                for (const [field, value] of [[form.querySelector("#realName"), args.fullName], [email, args.email]]) {
+                  field.value = value;
+                  field.dispatchEvent(new win.Event("input", { bubbles: true }));
+                }
+              }
+              const priorAccounts = mail ? new Set(configurationAccounts().map(a => a.key)) : null;
+              job.poll = () => {
+                if (mail) {
+                  const match = configurationAccounts().find(a => !priorAccounts.has(a.key) &&
+                    a.defaultIdentity?.email?.toLowerCase() === args.email.toLowerCase());
+                  if (match) return finishSetup(job, "configured", match.key);
+                }
+                if (win.closed || view.hidden || !view.isConnected || (!dialog.open &&
+                    win.document.querySelector("account-hub-container")?.placeholder?.hidden !== false)) finishSetup(job, "unconfirmed");
+              };
+            }
+
+            function handleSetup(name, args) {
+              if (!configurationAllowed()) return { error: "Enable Allow profile configuration with unrestricted account access." };
+              if (name === "getAuthenticationStatus" || name === "cancelAuthentication") {
+                if (!setupRequest || args.requestId !== setupRequest.requestId) return { error: "Unknown request" };
+                if (name === "cancelAuthentication" && !setupRequest.creating) finishSetup(setupRequest, "cancelled");
+                return setupStatus(setupRequest);
+              }
+              if (setupRequest && setupStatus(setupRequest).status === "pending") return { error: "Another setup request is pending" };
+              const mail = name === "createAccount";
+              if (mail) {
+                if (!setupText(args.email) || !/^[^@\s<>]+@[^@\s<>]+$/.test(args.email) || !setupText(args.fullName) ||
+                    Boolean(args.incoming) !== Boolean(args.outgoing) || (args.protocol && !args.incoming)) {
+                  return { error: "Supply name and email with both server endpoints or neither" };
+                }
+                if (configurationAccounts().some(a => a.identities.some(i => i.email.toLowerCase() === args.email.toLowerCase()))) {
+                  return { error: "Account already exists. Use listAccounts." };
+                }
+              } else if (["incoming", "smtp"].includes(args.service) !== Boolean(args.accountId)) {
+                return { error: "Use accountId only for incoming or SMTP verification" };
+              }
+              const job = {
+                requestId: Services.uuid.generateUUID().toString(), tool: name, status: "pending",
+                service: mail ? "mail" : args.service, deadline: Date.now() + 600000,
+              };
+              setupRequest = job;
+              Services.tm.dispatchToMainThread(() => {
+                nativeSetup(job, args).catch(() => finishSetup(job, "failed"));
+              });
+              return setupStatus(job);
+            }
+            // END NATIVE SETUP
+
             // BEGIN TOOL DISPATCH
             async function callTool(name, args) {
               const group = buildTools().find(tool => tool.name === name)?.group;
@@ -17803,6 +18017,12 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   if (!configurationAllowed()) return { error: "Enable Allow profile configuration with unrestricted account access." };
                   try { return name === "getConfiguration" ? getConfiguration() : applyConfiguration(args); }
                   catch { return { error: "Invalid or unavailable configuration target or value. Check IDs, ranges and locked settings." }; }
+                case "createAccount":
+                case "requestAuthentication":
+                case "getAuthenticationStatus":
+                case "cancelAuthentication":
+                  try { return handleSetup(name, args); }
+                  catch { return { error: "Native setup unavailable" }; }
                 case "listAccounts":
                   return listAccounts();
                 case "listFolders":
