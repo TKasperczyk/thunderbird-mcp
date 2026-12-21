@@ -211,6 +211,17 @@ describe("production updateMessage copyTo", () => {
   });
 });
 
+describe("moveFolder account boundaries", () => {
+  it("rejects cross-account moves before calling copyFolder", () => {
+    const h = makeHarness({ crossAccount: true });
+    for (const [source, parent] of [[h.folder, h.target], [h.target, h.root]]) {
+      const result = h.runtime.moveFolder(source.URI, parent.URI);
+      assert.match(result.error, /between accounts/);
+      assert.equal(h.folderMoves.length, 0);
+    }
+  });
+});
+
 describe("the Outbox is never a destination", () => {
   for (const action of ["moveTo", "copyTo"]) {
     it(`refuses ${action} into the Outbox or a folder below it before any change`, async () => {

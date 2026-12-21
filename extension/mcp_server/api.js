@@ -16721,6 +16721,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 const destResult = getAccessibleFolder(newParentPath);
                 if (destResult.error) return destResult;
                 const newParent = destResult.folder;
+                if (folder.server !== newParent.server) {
+                  return { error: "Cannot move a folder between accounts" };
+                }
                 if (isOutboxFolder(newParent)) return { error: OUTBOX_MOVE_PARENT_ERROR };
                 if (isVirtualFolder(newParent)) return { error: VIRTUAL_PARENT_ERROR };
                 if ([folder.name, folder.prettyName].some(name => wouldBecomeOutbox(newParent, name))) {
