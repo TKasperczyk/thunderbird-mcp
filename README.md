@@ -298,6 +298,17 @@ If a series cannot be expanded safely with a bounded count, expansion fails, or 
 
 Each event includes `organizer: { id, commonName }`, up to 100 `attendees`, `attendeeCount` with the full count, and `myParticipationStatus` (empty when unavailable). Do not use a truncated attendee list as an update replacement, since that would remove the omitted attendees.
 
+### Previewing filter conditions
+
+Call `previewFilter` with a `folderPath` and the proposed `conditions` from
+`createFilter`. The native matcher checks at most 1000 local headers or two
+seconds of work in database order. Inspect `truncated` and `skipped` before
+using the match count. Encrypted messages with recorded protection are skipped
+unless access is enabled. No rule is saved and no actions run. This preview
+covers indexed headers only. Body, arbitrary header and address book lookups
+are unavailable.
+
+
 ### Profile configuration
 
 Enable **Allow profile configuration** in the add-on options only for trusted

@@ -82,6 +82,7 @@ const ALL_TOOLS = [
   { name: "openSettings", group: "system", crud: "update" },
   { name: "configureCalendar", group: "calendar", crud: "update" },
   { name: "createAddressBook", group: "contacts", crud: "create" },
+  { name: "previewFilter", group: "filters", crud: "read" },
   { name: "listAccounts", group: "system", crud: "read" },
   { name: "listFolders", group: "system", crud: "read" },
   { name: "getAccountAccess", group: "system", crud: "read" },

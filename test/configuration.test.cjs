@@ -237,6 +237,27 @@ it('blocks all configuration tools by default even if the tool catalog enables t
   assert.equal(runtime.calls.length, 0);
 });
 
+it('previews a bounded set of accessible headers without persisting or applying filters', () => {
+  const headers = [{ protected: true }, { match: true }, {}];
+  const folder = {
+    msgDatabase: { enumerateMessages: () => headers },
+    server: { getFilterList: () => ({ createFilter: () => ({ MatchHdr: h => h.match }) }) },
+  };
+  const ctx = {
+    getAccessibleFolder: () => ({ folder }), Ci: { nsMsgFolderFlags: { Virtual: 1, ImapNoselect: 2 } },
+    buildTerms() {}, PREF_ALLOW_ENCRYPTED_MESSAGES: 'encrypted', isPrivacyOptInEnabled: () => false,
+    hasRecordedEncryption: h => h.protected,
+  };
+  vm.runInNewContext(section('FILTER PREVIEW'), ctx);
+  const conditions = [{ attrib: 'subject', op: 'contains', value: 'test' }];
+  assert.deepEqual({ ...ctx.previewFilter({ conditions }) }, { scanned: 3, matched: 1, skipped: 1, truncated: false });
+  headers.push(...Array(1000).fill({}));
+  assert.equal(ctx.previewFilter({ conditions }).truncated, true);
+  assert.ok(ctx.previewFilter({ conditions: [{ op: 'isInAB' }] }).error);
+  folder.flags = 1;
+  assert.ok(ctx.previewFilter({ conditions }).error);
+});
+
 it('requires explicit permission and unrestricted access', () => {
   const c = setup();
   assert.equal(c.configurationAllowed(), false);

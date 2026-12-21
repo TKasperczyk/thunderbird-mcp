@@ -13,6 +13,7 @@ this.ToolAccess = (() => {
     requestAuthentication: Object.freeze(["getAuthenticationStatus"]),
     cancelAuthentication: Object.freeze(["getAuthenticationStatus"]),
     configureCalendar: Object.freeze(["listCalendars"]),
+    previewFilter: Object.freeze(["listFilters", "getMessageHeaders", "searchMessages"]),
   });
   // Permanent inventory, not a default for unregistered names. Every later
   // tool needs one introduction entry, even if another tool already blocks it.
@@ -48,6 +49,7 @@ this.ToolAccess = (() => {
     createAddressBook: "0.12.0",
     configureCalendar: "0.12.0",
     openSettings: "0.12.0",
+    previewFilter: "0.12.0",
     getUnsubscribeInfo: "0.11.0",
     repairFolder: "0.11.0",
     updateDraft: "0.11.0",

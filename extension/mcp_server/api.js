@@ -3802,6 +3802,20 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
         },
       },
       {
+        name: "previewFilter",
+        group: "filters", crud: "read",
+        title: "Preview Filter Conditions",
+        description: "Count matches for proposed filter conditions on up to 1000 folder headers. Never saves rules or runs actions. Excludes bodies, arbitrary headers and address book lookups.",
+        inputSchema: objectSchema({
+          folderPath: label,
+          conditions: { type: "array", minItems: 1, maxItems: 20, items: objectSchema({
+            attrib: { type: "string", enum: ["subject", "from", "to", "cc", "toOrCc", "allAddresses", "date",
+              "ageInDays", "size", "status", "priority", "tag", "hasAttachment"] },
+            op: { type: "string", description: FILTER_OP_DESCRIPTION }, value: { type: "string" }, booleanAnd: flag,
+          }, ["attrib", "op"]) },
+        }, ["folderPath", "conditions"]),
+      },
+      {
         name: "createFilter",
         group: "filters", crud: "create",
         title: "Create Filter",
@@ -18146,6 +18160,38 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             }
             // END PROFILE RESOURCES
 
+            // BEGIN FILTER PREVIEW
+            function previewFilter({ folderPath, conditions }) {
+              try {
+                const { folder } = getAccessibleFolder(folderPath);
+                if (!folder || folder.isServer || folder.flags & (Ci.nsMsgFolderFlags.Virtual | Ci.nsMsgFolderFlags.ImapNoselect)) {
+                  return { error: "Select an accessible mail folder" };
+                }
+                if (conditions.some(c => ["isInAB", "isntInAB"].includes(c.op) || c.value?.length > 512)) {
+                  return { error: "Preview requires short conditions without address book lookups" };
+                }
+                const filter = folder.server.getFilterList(null).createFilter("Preview");
+                buildTerms(filter, conditions);
+                const db = folder.msgDatabase;
+                const allowEncrypted = isPrivacyOptInEnabled(PREF_ALLOW_ENCRYPTED_MESSAGES);
+                let scanned = 0, matched = 0, skipped = 0;
+                const deadline = Date.now() + 2000;
+                for (const header of db.enumerateMessages()) {
+                  if (scanned === 1000 || Date.now() >= deadline) return { scanned, matched, skipped, truncated: true };
+                  scanned++;
+                  if (!allowEncrypted && hasRecordedEncryption(header)) {
+                    skipped++;
+                    continue;
+                  }
+                  if (filter.MatchHdr(header, folder, db, "")) matched++;
+                }
+                return { scanned, matched, skipped, truncated: false };
+              } catch {
+                return { error: "Could not evaluate the proposed conditions on folder headers" };
+              }
+            }
+            // END FILTER PREVIEW
+
             // BEGIN TOOL DISPATCH
             async function callTool(name, args) {
               const group = buildTools().find(tool => tool.name === name)?.group;
@@ -18181,6 +18227,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     if (name === "configureCalendar") return configureCalendar(args);
                     return await openSettings(args);
                   } catch { return { error: "Check the selected resource and Thunderbird settings." }; }
+                case "previewFilter":
+                  return previewFilter(args);
                 case "listAccounts":
                   return listAccounts();
                 case "listFolders":
