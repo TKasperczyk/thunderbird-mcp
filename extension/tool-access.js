@@ -7,6 +7,13 @@
 // Options page binds it to the window. No preference or DOM access lives here.
 this.ToolAccess = (() => {
   const dependencies = Object.freeze({
+    listTabs: Object.freeze(["getMessageHeaders"]),
+    getTab: Object.freeze(["listTabs", "getMessage"]),
+    openTab: Object.freeze(["listTabs", "displayMessage"]),
+    activateTab: Object.freeze(["listTabs", "displayMessage"]),
+    closeTabs: Object.freeze(["listTabs"]),
+    moveTab: Object.freeze(["listTabs"]),
+    sortTabs: Object.freeze(["listTabs"]),
     dryRunCompose: Object.freeze(["sendMail"]),
     updateDraft: Object.freeze(["saveDraft"]),
   });
@@ -37,6 +44,13 @@ this.ToolAccess = (() => {
     getUnsubscribeInfo: "0.11.0",
     repairFolder: "0.11.0",
     updateDraft: "0.11.0",
+    listTabs: "0.12.0",
+    getTab: "0.12.0",
+    openTab: "0.12.0",
+    activateTab: "0.12.0",
+    closeTabs: "0.12.0",
+    moveTab: "0.12.0",
+    sortTabs: "0.12.0",
   });
   const stateVersion = 1;
   // Searched version comparisons and preference parsers: none handles our
