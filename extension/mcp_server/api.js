@@ -14854,6 +14854,62 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
              * to Drafts and closes the window instead of leaving it open.
              */
 	            // BEGIN REPLY TOOL
+            // BEGIN REPLY THREADING HEADERS
+            /**
+             * References / In-Reply-To values for a direct reply: the original
+             * message's full ancestor chain, oldest first, with the original's own
+             * Message-ID appended. The windowless skipReview path bypasses
+             * Thunderbird's native reply compose, which builds this chain itself;
+             * writing only the parent ID drops every earlier message, so clients
+             * that group by thread root (Exchange/Outlook ConversationId, Gmail,
+             * Apple Mail) file the reply as a new conversation.
+             * Ancestors come from Thunderbird's parsed references
+             * (numReferences / getStringReference) when available, otherwise from
+             * the stored references string, matching getHeaderParentId.
+             * The result stays inside saveDraft's references limits: at most 100
+             * bracketed IDs of 998 characters, 16384 total. Longer chains keep the
+             * first ID (the thread root) and the newest IDs, as RFC 5322 3.6.4
+             * recommends and as Outlook's conversation grouping depends on.
+             */
+            function buildReplyThreadingHeaders(msgHdr) {
+              const MAX_IDS = 100;
+              const MAX_ID_LENGTH = 998;
+              const MAX_TOTAL_LENGTH = 16384;
+              const bracket = id => {
+                const bare = String(id ?? "").trim().replace(/^<+|>+$/g, "");
+                if (!bare || bare.length + 2 > MAX_ID_LENGTH || /[\x00-\x20\x7f-\x9f<>]/.test(bare)) return "";
+                return `<${bare}>`;
+              };
+              let ancestors = null;
+              try {
+                const count = msgHdr.numReferences;
+                // Zero is authoritative: Thunderbird drops self-references.
+                if (count === 0) ancestors = [];
+                else if (typeof count === "number" && count > 0 && typeof msgHdr.getStringReference === "function") {
+                  ancestors = Array.from({ length: count }, (_, index) => msgHdr.getStringReference(index));
+                }
+              } catch {
+                // Fall back to parsing the stored string.
+              }
+              if (!ancestors) {
+                const stored = typeof msgHdr.getStringProperty === "function" ? msgHdr.getStringProperty("references") || "" : "";
+                ancestors = stored.split(/\s+/);
+              }
+              const chain = [];
+              for (const id of [...ancestors, msgHdr.messageId]) {
+                const value = bracket(id);
+                if (!value) continue;
+                // Keep one copy of a repeated ID, at its newest position, so the
+                // direct parent stays last and the chain keeps its order.
+                const seen = chain.indexOf(value);
+                if (seen >= 0) chain.splice(seen, 1);
+                chain.push(value);
+              }
+              if (chain.length > MAX_IDS) chain.splice(1, chain.length - MAX_IDS);
+              while (chain.length > 1 && chain.join(" ").length > MAX_TOTAL_LENGTH) chain.splice(1, 1);
+              return { references: chain.join(" "), inReplyTo: bracket(msgHdr.messageId) };
+            }
+            // END REPLY THREADING HEADERS
 	            async function replyToMessage(messageId, folderPath, body, replyAll, isHtml, to, cc, bcc, from, attachments, skipReview, saveAsDraft, includeSignature, headers, inlineImages) {
 	              try {
 	                const hasInlineImages = validateInlineImageMode(inlineImages, isHtml, skipReview);
@@ -14980,9 +15036,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 	                    composeFields.bcc = bcc || "";
 
 	                    // nsIMsgCompose.initialize sets the "Re:" subject from msgHdr.
-	                    const parentId = `<${msgHdr.messageId}>`;
-	                    composeFields.references = parentId;
-	                    composeFields.setHeader("In-Reply-To", parentId);
+	                    const threading = buildReplyThreadingHeaders(msgHdr);
+	                    if (threading.references) composeFields.references = threading.references;
+	                    if (threading.inReplyTo) composeFields.setHeader("In-Reply-To", threading.inReplyTo);
 
 	                    composeFields.body = sizePlan.body;
 	                    const materialized = materializeAttachmentDescs(fileDescs);
