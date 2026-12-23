@@ -14632,7 +14632,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
             // The MIME address parser normalizes some broken encoded words and
             // line breaks. Check the undecorated text before parsing mailboxes.
-            function decodeDraftSetting(raw) {
+            function decodeDraftSetting(raw, { decodeWords = false } = {}) {
               let value = raw;
               if (/[^\x00-\x7f]/.test(raw)) {
                 try {
@@ -14655,6 +14655,11 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 }
                 const decoded = decodeMimeHeaderValue(raw);
                 if (invalid.test(decoded) || decoded.includes("=?")) return null;
+                if (decodeWords) {
+                  // The display decoder can silently drop encoded controls.
+                  // A folder URI must agree with the exact decoded bytes.
+                  return decoded === decodeRawMimeEncodedWords(value, { strict: true }) ? decoded : null;
+                }
               }
               return value;
             }
@@ -14714,10 +14719,12 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             }
 
             function decodeDraftFccHeader(raw) {
-              const text = decodeDraftSetting(raw);
-              const value = text?.includes("=?") ? decodeMimeHeaderValue(raw) : text;
-              if (!value || !/^(?:imap|mailbox|ews|owl(?:-ews|-eas)?):\/\/[^/\s]+\/\S+$/i.test(value) ||
-                  /%(?![a-f0-9]{2})|%0[0ad]/i.test(value)) {
+              const value = decodeDraftSetting(raw, { decodeWords: true });
+              // Thunderbird folder URIs can contain literal spaces in the path.
+              // Keep them verbatim for folder lookup and saved MIME verification.
+              const path = value && /^(?:imap|mailbox|ews|owl(?:-ews|-eas)?):\/\/[^/\s]+\/(.+)$/i.exec(value)?.[1];
+              if (!path || path !== path.trim() || /[^\S ]/.test(path) || path.includes("://") ||
+                  /%(?![a-f0-9]{2})|%[01]|%7f/i.test(value)) {
                 return { error: UPDATE_DRAFT_FCC_ERROR };
               }
               return { value };
@@ -15090,6 +15097,16 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
                 if (headers["in-reply-to"]?.length > 1 || headers.references?.length > 1) {
                   return { error: "The draft has multiple threading headers that updateDraft cannot preserve. Edit it in Thunderbird." };
+                }
+                if (headers.fcc?.length === 1) {
+                  // The generic MIME parser trims values and collapses folded
+                  // whitespace. Neither may silently select a different folder.
+                  const lines = findRawMimeHeaderBodySplit(raw).header.replace(/\r?\n[ \t]/g, " ").split(/\r?\n/);
+                  const i = lines.findIndex(line => /^fcc:/i.test(line));
+                  if (i < 0 || (i + 1 < lines.length && !/^[!-9;-~]+:/.test(lines[i + 1]))) {
+                    return { error: UPDATE_DRAFT_FCC_ERROR };
+                  }
+                  headers.fcc[0] = lines[i].replace(/^fcc:[ \t]?/i, "");
                 }
                 return { root, headers, header };
               }

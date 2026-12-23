@@ -13,6 +13,7 @@ const source = fs.readFileSync(path.resolve(__dirname, "../extension/mcp_server/
 const DRAFTS_URI = "imap://user@example.test/Drafts";
 const DEFAULT_FCC = "mailbox://nobody@Local%20Folders/Sent";
 const CUSTOM_FCC = "imap://user@example.test/Custom-Sent";
+const SPACED_FCC = "imap://user@example.test/0. Notifications/[Mathematics]";
 const LOCAL_CUSTOM_FCC = "mailbox://nobody@Local%20Folders/Custom-Sent";
 const OTHER_ACCOUNT_FCC = "imap://archive@example.test/Project-Sent";
 const OLD_ID = "old-draft-id";
@@ -76,10 +77,10 @@ function loadDraftTools(options = {}) {
     getFlag(flag) { calls.flags.push(flag); return options.draftsFlag !== false; },
   };
   const hdr = {
-    messageId: OLD_ID, messageKey: OLD_KEY, subject: "Old subject", recipients: "old@example.test",
+    messageId: options.originalId ?? OLD_ID, messageKey: OLD_KEY, subject: "Old subject", recipients: "old@example.test",
     folder: Object.hasOwn(options, "headerFolder") ? options.headerFolder : folder,
   };
-  const loc = { folderPath: folder.URI, key: OLD_KEY, id: OLD_ID };
+  const loc = { folderPath: folder.URI, key: OLD_KEY, id: hdr.messageId };
   const rows = new Map([[OLD_KEY, hdr]]);
   const successor = { messageId: NEW_ID, messageKey: NEW_KEY, folder, ...options.successor };
   if (options.preExistingSuccessor) rows.set(successor.messageKey, successor);
@@ -114,7 +115,7 @@ function loadDraftTools(options = {}) {
     if (accountKey) lines.push("X-Account-Key: " + accountKey);
     const add = (name, value, structured = true) => {
       if (!value) return;
-      const encoded = /[^\p{ASCII}]/u.test(value)
+      const encoded = name === "FCC" || /[^\p{ASCII}]/u.test(value)
         ? mimeConverter.encodeMimePartIIStr_UTF8(value, structured, name.length + 2, 72) : value;
       lines.push(name + ": " + encoded);
     };
@@ -260,7 +261,7 @@ function loadDraftTools(options = {}) {
       if (options.findThrows) throw options.findThrows;
       if (options.findError) return { error: options.findError };
       const found = sandbox.readLocatedMessage(loc);
-      if (!found.msgHdr || messageId !== OLD_ID) return { error: "Draft not found" };
+      if (!found.msgHdr || messageId !== loc.id) return { error: "Draft not found" };
       return options.lookupPending ? options.lookupPending.then(() => found) : found;
     },
     getAccessibleFolder(uri) {
@@ -1253,6 +1254,39 @@ describe("updateDraft Reply-To and custom Fcc preservation", () => {
     });
   }
 
+  for (const [label, uri, folded] of [
+    ["IMAP folder with brackets", SPACED_FCC],
+    ["IMAP modified UTF-7", "imap://user@example.test/1. EC/&Ahs-"],
+    ["Local Folders", "mailbox://nobody@Local%20Folders/Sent Items"],
+    ["folded ASCII", SPACED_FCC + "/Archive/1. EC/Sent Items", true],
+    ["folded RFC 2047", SPACED_FCC + "/1. EC/项目文件夹", true],
+  ]) {
+    it(`keeps the exact spaced Fcc through two verified updates: ${label}`, async () => {
+      const target = makeFileableFolder(uri);
+      let raw = makeRawDraft(undefined, undefined, [Buffer.from(`Fcc: ${uri}`).toString("latin1")]);
+      let messageId = OLD_ID;
+      for (const edit of [1, 2]) {
+        const h = loadDraftTools({
+          raw, originalId: messageId, folders: [target],
+          successor: { messageId: `edit-${edit}@example.test` },
+          transformSavedRaw(saved) {
+            raw = saved; // Reopen exactly the MIME that passed readback.
+            return saved;
+          },
+        });
+        const result = await h.update({ messageId, subject: `Edit ${edit}` });
+        assert.equal(result.replaceVerified, true, result.error || result.warning);
+        assert.equal(result.messageId, h.successor.messageId);
+        assert.equal(h.calls.sends[0][3].fcc, uri);
+        assert.ok(h.calls.accessible.includes(uri));
+        assert.deepEqual(h.calls.reads, [h.hdr, h.successor, h.hdr]);
+        assert.deepEqual(h.calls.deletes[0][0], [h.hdr]);
+        if (folded) assert.match(raw, /^FCC: .+\r\n /m);
+        messageId = result.messageId;
+      }
+    });
+  }
+
   for (const [label, makeFccHeader] of [
     ["raw UTF-8 Unicode Fcc URI", uri => Buffer.from(`Fcc: ${uri}`, "utf8").toString("latin1")],
     ["RFC 2047 folded Unicode Fcc URI", uri => {
@@ -1380,10 +1414,47 @@ describe("updateDraft Reply-To and custom Fcc preservation", () => {
     });
   }
 
+  for (const [label, value] of [
+    ["space in scheme", "im ap://user@example.test/Sent Items"],
+    ["space in authority", "imap://user @example.test/Sent Items"],
+    ["empty path", "imap://user@example.test/"],
+    ["blank path", "imap://user@example.test/   "],
+    ["leading space in path", "imap://user@example.test/ Sent Items"],
+    ["trailing space", SPACED_FCC + " "],
+    ["trailing tab", SPACED_FCC + "\t"],
+    ["tab", SPACED_FCC.replace(" ", "\t")],
+    ["bare CR", SPACED_FCC + "\rOther"],
+    ["bare LF", SPACED_FCC + "\nOther"],
+    ["invalid continuation", SPACED_FCC + "\r\nOther"],
+    ["C0 control", SPACED_FCC + "\x1f"],
+    ["DEL", SPACED_FCC + "\x7f"],
+    ["non-breaking space", SPACED_FCC.replace(" ", "\xc2\xa0")],
+    ["encoded tab", "=?UTF-8?Q?imap://user@example.test/Sent=09Items?="],
+    ["encoded DEL", "=?UTF-8?Q?imap://user@example.test/Sent=7FItems?="],
+    ["encoded CRLF", `=?UTF-8?B?${Buffer.from(SPACED_FCC + CRLF).toString("base64")}?=`],
+    ["invalid escape", SPACED_FCC + "%GG"],
+    ["incomplete escape", SPACED_FCC + "%2"],
+    ["escaped NUL", SPACED_FCC + "%00"],
+    ["escaped LF", SPACED_FCC + "%0A"],
+    ["escaped CR", SPACED_FCC + "%0d"],
+    ["two destinations", `${SPACED_FCC} ${LOCAL_CUSTOM_FCC}`],
+    ["two headers", `${SPACED_FCC}\r\nFCC: ${SPACED_FCC}`],
+  ]) {
+    it(`rejects malformed Fcc before folder lookup: ${label}`, async () => {
+      const h = loadDraftTools({
+        raw: makeRawDraft(undefined, undefined, [`Fcc: ${value}`]),
+        folders: [makeFileableFolder(SPACED_FCC)],
+      });
+      assert.match((await h.update({ subject: "Change" })).error, /custom or multiple Fcc/i);
+      assert.deepEqual(h.calls.accessible, []);
+      assertNoComposeSideEffects(h.calls);
+      assert.deepEqual(h.calls.deletes, []);
+    });
+  }
+
   for (const [label, uri, folderStub, extraOptions] of [
     ["no-copy override (uppercase)", "NOCOPY://", null],
     ["non-URI text", "Custom-Sent", null],
-    ["multiple space-separated URIs", `${CUSTOM_FCC} ${LOCAL_CUSTOM_FCC}`, null],
     ["control character in Fcc", `${CUSTOM_FCC}\x00`, null],
     ["invalid raw UTF-8 in Fcc", "imap://user@example.test/Bad\xff", null],
     ["undecodable RFC 2047 Fcc", "=?UNKNOWN-CHARSET?B?YWJj?=", null],
@@ -1396,6 +1467,8 @@ describe("updateDraft Reply-To and custom Fcc preservation", () => {
       { allowedAccounts: ["account-1"] }],
     ["URI mismatch on resolved folder", CUSTOM_FCC,
       makeFileableFolder("imap://user@example.test/Other-Sent", { lookupUri: CUSTOM_FCC })],
+    ["percent-encoded alias of a spaced folder", SPACED_FCC,
+      makeFileableFolder(SPACED_FCC.replace(" ", "%20"), { lookupUri: SPACED_FCC })],
     ["account root", "imap://user@example.test",
       makeFileableFolder("imap://user@example.test", { isServer: true })],
     ["Outbox folder", "mailbox://nobody@Local%20Folders/Unsent%20Messages",
@@ -1482,6 +1555,12 @@ describe("updateDraft Reply-To and custom Fcc preservation", () => {
       raw => raw.replace(/^FCC:.*\r\n/m, `FCC: ${DEFAULT_FCC}\r\n`), /Fcc header does not match/i],
     ["dropped Fcc on custom Fcc", [`Fcc: ${CUSTOM_FCC}`],
       raw => raw.replace(/^FCC:.*\r\n/m, ""), /Fcc header is missing/i],
+    ["percent-encoded space in stored Fcc", [`Fcc: ${SPACED_FCC}`],
+      raw => raw.replace(SPACED_FCC, SPACED_FCC.replace(" ", "%20")), /Fcc header does not match/i],
+    ["trailing space in stored Fcc", [`Fcc: ${SPACED_FCC}`],
+      raw => raw.replace(SPACED_FCC, SPACED_FCC + " "), /Fcc header does not match/i],
+    ["duplicate stored Fcc", [`Fcc: ${SPACED_FCC}`],
+      raw => raw.replace(SPACED_FCC, `${SPACED_FCC}\r\nFcc: ${SPACED_FCC}`), /multiple Fcc/i],
     ["server-side Fcc rewrite on Reply-To + default Sent", ["Reply-To: reply@example.test"],
       raw => raw.replace(/^FCC:.*\r\n/m, "FCC: imap://other@example.test/Wrong-Sent\r\n"), /default Sent folder/i],
     ["unexpected Fcc2 header", ["Reply-To: reply@example.test"],
@@ -1504,10 +1583,9 @@ describe("updateDraft Reply-To and custom Fcc preservation", () => {
       raw => raw.replace(/^X-Project:.*\r\n/m, ""), /X-Project/],
   ]) {
     it(`retains the original draft on readback mismatch: ${label}`, async () => {
-      const target = makeFileableFolder(CUSTOM_FCC);
       const h = loadDraftTools({
         raw: makeRawDraft(undefined, undefined, extraHeaders),
-        folders: [target],
+        folders: [makeFileableFolder(CUSTOM_FCC), makeFileableFolder(SPACED_FCC)],
         transformSavedRaw,
       });
       const result = await h.update({ subject: "Change" });
