@@ -239,8 +239,8 @@ describe('Auth: connection info file', () => {
             jsonrpc: '2.0', id: 1, method: 'tools/call',
             params: { name: 'saveDraft', arguments: { attachments: [file], profileRoots: [] } },
           });
-          assert.equal(response.error.code, -32602);
-          assert.match(response.error.message, /Sensitive attachment path blocked/);
+          assert.equal(response.result.isError, true);
+          assert.match(JSON.parse(response.result.content[0].text).error, /Sensitive attachment path blocked/);
         }
         assert.equal(requests.length, 0);
         const document = path.join(CONN_DIR, 'report.pdf');
@@ -880,9 +880,9 @@ describe('Bridge attachment dispatch', () => {
             jsonrpc: '2.0', id: 1, method: 'tools/call',
             params: { name, arguments: { attachments: [valid, refused, missing], skipReview } },
           });
-          assert.equal(response.error?.code, -32602, name);
-          assert.ok(response.error.message.includes(refused), name);
-          assert.ok(response.error.message.includes(missing), name);
+          assert.equal(response.result?.isError, true, name);
+          assert.ok(JSON.parse(response.result.content[0].text).error.includes(refused), name);
+          assert.ok(JSON.parse(response.result.content[0].text).error.includes(missing), name);
         }
       }
       assert.equal(requests, 0);
@@ -908,8 +908,8 @@ describe('Bridge attachment dispatch', () => {
             jsonrpc: '2.0', id: 1, method: 'tools/call',
             params: { name, arguments: { attachments: JSON.stringify([file]), skipReview } },
           });
-          assert.equal(response.error?.code, -32602, name);
-          assert.match(response.error.message, /attachments must be an array/, name);
+          assert.equal(response.result?.isError, true, name);
+          assert.match(JSON.parse(response.result.content[0].text).error, /attachments must be an array/, name);
         }
       }
       assert.equal(requests, 0);
@@ -941,7 +941,9 @@ describe('Bridge attachment dispatch', () => {
         name: 'report.txt', contentType: 'text/plain', base64: Buffer.from('draft attachment').toString('base64'),
       }]);
       fs.truncateSync(file, 18 * 1024 * 1024 + 1);
-      assert.match((await sendToBridge(message)).error.message, /Attachment too large/);
+      const refused = (await sendToBridge(message)).result;
+      assert.equal(refused.isError, true);
+      assert.match(JSON.parse(refused.content[0].text).error, /Attachment too large/);
       assert.equal(received.length, 1);
     } finally {
       await new Promise(resolve => server.close(resolve));

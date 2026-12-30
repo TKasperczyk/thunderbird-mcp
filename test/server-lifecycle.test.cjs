@@ -194,6 +194,7 @@ function loadServerLifecycle(overrides = {}) {
     toolAccess: access.policy,
     readAccessListPref: access.readAccessListPref,
     buildTools: access.buildTools,
+    getToolAnnotations: access.getToolAnnotations,
     getConfiguredGetMessagesLimit: access.getConfiguredGetMessagesLimit,
     MCP_DEFAULT_PORT: 28765,
     MCP_MAX_PORT_ATTEMPTS: 10,

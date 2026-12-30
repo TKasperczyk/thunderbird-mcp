@@ -83,7 +83,8 @@ it('refuses dispatch without a save root, including the legacy toggle', async (t
   const response = await handleMessage(JSON.stringify({
     jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'saveMessage', arguments: args },
   }), config, () => assert.fail('Unexpected forwarding'));
-  assert.match(response.error.message, /disabled.*THUNDERBIRD_MCP_SAVE_ROOT/);
+  assert.equal(response.result.isError, true);
+  assert.match(JSON.parse(response.result.content[0].text).error, /disabled.*THUNDERBIRD_MCP_SAVE_ROOT/);
   assert.ok(!fs.existsSync(destDir));
 });
 

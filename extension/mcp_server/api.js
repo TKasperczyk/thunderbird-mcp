@@ -3831,6 +3831,23 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
         stripSchemaDescriptions(definitions.find(tool => tool.name === "sendMail").inputSchema);
       return definitions;
     }
+
+    // MCP behavior hints. Clients may skip confirmation for readOnlyHint tools,
+    // so anything that is not plainly a lookup must not claim it.
+    // "read" in Tool Access, but these open UI or synchronize mail/calendars.
+    const READ_TOOLS_WITH_EFFECTS = new Set(["displayMessage", "refreshFolder", "refreshCalendar"]);
+    // "create" in Tool Access, but these can send mail, replace a draft, or
+    // install a rule that later moves or deletes mail.
+    const DESTRUCTIVE_CREATE_TOOLS = new Set([
+      "sendMail", "replyToMessage", "forwardMessage", "saveDraft", "createFilter",
+    ]);
+    function getToolAnnotations({ name, crud }) {
+      if (crud === "read") {
+        return READ_TOOLS_WITH_EFFECTS.has(name)
+          ? { readOnlyHint: false, destructiveHint: false } : { readOnlyHint: true };
+      }
+      return { readOnlyHint: false, destructiveHint: crud !== "create" || DESTRUCTIVE_CREATE_TOOLS.has(name) };
+    }
     // END TOOL SCHEMA BUILDER
 
     const tools = buildTools();
@@ -17847,7 +17864,10 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                       break;
                     case "tools/list":
                       // Strip internal metadata (group, crud, title) — only expose MCP-spec fields
-                      result = { tools: buildTools().filter(t => isToolEnabled(t.name)).map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) };
+                      result = { tools: buildTools().filter(t => isToolEnabled(t.name)).map(tool => ({
+                        name: tool.name, description: tool.description, inputSchema: tool.inputSchema,
+                        annotations: getToolAnnotations(tool),
+                      })) };
                       break;
                     case "tools/call":
                       if (!params?.name) {
@@ -17856,17 +17876,28 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                       if (!isToolEnabled(params.name)) {
                         throw new Error(`Tool is disabled: ${params.name}`);
                       }
+                      if (!buildTools().some(tool => tool.name === params.name)) {
+                        throw new Error(`Unknown tool: ${params.name}`);
+                      }
                       {
-                        const toolArgs = coerceToolArgs(params.name, params.arguments || {});
-                        const blockers = [];
-                        const validationErrors = validateToolArgs(params.name, toolArgs, blockers);
-                        if (validationErrors.length > 0) {
-                          throw new Error(`Invalid parameters for '${params.name}': ${validationErrors.join("; ")}`);
+                        // Failures of a known tool are results with isError, so the
+                        // model sees the reason and can correct its call. JSON-RPC
+                        // errors are reserved for unknown or disabled tools.
+                        let toolResult;
+                        try {
+                          const toolArgs = coerceToolArgs(params.name, params.arguments || {});
+                          const blockers = [];
+                          const validationErrors = validateToolArgs(params.name, toolArgs, blockers);
+                          if (validationErrors.length > 0) {
+                            throw new Error(`Invalid parameters for '${params.name}': ${validationErrors.join("; ")}`);
+                          }
+                          toolResult = blockers.length
+                            ? dryRunCompose(toolArgs, blockers) : await callTool(params.name, toolArgs);
+                        } catch (e) {
+                          toolResult = { error: String(e) };
                         }
-                        result = {
-                          content: buildToolResultContent(blockers.length
-                            ? dryRunCompose(toolArgs, blockers) : await callTool(params.name, toolArgs))
-                        };
+                        result = { content: buildToolResultContent(toolResult) };
+                        if (typeof toolResult?.error === "string" && toolResult.error) result.isError = true;
                       }
                       break;
                     default:

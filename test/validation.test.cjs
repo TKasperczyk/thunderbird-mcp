@@ -2832,7 +2832,8 @@ describe('Shared compose preparation through production dispatch', () => {
         jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { ...args, futureArgument } },
       }));
       const invalid = await invoke({ description: 'x' });
-      assert.match(invalid.error.message, /futureArgument.description/);
+      assert.equal(invalid.result.isError, true);
+      assert.match(JSON.parse(invalid.result.content[0].text).error, /futureArgument.description/);
       const response = await invoke({ description: 'checked', count: 2 });
       const result = JSON.parse(response.result.content[0].text);
       assert.equal(name === 'sendMail' ? result.error : result.blockers[0], 'fixture validation: checked');

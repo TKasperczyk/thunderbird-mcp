@@ -228,15 +228,15 @@ describe('bridge request outcomes', () => {
       attachments: ['/documents/document.txt'], inlineImages: inputImages,
     }));
     assert.equal(conversions, 1);
-    assert.equal(result.error.code, -32602);
-    assert.match(result.error.message, /32 MiB JSON limit/);
+    assert.equal(result.result.isError, true);
+    assert.match(result.result.content[0].text, /32 MiB JSON limit/);
     assert.equal(requests.length, 0);
   });
 
   it('measures serialized request bytes as UTF-8 before HTTP', async () => {
     const { runtime, requests } = loadRequests();
     const result = await runtime.forwardToThunderbird(toolCall('sendMail', { body: 'é'.repeat(16 * 1024 * 1024) }));
-    assert.match(result.error.message, /32 MiB JSON limit/);
+    assert.match(result.result.content[0].text, /32 MiB JSON limit/);
     assert.equal(requests.length, 0);
   });
 
@@ -245,7 +245,8 @@ describe('bridge request outcomes', () => {
       inlineAttachmentPaths: async () => { throw new Error('Sensitive attachment path blocked'); },
     });
     const result = await runtime.forwardToThunderbird(toolCall('saveDraft', { attachments: ['/profile/report.pdf'] }));
-    assert.equal(result.error.code, -32602);
+    assert.equal(result.result.isError, true);
+    assert.match(result.result.content[0].text, /Sensitive attachment path blocked/);
     assert.equal(requests.length, 0);
   });
 
