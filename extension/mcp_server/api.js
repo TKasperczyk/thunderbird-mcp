@@ -17,7 +17,7 @@ try {
  * Thunderbird MCP Server Extension
  * Exposes email, calendar, and contacts via MCP protocol over HTTP.
  *
- * Architecture: MCP Client <-> mcp-bridge.cjs (stdio<->HTTP) <-> This extension (port 28765)
+ * Architecture: MCP Client <-> mcp-bridge.cjs (stdio<->HTTP) <-> This extension (port 8765)
  *
  * Key quirks documented inline:
  * - MIME header decoding (mime2Decoded* properties)
@@ -30,7 +30,7 @@ const resProto = Cc[
   "@mozilla.org/network/protocol;1?name=resource"
 ].getService(Ci.nsISubstitutingProtocolHandler);
 
-const MCP_DEFAULT_PORT = 28765;
+const MCP_DEFAULT_PORT = 8765;
 const MCP_MAX_PORT_ATTEMPTS = 10;
 const MCP_MIN_PORT = 1024;
 const MCP_MAX_PORT = 65535;

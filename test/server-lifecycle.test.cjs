@@ -196,7 +196,7 @@ function loadServerLifecycle(overrides = {}) {
     buildTools: access.buildTools,
     getToolAnnotations: access.getToolAnnotations,
     getConfiguredGetMessagesLimit: access.getConfiguredGetMessagesLimit,
-    MCP_DEFAULT_PORT: 28765,
+    MCP_DEFAULT_PORT: 8765,
     MCP_MAX_PORT_ATTEMPTS: 10,
     MCP_MIN_PORT: 1024,
     MCP_MAX_PORT: 65535,
@@ -608,20 +608,20 @@ describe("post-bind listener ownership", () => {
   for (const listenAll of [false, true]) {
     it(`stops a foreign listener before rebinding (${listenAll ? "listenAll" : "loopback"})`, async () => {
       const { api, state } = loadServerLifecycle({
-        listenAll, holdStops: true, probeResult: port => port === 28765 ? "foreign" : "ours",
+        listenAll, holdStops: true, probeResult: port => port === 8765 ? "foreign" : "ours",
       });
       const pending = api.start();
       await new Promise(setImmediate);
-      assert.deepEqual(state.servers[0].binds, [28765]);
+      assert.deepEqual(state.servers[0].binds, [8765]);
       assert.equal(state.pendingStops.length, 1);
       assert.equal(state.connection, null);
       assert.equal((await api.getServerInfo()).running, false);
       state.pendingStops.shift()();
-      assert.equal((await pending).port, 28766);
-      assert.deepEqual(state.servers[0].binds, [28765, 28766]);
+      assert.equal((await pending).port, 8766);
+      assert.deepEqual(state.servers[0].binds, [8765, 8766]);
       assert.deepEqual(state.servers[0].bindModes, Array(2).fill(listenAll ? "listenAll" : "loopback"));
       assert.equal(state.servers[0].stops, 1);
-      assert.deepEqual(state.connectionWrites.map(info => info.port), [28766]);
+      assert.deepEqual(state.connectionWrites.map(info => info.port), [8766]);
       assert.deepEqual([...state.servers[0].handlers.keys()], ["/"]);
       assert.notEqual(state.channels[0].url.pathname, state.channels[1].url.pathname);
     });
@@ -643,25 +643,25 @@ describe("post-bind listener ownership", () => {
       }]));
       const { api, state } = loadServerLifecycle({
         profileDirs, holdProbes: true, holdStops: true,
-        probeResult: port => port === 28765 ? "foreign" : "ours",
+        probeResult: port => port === 8765 ? "foreign" : "ours",
       });
       const pending = api.start();
       assert.deepEqual(state.connectionWrites, []);
       state.channels[0].respond();
       await new Promise(setImmediate);
-      assert.deepEqual(state.servers[0].binds, [28765]);
+      assert.deepEqual(state.servers[0].binds, [8765]);
       assert.equal(state.pendingStops.length, 1);
       assert.deepEqual(state.connectionWrites, [], "do not publish the rejected port while stopping");
       state.pendingStops.shift()();
       await new Promise(setImmediate);
-      assert.deepEqual(state.servers[0].binds, [28765, 28766]);
+      assert.deepEqual(state.servers[0].binds, [8765, 8766]);
       assert.deepEqual(state.connectionWrites, [], "do not publish before the final probe settles");
       assert.equal(state.timers.filter(timer => timer.type === REFRESH_TIMER_TYPE).length, 0);
       state.channels[1].respond();
-      assert.equal((await pending).port, 28766);
+      assert.equal((await pending).port, 8766);
 
       const expected = {
-        port: 28766, token: "a".repeat(64), pid: 4242,
+        port: 8766, token: "a".repeat(64), pid: 4242,
         profileRoots: oversized ? [roots.DefProfRt] : Object.values(roots),
       };
       assert.deepEqual(state.connectionWrites, [expected]);
@@ -672,7 +672,7 @@ describe("post-bind listener ownership", () => {
 
       for (const stale of [
         null,
-        { ...expected, port: 28765 },
+        { ...expected, port: 8765 },
         { ...expected, profileRoots: undefined },
         { ...expected, profileRoots: ["C:/stale-profile"] },
       ]) {
@@ -701,7 +701,7 @@ describe("post-bind listener ownership", () => {
   ]) {
     it(`keeps the port inconclusive after a ${name}`, async () => {
       const { api, state } = loadServerLifecycle({
-        probeResult: port => port === 28765 ? "foreign" : "ours",
+        probeResult: port => port === 8765 ? "foreign" : "ours",
         responseStatus, responseHeadReceived, bodyChunks: [],
       });
       const pending = api.start();
@@ -712,11 +712,11 @@ describe("post-bind listener ownership", () => {
       }
       const result = await pending;
       assert.equal(result.success, true);
-      assert.equal(result.port, 28765);
-      assert.deepEqual(state.servers[0].binds, [28765]);
+      assert.equal(result.port, 8765);
+      assert.deepEqual(state.servers[0].binds, [8765]);
       assert.equal(state.servers[0].stops, 0);
-      assert.deepEqual(state.connectionWrites.map(info => info.port), [28765]);
-      assert.ok(state.logs.some(args => String(args[0]).includes("inconclusive on port 28765")));
+      assert.deepEqual(state.connectionWrites.map(info => info.port), [8765]);
+      assert.ok(state.logs.some(args => String(args[0]).includes("inconclusive on port 8765")));
       assert.equal(state.activityObservers.size, 0);
     });
   }
@@ -724,11 +724,11 @@ describe("post-bind listener ownership", () => {
   for (const responseStatus of [201, 302, 403, 404, 500]) {
     it(`advances after a complete ${responseStatus} response head without a body`, async () => {
       const { api, state } = loadServerLifecycle({
-        probeResult: port => port === 28765 ? "foreign" : "ours",
+        probeResult: port => port === 8765 ? "foreign" : "ours",
         responseStatus, bodyChunks: [],
       });
-      assert.equal((await api.start()).port, 28766);
-      assert.deepEqual(state.servers[0].binds, [28765, 28766]);
+      assert.equal((await api.start()).port, 8766);
+      assert.deepEqual(state.servers[0].binds, [8765, 8766]);
       assert.equal(state.servers[0].stops, 1);
       assert.equal(state.activityObservers.size, 0);
     });
@@ -736,12 +736,12 @@ describe("post-bind listener ownership", () => {
 
   it("keeps an unobserved complete 200 inconclusive because its status may be synthesized", async () => {
     const { api, state } = loadServerLifecycle({
-      probeResult: port => port === 28765 ? "foreign" : "ours", responseStatus: 200,
+      probeResult: port => port === 8765 ? "foreign" : "ours", responseStatus: 200,
     });
-    assert.equal((await api.start()).port, 28765);
-    assert.deepEqual(state.servers[0].binds, [28765]);
+    assert.equal((await api.start()).port, 8765);
+    assert.deepEqual(state.servers[0].binds, [8765]);
     assert.ok(state.channels[0].bytesRead > 0, "a body does not prove that a status code was present");
-    assert.ok(state.logs.some(args => String(args[0]).includes("inconclusive on port 28765")));
+    assert.ok(state.logs.some(args => String(args[0]).includes("inconclusive on port 8765")));
   });
 
   it("requires the head event to belong to this channel and response", async () => {
@@ -758,17 +758,17 @@ describe("post-bind listener ownership", () => {
     channel.respond();
     assert.equal(state.connection, null);
     state.timers[0].callback();
-    assert.equal((await pending).port, 28765);
-    assert.ok(state.logs.some(args => String(args[0]).includes("inconclusive on port 28765")));
+    assert.equal((await pending).port, 8765);
+    assert.ok(state.logs.some(args => String(args[0]).includes("inconclusive on port 8765")));
     assert.equal(state.activityObservers.size, 0);
     // A delayed event cannot revise a settled probe or its published port.
     observer.observeActivity(channel, type, subtype);
-    assert.deepEqual(state.connectionWrites.map(info => info.port), [28765]);
+    assert.deepEqual(state.connectionWrites.map(info => info.port), [8765]);
   });
 
   it("accepts a matching head event delivered after onStartRequest", async () => {
     const { api, state } = loadServerLifecycle({ holdProbes: true,
-      probeResult: port => port === 28765 ? "foreign" : "ours" });
+      probeResult: port => port === 8765 ? "foreign" : "ours" });
     const pending = api.start();
     const channel = state.channels[0];
     channel.listener.onStartRequest(channel);
@@ -776,13 +776,13 @@ describe("post-bind listener ownership", () => {
     channel.listener.onStopRequest(channel, 0);
     await new Promise(setImmediate);
     state.channels[1].respond();
-    assert.equal((await pending).port, 28766);
+    assert.equal((await pending).port, 8766);
     assert.equal(state.activityObservers.size, 0);
   });
 
   it("allows matching head activity to arrive after onStopRequest within the deadline", async () => {
     const { api, state } = loadServerLifecycle({ holdProbes: true,
-      probeResult: port => port === 28765 ? "foreign" : "ours" });
+      probeResult: port => port === 8765 ? "foreign" : "ours" });
     const pending = api.start();
     const channel = state.channels[0];
     channel.listener.onStartRequest(channel);
@@ -794,14 +794,14 @@ describe("post-bind listener ownership", () => {
     state.timers[0].callback();
     await new Promise(setImmediate);
     state.channels[1].respond();
-    assert.equal((await pending).port, 28766);
+    assert.equal((await pending).port, 8766);
     assert.equal(state.activityObservers.size, 0);
   });
 
   it("accepts our handler observation without any response-head activity", async () => {
     const { api, state } = loadServerLifecycle({ responseHeadReceived: false });
-    assert.equal((await api.start()).port, 28765);
-    assert.deepEqual(state.servers[0].binds, [28765]);
+    assert.equal((await api.start()).port, 8765);
+    assert.deepEqual(state.servers[0].binds, [8765]);
     assert.ok(!state.logs.some(args => String(args[0]).includes("inconclusive")));
     assert.equal(state.activityObservers.size, 0);
   });
@@ -833,8 +833,8 @@ describe("post-bind listener ownership", () => {
   ]) {
     it(`keeps an inconclusive port: ${JSON.stringify(overrides)}`, async () => {
       const { api, state } = loadServerLifecycle(overrides);
-      assert.equal((await api.start()).port, 28765);
-      assert.deepEqual(state.servers[0].binds, [28765]);
+      assert.equal((await api.start()).port, 8765);
+      assert.deepEqual(state.servers[0].binds, [8765]);
       assert.ok(state.logs.some(args => String(args[0]).includes("inconclusive")));
     });
   }
@@ -845,9 +845,9 @@ describe("post-bind listener ownership", () => {
     it(`keeps the bound port after ${property}`, async () => {
       const { api, state } = loadServerLifecycle({ probeResult: "foreign", [property]: new Error(property) });
       assert.equal((await api.start()).success, true);
-      assert.deepEqual(state.servers[0].binds, [28765]);
+      assert.deepEqual(state.servers[0].binds, [8765]);
       assert.equal(state.servers[0].stops, 0);
-      assert.equal(state.connection.port, 28765);
+      assert.equal(state.connection.port, 8765);
       assert.deepEqual([...state.servers[0].handlers.keys()], ["/"]);
       assert.ok(state.logs.some(args => String(args[0]).includes("inconclusive")));
       assert.equal(state.activityObservers.size, 0);
@@ -862,7 +862,7 @@ describe("post-bind listener ownership", () => {
         sandbox.probeListenerOwnership = () => { throw new Error("unexpected probe failure"); };
       }
       assert.equal((await api.start()).success, true);
-      assert.deepEqual(state.servers[0].binds, [28765]);
+      assert.deepEqual(state.servers[0].binds, [8765]);
       assert.equal(state.servers[0].stops, 0);
     }
   });
@@ -870,9 +870,9 @@ describe("post-bind listener ownership", () => {
   it("keeps the listening port when stopping a foreign listener throws", async () => {
     const { api, state } = loadServerLifecycle({ probeResult: "foreign", stopError: new Error("stop failed") });
     assert.equal((await api.start()).success, true);
-    assert.deepEqual(state.servers[0].binds, [28765]);
+    assert.deepEqual(state.servers[0].binds, [8765]);
     assert.equal(state.servers[0].listening, true);
-    assert.equal(state.connection.port, 28765);
+    assert.equal(state.connection.port, 8765);
     assert.ok(state.logs.some(args => String(args[0]).includes("could not stop the listener")));
   });
 
@@ -881,7 +881,7 @@ describe("post-bind listener ownership", () => {
     const pending = api.start();
     const channel = state.channels[0];
     state.timers[0].callback();
-    assert.equal((await pending).port, 28765);
+    assert.equal((await pending).port, 8765);
     const connection = state.connection;
     channel.respond();
     channel.deliver("late data");
@@ -910,17 +910,17 @@ describe("post-bind listener ownership", () => {
     assert.equal(state.connection, null);
     // No response from the second port: it must remain inconclusive.
     state.timers[1].callback();
-    assert.equal((await pending).port, 28766);
-    assert.ok(state.logs.some(args => String(args[0]).includes("inconclusive on port 28766")));
+    assert.equal((await pending).port, 8766);
+    assert.ok(state.logs.some(args => String(args[0]).includes("inconclusive on port 8766")));
   });
 
   for (const headers of [false, true]) {
     it(`caps ${headers ? "headers before body" : "incremental body reads"} and cancels the channel`, async () => {
       const { api, sandbox, state } = loadServerLifecycle({
-        probeResult: port => port === 28765 ? "foreign" : "ours",
+        probeResult: port => port === 8765 ? "foreign" : "ours",
         ...(headers ? { responseHeaders: { "X-Pad": "a".repeat(8192) } } : { bodyChunks: ["a".repeat(3000), "b".repeat(8192)] }),
       });
-      assert.equal((await api.start()).port, 28766);
+      assert.equal((await api.start()).port, 8766);
       assert.equal(state.channels[0].cancelled, true);
       assert.ok(state.channels[0].bytesRead <= sandbox.probeSettings.maxBytes);
       if (headers) assert.equal(state.channels[0].bytesRead, 0);
@@ -931,11 +931,11 @@ describe("post-bind listener ownership", () => {
   for (const initialBusy of [0, 2]) {
     it(`falls back to the first bound port when all probes are foreign (${initialBusy} initial busy ports)`, async () => {
       const { api, state } = loadServerLifecycle({
-        probeResult: "foreign", bindError: port => port < 28765 + initialBusy ? new Error("busy") : null,
+        probeResult: "foreign", bindError: port => port < 8765 + initialBusy ? new Error("busy") : null,
       });
       const result = await api.start();
       assert.equal(result.success, true);
-      assert.equal(result.port, 28765 + initialBusy);
+      assert.equal(result.port, 8765 + initialBusy);
       assert.equal(state.servers[0].listening, true);
       assert.equal(state.channels.length, 10 - initialBusy);
       assert.deepEqual(state.connectionWrites.map(info => info.port), [result.port]);
@@ -946,20 +946,20 @@ describe("post-bind listener ownership", () => {
   it("uses normal bind fallback if the first port cannot be rebound", async () => {
     const { api, state } = loadServerLifecycle({
       probeResult: "foreign",
-      bindError: (port, attempt) => attempt > 10 && port === 28765 ? new Error("busy now") : null,
+      bindError: (port, attempt) => attempt > 10 && port === 8765 ? new Error("busy now") : null,
     });
-    assert.equal((await api.start()).port, 28766);
-    assert.deepEqual(state.servers[0].binds.slice(-2), [28765, 28766]);
+    assert.equal((await api.start()).port, 8766);
+    assert.deepEqual(state.servers[0].binds.slice(-2), [8765, 8766]);
     assert.equal(state.channels.length, 10);
   });
 
   it("recovers from a mix of foreign responses and native bind failures", async () => {
     const { api, state } = loadServerLifecycle({
-      probeResult: "foreign", bindError: port => port === 28765 ? null : new Error("busy"),
+      probeResult: "foreign", bindError: port => port === 8765 ? null : new Error("busy"),
     });
-    assert.equal((await api.start()).port, 28765);
+    assert.equal((await api.start()).port, 8765);
     assert.equal(state.channels.length, 1);
-    assert.deepEqual(state.connectionWrites.map(info => info.port), [28765]);
+    assert.deepEqual(state.connectionWrites.map(info => info.port), [8765]);
   });
 
   it("retains the existing failure when no port can be rebound", async () => {
@@ -968,7 +968,7 @@ describe("post-bind listener ownership", () => {
     });
     const result = await api.start();
     assert.equal(result.success, false);
-    assert.match(result.error, /Could not bind to any port in range 28765-28774.*busy now/);
+    assert.match(result.error, /Could not bind to any port in range 8765-8774.*busy now/);
     assert.equal(state.servers[0].listening, false);
     assert.equal(state.connection, null);
   });
@@ -997,7 +997,7 @@ describe("post-bind listener ownership", () => {
     sandbox.shutdown();
     state.pendingStops.shift()();
     assert.equal((await pending).success, false);
-    assert.deepEqual(state.servers[0].binds, [28765]);
+    assert.deepEqual(state.servers[0].binds, [8765]);
     assert.equal(state.servers[0].stops, 1);
     assert.equal(state.connection, null);
   });
@@ -1040,16 +1040,16 @@ describe("post-bind listener ownership", () => {
 });
 
 describe("probe through S1's real httpd parser", () => {
-  it("moves to 28766 when another add-on server answers the probe with its default 404", async () => {
+  it("moves to 8766 when another add-on server answers the probe with its default 404", async () => {
     // The second server has only the harness's own "/" handler. Our probe
     // handler belongs to the lifecycle server and is never registered here.
     const other = createHttpdHarness();
-    other.server.identity.add("http", "127.0.0.1", 28765);
+    other.server.identity.add("http", "127.0.0.1", 8765);
     const { api, state } = loadServerLifecycle({ httpd: other, holdProbes: true, holdStops: true });
     const pending = api.start();
     const server = state.servers[0];
     const firstProbe = state.channels[0];
-    assert.deepEqual(server.binds, [28765]);
+    assert.deepEqual(server.binds, [8765]);
     assert.equal(server.listening, true);
     assert.equal(server.handlers.has(firstProbe.url.pathname), true);
     assert.match(firstProbe.url.pathname, /^\/thunderbird-mcp-probe\/[0-9a-f]{64}$/);
@@ -1060,10 +1060,10 @@ describe("probe through S1's real httpd parser", () => {
     assert.ok(firstProbe.exchange.wire.includes("\r\n\r\n"), "the default 404 has a complete response head");
     assert.deepEqual(firstProbe.exchange.errors, [], "the probe passes S1's request parser");
     assert.equal(other.requests.length, 0, "the random probe path does not reach the other server's root handler");
-    assert.ok(state.logs.some(args => String(args[0]).includes("port 28765 is answered by another listener")));
+    assert.ok(state.logs.some(args => String(args[0]).includes("port 8765 is answered by another listener")));
     assert.equal(server.stops, 1);
     assert.equal(state.pendingStops.length, 1);
-    assert.deepEqual(server.binds, [28765], "rebind must wait for stop completion");
+    assert.deepEqual(server.binds, [8765], "rebind must wait for stop completion");
     assert.equal(state.channels.length, 1);
     assert.equal(state.connection, null);
     assert.deepEqual(state.connectionWrites, []);
@@ -1074,19 +1074,19 @@ describe("probe through S1's real httpd parser", () => {
     state.httpd = null;
     state.pendingStops.shift()();
     await new Promise(setImmediate);
-    assert.deepEqual(server.binds, [28765, 28766]);
+    assert.deepEqual(server.binds, [8765, 8766]);
     assert.equal(state.channels.length, 2);
-    assert.equal(state.channels[1].url.port, "28766");
+    assert.equal(state.channels[1].url.port, "8766");
     assert.equal(state.connection, null, "do not publish before the final probe completes");
     state.channels[1].respond();
     const result = await pending;
     assert.equal(result.success, true);
-    assert.equal(result.port, 28766);
+    assert.equal(result.port, 8766);
     assert.equal(server.listening, true);
-    assert.equal(server.port, 28766);
+    assert.equal(server.port, 8766);
     assert.equal(server.stops, 1);
-    assert.deepEqual(state.connectionWrites.map(info => info.port), [28766]);
-    assert.equal(state.connection.port, 28766);
+    assert.deepEqual(state.connectionWrites.map(info => info.port), [8766]);
+    assert.equal(state.connection.port, 8766);
     assert.ok(!state.logs.some(args => String(args[0]).includes("inconclusive")));
     for (const channel of state.channels) {
       assert.deepEqual(channel.headers, { Connection: "close" });
@@ -1095,7 +1095,7 @@ describe("probe through S1's real httpd parser", () => {
     assert.doesNotMatch(firstProbe.requestWire, /Authorization|Bearer/i);
     assert.equal(firstProbe.requestWire.includes(state.connection.token), false);
     assert.equal(other.socket.closed, false, "only our listener is stopped");
-    assert.match(other.request("GET / HTTP/1.1\r\nHost: 127.0.0.1:28765\r\n\r\n").wire, /^HTTP\/1\.1 200 OK\r\n/);
+    assert.match(other.request("GET / HTTP/1.1\r\nHost: 127.0.0.1:8765\r\n\r\n").wire, /^HTTP\/1\.1 200 OK\r\n/);
   });
 
   for (const mode of ["loopback", "listenAll"]) {
@@ -1124,8 +1124,8 @@ describe("configurable server port", () => {
     const { api, state, access } = loadServerLifecycle({
       bindError: port => port === 40000 ? new Error("busy") : null,
     });
-    assert.equal((await api.start()).port, 28765);
-    assert.deepEqual({ ...await api.getServerPort() }, { port: 28765, defaultPort: 28765, minPort: 1024, maxPort: 65535 });
+    assert.equal((await api.start()).port, 8765);
+    assert.deepEqual({ ...await api.getServerPort() }, { port: 8765, defaultPort: 8765, minPort: 1024, maxPort: 65535 });
     const result = await api.setServerPort(40000);
     assert.equal(result.success, true, result.error);
     assert.equal(result.port, 40001);
@@ -1135,7 +1135,7 @@ describe("configurable server port", () => {
     assert.equal(info.port, 40001);
     assert.equal(info.configuredPort, 40000);
 
-    assert.equal((await api.setServerPort(28765)).port, 28765);
+    assert.equal((await api.setServerPort(8765)).port, 8765);
     assert.equal(access.values.has(PREF), false, "the default is not pinned");
   });
 
@@ -1154,7 +1154,7 @@ describe("configurable server port", () => {
     for (const stored of [80, 70000, "30000"]) {
       const { api, access } = loadServerLifecycle();
       access.values.set(PREF, stored);
-      assert.equal((await api.start()).port, 28765, String(stored));
+      assert.equal((await api.start()).port, 8765, String(stored));
     }
   });
 
@@ -1170,7 +1170,7 @@ describe("configurable server port", () => {
     await api.start();
     const ui = loadServerStatus(api);
     await ui.loadServerPortPref();
-    assert.equal(ui.preferredPort.value, 28765);
+    assert.equal(ui.preferredPort.value, 8765);
     assert.equal(ui.savePortBtn.disabled, false);
 
     for (const value of ["80", "70000", "1e4", "30000.5"]) {
@@ -1190,29 +1190,29 @@ describe("configurable server port", () => {
 
     ui.preferredPort.value = "";
     await ui.savePortBtn.click();
-    assert.equal(ui.preferredPort.value, 28765);
+    assert.equal(ui.preferredPort.value, 8765);
     assert.equal(access.values.has(PREF), false);
   });
 });
 
 describe("options server status", () => {
   it("shows the non-default port notice and clears it as status changes", async () => {
-    let info = { running: true, port: 28766 };
+    let info = { running: true, port: 8766 };
     const ui = loadServerStatus({ getServerInfo: async () => {
       if (info instanceof Error) throw info;
       return info;
     } });
     for (const next of [
-      { running: true, port: 28765 },
-      { running: false, port: 28766 },
+      { running: true, port: 8765 },
+      { running: false, port: 8766 },
       { running: false, lastError: "Failed to start" },
       { running: true, port: null },
       new Error("API unavailable"),
     ]) {
-      info = { running: true, port: 28766 };
+      info = { running: true, port: 8766 };
       await ui.loadServerInfo();
       assert.equal(ui.serverPortNotice.hidden, false);
-      assert.match(ui.serverPortNotice.textContent, /28766.*28765/);
+      assert.match(ui.serverPortNotice.textContent, /8766.*8765/);
       assert.match(ui.serverPortNotice.textContent, /connection\.json.*stdio bridge/);
       info = next;
       await ui.loadServerInfo();
@@ -1250,7 +1250,7 @@ describe("options server status", () => {
     assert.equal(ui.retryServerBtn.hidden, true);
     assert.equal(ui.statusText.textContent, "Running");
     assert.equal(ui.statusDot.className, "status-dot running");
-    assert.equal(ui.serverPort.textContent, 28765);
+    assert.equal(ui.serverPort.textContent, 8765);
     assert.equal(ui.connFile.textContent, "/mock-tmp/thunderbird-mcp/connection.json");
     assert.equal((await api.getServerInfo()).lastError, null);
     assert.equal(ui.authRefreshes, 1);
@@ -1273,7 +1273,7 @@ describe("options server status", () => {
   });
 
   it("refreshes a previously running status when a listen-all restart fails", async () => {
-    let info = { running: true, port: 28765, lastError: null };
+    let info = { running: true, port: 8765, lastError: null };
     const ui = loadServerStatus({
       getServerInfo: async () => info,
       setListenAll: async () => {
@@ -1322,7 +1322,7 @@ describe("server startup lifecycle", () => {
     assert.equal((await api.start()).success, true);
     assert.equal(state.attempts, 2);
     assert.equal((await api.getServerInfo()).running, true);
-    assert.equal((await api.getServerInfo()).port, 28765);
+    assert.equal((await api.getServerInfo()).port, 8765);
     assert.equal((await api.getServerInfo()).lastError, null);
   });
 
@@ -1374,7 +1374,7 @@ describe("server startup lifecycle", () => {
 
     state.writeError = null;
     assert.equal((await api.start()).success, true);
-    assert.deepEqual(state.servers[1].binds, [28765]);
+    assert.deepEqual(state.servers[1].binds, [8765]);
     assert.equal((await api.getServerInfo()).running, true);
   });
 
@@ -1403,7 +1403,7 @@ describe("server startup lifecycle", () => {
   it("allows retry after exhausting the port range", async () => {
     const { api, sandbox, state } = loadServerLifecycle({ bindError: new Error("port busy") });
     assert.equal((await api.start()).success, false);
-    assert.deepEqual(state.servers[0].binds, Array.from({ length: 10 }, (_, i) => 28765 + i));
+    assert.deepEqual(state.servers[0].binds, Array.from({ length: 10 }, (_, i) => 8765 + i));
     assert.equal(state.servers[0].listening, false);
     assert.equal(state.timers.length, 0);
     assert.equal(sandbox.__tbMcpStartPromise, null);
@@ -1475,9 +1475,9 @@ describe("server startup lifecycle", () => {
       assert.equal((await secondSetter).success, true);
       assert.equal(state.attempts, 3);
       assert.equal(state.servers[1].listening, false);
-      assert.deepEqual(state.servers[2].binds, [28765]);
+      assert.deepEqual(state.servers[2].binds, [8765]);
       assert.equal(state.pendingStops.length, 0);
-      assert.equal(state.connection.port, 28765);
+      assert.equal(state.connection.port, 8765);
       assert.equal((await api.getServerInfo()).running, true);
     });
 
@@ -1502,8 +1502,8 @@ describe("server startup lifecycle", () => {
       assert.equal((await restart).success, true);
       assert.equal(state.attempts, 2);
       assert.equal(state.servers[0].listening, false);
-      assert.deepEqual(state.servers[1].binds, [28765]);
-      assert.equal(state.connection.port, 28765);
+      assert.deepEqual(state.servers[1].binds, [8765]);
+      assert.equal(state.connection.port, 8765);
       assert.equal((await api.getServerInfo()).running, true);
     });
 
@@ -1515,8 +1515,8 @@ describe("server startup lifecycle", () => {
       });
       const oldStart = api.start();
       await new Promise(setImmediate);
-      const newer = Promise.resolve({ success: true, port: 28770 });
-      const newerConnection = { port: 28770, token: "new", pid: 4242 };
+      const newer = Promise.resolve({ success: true, port: 8770 });
+      const newerConnection = { port: 8770, token: "new", pid: 4242 };
       sandbox.__tbMcpStartPromise = newer;
       sandbox.__tbMcpLastStartError = null;
       state.connection = newerConnection;
@@ -1544,7 +1544,7 @@ describe("server startup lifecycle", () => {
     state.pendingStops.shift()();
     assert.equal((await restart).success, true);
     assert.equal(state.servers[0].listening, false);
-    assert.deepEqual(state.servers[1].binds, [28765]);
+    assert.deepEqual(state.servers[1].binds, [8765]);
   });
 
   it("follows a direct retry that replaces the startup a setter is waiting for", async () => {
@@ -1568,7 +1568,7 @@ describe("server startup lifecycle", () => {
     assert.equal(state.attempts, 3);
     assert.equal(state.servers[0].listening, false);
     assert.equal(state.servers[1].listening, true);
-    assert.equal(state.connection.port, 28765);
+    assert.equal(state.connection.port, 8765);
     assert.equal((await api.getServerInfo()).running, true);
     assert.equal(sandbox.__tbMcpRestartPromise, null);
   });
@@ -1579,9 +1579,9 @@ describe("server startup lifecycle", () => {
     const restart = api.setListenAll(false);
     await new Promise(resolve => setImmediate(resolve));
 
-    const newerResult = { success: true, port: 28770 };
+    const newerResult = { success: true, port: 8770 };
     const newer = Promise.resolve(newerResult);
-    const newerConnection = { port: 28770, token: "new", pid: 4242 };
+    const newerConnection = { port: 8770, token: "new", pid: 4242 };
     sandbox.__tbMcpStartPromise = newer;
     state.connection = newerConnection;
     state.pendingStops.shift()();
@@ -1595,7 +1595,7 @@ describe("server startup lifecycle", () => {
   it("does not report running from a cached promise or stale connection file", async () => {
     const { api, sandbox, state } = loadServerLifecycle();
     sandbox.__tbMcpStartPromise = Promise.resolve({ success: false });
-    state.connection = { port: 28765, token: "old", pid: 1 };
+    state.connection = { port: 8765, token: "old", pid: 1 };
     assert.equal((await api.getServerInfo()).running, false);
   });
 
