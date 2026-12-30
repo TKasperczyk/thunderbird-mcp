@@ -70,7 +70,7 @@ function validateGetMessagesLimitInput() {
 // BEGIN OPTIONS SERVER STATUS
 const retryServerBtn = document.getElementById("retryServerBtn");
 const serverPortNotice = document.getElementById("serverPortNotice");
-const DEFAULT_SERVER_PORT = 8765;
+const DEFAULT_SERVER_PORT = 28765;
 
 async function loadServerInfo() {
   serverPortNotice.hidden = true;
@@ -83,8 +83,9 @@ async function loadServerInfo() {
       statusText.textContent = "Running";
       serverPort.textContent = info.port || "--";
       connFile.textContent = info.connectionFile || "--";
-      if (Number.isInteger(info.port) && info.port > 0 && info.port !== DEFAULT_SERVER_PORT) {
-        serverPortNotice.textContent = `The server is using port ${info.port} instead of ${DEFAULT_SERVER_PORT}. Direct HTTP clients must use the current port from connection.json. The stdio bridge discovers it automatically.`;
+      const preferredPort = info.configuredPort || DEFAULT_SERVER_PORT;
+      if (Number.isInteger(info.port) && info.port > 0 && info.port !== preferredPort) {
+        serverPortNotice.textContent = `The server is using port ${info.port} instead of ${preferredPort}. Direct HTTP clients must use the current port from connection.json. The stdio bridge discovers it automatically.`;
         serverPortNotice.hidden = false;
       }
     } else {
@@ -798,5 +799,59 @@ saveListenAllBtn.addEventListener("click", async () => {
   saveListenAllBtn.disabled = false;
 });
 // END OPTIONS LISTEN ALL SAVE
+
+// BEGIN OPTIONS SERVER PORT
+const preferredPortInput = document.getElementById("preferredPort");
+const savePortBtn = document.getElementById("savePortBtn");
+const savePortStatus = document.getElementById("savePortStatus");
+
+async function loadServerPortPref() {
+  try {
+    const { port, defaultPort, minPort, maxPort } = await browser.mcpServer.getServerPort();
+    preferredPortInput.min = minPort;
+    preferredPortInput.max = maxPort;
+    preferredPortInput.placeholder = defaultPort;
+    preferredPortInput.value = port;
+    preferredPortInput.disabled = false;
+    savePortBtn.disabled = false;
+  } catch (e) {
+    savePortStatus.textContent = "Error loading setting: " + e.message;
+    savePortStatus.className = "save-status error";
+  }
+}
+
+savePortBtn.addEventListener("click", async () => {
+  // An empty field restores the default shown as the placeholder.
+  const rawPort = String(preferredPortInput.value).trim() || String(preferredPortInput.placeholder);
+  const port = Number(rawPort);
+  if (!/^\d+$/.test(rawPort) || port < Number(preferredPortInput.min) || port > Number(preferredPortInput.max)) {
+    savePortStatus.textContent = `Enter a port from ${preferredPortInput.min} to ${preferredPortInput.max}.`;
+    savePortStatus.className = "save-status error";
+    return;
+  }
+  savePortBtn.disabled = true;
+  savePortStatus.textContent = "Saving...";
+  savePortStatus.className = "save-status";
+  try {
+    const result = await browser.mcpServer.setServerPort(port);
+    if (result.error) {
+      savePortStatus.textContent = result.error;
+      savePortStatus.className = "save-status error";
+    } else {
+      preferredPortInput.value = port;
+      savePortStatus.textContent = "Saved.";
+    }
+  } catch (e) {
+    savePortStatus.textContent = "Error: " + e.message;
+    savePortStatus.className = "save-status error";
+  }
+  await loadServerInfo();
+  // A restart rotates the session token shown under Authentication.
+  await loadAuthenticationConfig({ preserveStableInput: true });
+  savePortBtn.disabled = false;
+});
+// END OPTIONS SERVER PORT
+
+loadServerPortPref();
 
 loadListenAllPref();
