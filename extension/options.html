@@ -225,6 +225,15 @@
     <button id="saveListenAllBtn" disabled>Save</button>
     <span id="saveListenAllStatus" class="save-status"></span>
   </div>
+  <p class="mode-note" id="preferredPortNote">
+    Preferred port. If it is taken, the server tries the next ports. Saving restarts the server.
+  </p>
+  <div class="save-row">
+    <label for="preferredPort">Port</label>
+    <input type="number" id="preferredPort" step="1" aria-describedby="preferredPortNote savePortStatus" disabled>
+    <button id="savePortBtn" disabled>Save port</button>
+    <span id="savePortStatus" class="save-status" role="status"></span>
+  </div>
 </div>
 
 <div class="section">

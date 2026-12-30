@@ -597,6 +597,55 @@ describe("Tool metadata: getToolAccessConfig sorting", () => {
   });
 });
 
+describe("Tool annotations and error results over HTTP", () => {
+  it("lists behavior hints that match what each tool can do", async () => {
+    const runtime = loadPrivacyRuntime();
+    const { result } = await runtime.http("tools/list");
+    const hints = Object.fromEntries(result.tools.map(tool => {
+      assert.deepEqual(Object.keys(tool).sort(), ["annotations", "description", "inputSchema", "name"]);
+      return [tool.name, tool.annotations];
+    }));
+    for (const tool of runtime.buildTools()) {
+      if (tool.crud !== "read") assert.equal(hints[tool.name].readOnlyHint, false, tool.name);
+      if (["update", "delete"].includes(tool.crud)) assert.equal(hints[tool.name].destructiveHint, true, tool.name);
+    }
+    for (const name of ["listAccounts", "searchMessages", "getMessage", "dryRunCompose", "listEvents"]) {
+      assert.deepEqual(hints[name], { readOnlyHint: true }, name);
+    }
+    for (const name of ["displayMessage", "refreshFolder", "refreshCalendar", "createFolder", "createTask"]) {
+      assert.deepEqual(hints[name], { readOnlyHint: false, destructiveHint: false }, name);
+    }
+    for (const name of ["sendMail", "replyToMessage", "forwardMessage", "saveDraft", "createFilter"]) {
+      assert.deepEqual(hints[name], { readOnlyHint: false, destructiveHint: true }, name);
+    }
+  });
+
+  it("returns tool failures as isError results and keeps protocol errors for unknown tools", async () => {
+    const runtime = loadPrivacyRuntime();
+    const call = (name, args = {}) => runtime.http("tools/call", { name, arguments: args });
+    const errorOf = response => {
+      assert.equal(response.error, undefined);
+      assert.equal(response.result.isError, true);
+      return JSON.parse(response.result.content[0].text).error;
+    };
+    assert.match(errorOf(await call("getMessage")), /Invalid parameters.*messageId/);
+    assert.equal(runtime.calls.length, 0);
+
+    runtime.handlerResults.set("listAccounts", { error: "Account unavailable" });
+    assert.equal(errorOf(await call("listAccounts")), "Account unavailable");
+    runtime.handlerResults.set("listAccounts", { get accounts() { throw new Error("store is locked"); } });
+    assert.match(errorOf(await call("listAccounts")), /store is locked/);
+
+    runtime.handlerResults.set("listAccounts", { success: true, error: null });
+    const ok = await call("listAccounts");
+    assert.ok(!("isError" in ok.result));
+
+    const unknown = await call("noSuchTool");
+    assert.equal(unknown.result, undefined);
+    assert.match(unknown.error.message, /Unknown tool: noSuchTool/);
+  });
+});
+
 describe("Tool metadata: tools/list stripping", () => {
   /**
    * Mirrors the production tools/list stripping logic.

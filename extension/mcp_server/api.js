@@ -32,6 +32,8 @@ const resProto = Cc[
 
 const MCP_DEFAULT_PORT = 8765;
 const MCP_MAX_PORT_ATTEMPTS = 10;
+const MCP_MIN_PORT = 1024;
+const MCP_MAX_PORT = 65535;
 const CONNECTION_FILE_REFRESH_MS = 30 * 1000;
 
 // Versions of the MCP protocol this server understands. Behavior never depends
@@ -53,6 +55,23 @@ let _cachedExtVersion = null;
 function isListenAllEnabled() {
   try { return Services.prefs.getBoolPref(PREF_LISTEN_ALL, false); } catch { return false; }
 }
+
+// BEGIN SERVER PORT PREFERENCE
+function isValidServerPort(port) {
+  return Number.isInteger(port) && port >= MCP_MIN_PORT && port <= MCP_MAX_PORT;
+}
+
+// First port the server tries. A missing or out-of-range preference must not
+// prevent startup, so it falls back to the default.
+function getConfiguredServerPort() {
+  try {
+    const port = Services.prefs.getIntPref(PREF_SERVER_PORT, MCP_DEFAULT_PORT);
+    return isValidServerPort(port) ? port : MCP_DEFAULT_PORT;
+  } catch {
+    return MCP_DEFAULT_PORT;
+  }
+}
+// END SERVER PORT PREFERENCE
 
 // BEGIN CONNECTION INFO REFRESH HELPERS
 function stopConnectionInfoRefreshTimer() {
@@ -1485,6 +1504,7 @@ const PREF_ALLOW_SKIP_REVIEW_ATTENDEE_FREE_EVENTS = "extensions.thunderbird-mcp.
 const PREF_STABLE_AUTH_TOKEN = "extensions.thunderbird-mcp.stableAuthToken";
 const PREF_GET_MESSAGES_LIMIT = "extensions.thunderbird-mcp.getMessagesLimit";
 const PREF_LISTEN_ALL = "extensions.thunderbird-mcp.listenAll";
+const PREF_SERVER_PORT = "extensions.thunderbird-mcp.serverPort";
 const PREF_ALLOW_ENCRYPTED_MESSAGES = "extensions.thunderbird-mcp.allowEncryptedMessages";
 const PREF_ALLOW_ALL_CALENDARS = "extensions.thunderbird-mcp.allowAllCalendars";
 const PREF_ALLOW_ALL_ADDRESS_BOOKS = "extensions.thunderbird-mcp.allowAllAddressBooks";
@@ -3810,6 +3830,23 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
       definitions.find(tool => tool.name === "dryRunCompose").inputSchema =
         stripSchemaDescriptions(definitions.find(tool => tool.name === "sendMail").inputSchema);
       return definitions;
+    }
+
+    // MCP behavior hints. Clients may skip confirmation for readOnlyHint tools,
+    // so anything that is not plainly a lookup must not claim it.
+    // "read" in Tool Access, but these open UI or synchronize mail/calendars.
+    const READ_TOOLS_WITH_EFFECTS = new Set(["displayMessage", "refreshFolder", "refreshCalendar"]);
+    // "create" in Tool Access, but these can send mail, replace a draft, or
+    // install a rule that later moves or deletes mail.
+    const DESTRUCTIVE_CREATE_TOOLS = new Set([
+      "sendMail", "replyToMessage", "forwardMessage", "saveDraft", "createFilter",
+    ]);
+    function getToolAnnotations({ name, crud }) {
+      if (crud === "read") {
+        return READ_TOOLS_WITH_EFFECTS.has(name)
+          ? { readOnlyHint: false, destructiveHint: false } : { readOnlyHint: true };
+      }
+      return { readOnlyHint: false, destructiveHint: crud !== "create" || DESTRUCTIVE_CREATE_TOOLS.has(name) };
     }
     // END TOOL SCHEMA BUILDER
 
@@ -17827,7 +17864,10 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                       break;
                     case "tools/list":
                       // Strip internal metadata (group, crud, title) — only expose MCP-spec fields
-                      result = { tools: buildTools().filter(t => isToolEnabled(t.name)).map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) };
+                      result = { tools: buildTools().filter(t => isToolEnabled(t.name)).map(tool => ({
+                        name: tool.name, description: tool.description, inputSchema: tool.inputSchema,
+                        annotations: getToolAnnotations(tool),
+                      })) };
                       break;
                     case "tools/call":
                       if (!params?.name) {
@@ -17836,17 +17876,28 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                       if (!isToolEnabled(params.name)) {
                         throw new Error(`Tool is disabled: ${params.name}`);
                       }
+                      if (!buildTools().some(tool => tool.name === params.name)) {
+                        throw new Error(`Unknown tool: ${params.name}`);
+                      }
                       {
-                        const toolArgs = coerceToolArgs(params.name, params.arguments || {});
-                        const blockers = [];
-                        const validationErrors = validateToolArgs(params.name, toolArgs, blockers);
-                        if (validationErrors.length > 0) {
-                          throw new Error(`Invalid parameters for '${params.name}': ${validationErrors.join("; ")}`);
+                        // Failures of a known tool are results with isError, so the
+                        // model sees the reason and can correct its call. JSON-RPC
+                        // errors are reserved for unknown or disabled tools.
+                        let toolResult;
+                        try {
+                          const toolArgs = coerceToolArgs(params.name, params.arguments || {});
+                          const blockers = [];
+                          const validationErrors = validateToolArgs(params.name, toolArgs, blockers);
+                          if (validationErrors.length > 0) {
+                            throw new Error(`Invalid parameters for '${params.name}': ${validationErrors.join("; ")}`);
+                          }
+                          toolResult = blockers.length
+                            ? dryRunCompose(toolArgs, blockers) : await callTool(params.name, toolArgs);
+                        } catch (e) {
+                          toolResult = { error: String(e) };
                         }
-                        result = {
-                          content: buildToolResultContent(blockers.length
-                            ? dryRunCompose(toolArgs, blockers) : await callTool(params.name, toolArgs))
-                        };
+                        result = { content: buildToolResultContent(toolResult) };
+                        if (typeof toolResult?.error === "string" && toolResult.error) result.isError = true;
                       }
                       break;
                     default:
@@ -17889,14 +17940,15 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             let boundPort = null;
             let firstBoundPort = null;
             let lastBindError = null;
-            const lastPort = MCP_DEFAULT_PORT + MCP_MAX_PORT_ATTEMPTS - 1;
+            const firstPort = getConfiguredServerPort();
+            const lastPort = Math.min(firstPort + MCP_MAX_PORT_ATTEMPTS - 1, MCP_MAX_PORT);
             const listenAll = isListenAllEnabled();
             for (let pass = 0; pass < 2 && boundPort === null; pass++) {
               if (pass === 1) {
                 if (firstBoundPort === null) break;
                 console.warn("thunderbird-mcp: could not confirm a listener; starting with normal port fallback");
               }
-              for (let tryPort = pass === 0 ? MCP_DEFAULT_PORT : firstBoundPort; tryPort <= lastPort; tryPort++) {
+              for (let tryPort = pass === 0 ? firstPort : firstBoundPort; tryPort <= lastPort; tryPort++) {
                 if (startup.cancelled) throw new Error(SERVER_START_CANCELLED);
                 try {
                   if (listenAll) server.startAll(tryPort);
@@ -17932,7 +17984,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             }
             if (startup.cancelled) throw new Error(SERVER_START_CANCELLED);
             if (boundPort === null) {
-              throw new Error(`Could not bind to any port in range ${MCP_DEFAULT_PORT}-${lastPort}: ${lastBindError}`, { cause: lastBindError });
+              throw new Error(`Could not bind to any port in range ${firstPort}-${lastPort}: ${lastBindError}`, { cause: lastBindError });
             }
 
             // Write the connection file fresh on initial start so the secure
@@ -18037,6 +18089,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             running: !!globalThis.__tbMcpServer,
             lastError: globalThis.__tbMcpLastStartError || null,
             port,
+            configuredPort: getConfiguredServerPort(),
             connectionFile,
             buildVersion,
             buildDate,
@@ -18399,6 +18452,31 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
           }, `[MCP] setListenAll called with: ${listenAll}`);
         },
         // END LISTEN ALL SETTER
+
+        // BEGIN SERVER PORT OPTIONS
+        getServerPort: async function() {
+          return {
+            port: getConfiguredServerPort(),
+            defaultPort: MCP_DEFAULT_PORT,
+            minPort: MCP_MIN_PORT,
+            maxPort: MCP_MAX_PORT,
+          };
+        },
+
+        setServerPort: async function(port) {
+          if (!isValidServerPort(port)) {
+            return { error: `Port must be an integer from ${MCP_MIN_PORT} to ${MCP_MAX_PORT}` };
+          }
+          return await restartListener.call(this, () => {
+            // Leave the default unstored so a later default change applies.
+            if (port === MCP_DEFAULT_PORT) {
+              try { Services.prefs.clearUserPref(PREF_SERVER_PORT); } catch { /* ignore */ }
+            } else {
+              Services.prefs.setIntPref(PREF_SERVER_PORT, port);
+            }
+          }, `[MCP] setServerPort called with: ${port}`);
+        },
+        // END SERVER PORT OPTIONS
       }
     };
   }

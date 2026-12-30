@@ -1281,6 +1281,8 @@ async function inlineAttachmentPaths(args, options = {}) {
 
 const SAVE_MESSAGE_TOOL = {
   name: 'saveMessage',
+  // overwrite: true can replace an existing file.
+  annotations: { readOnlyHint: false, destructiveHint: true },
   description: 'Save a message as an .eml and optionally export loose attachments into the configured directory on the bridge machine.',
   inputSchema: {
     type: 'object',
@@ -1793,9 +1795,12 @@ async function handleMessage(line, config = {}, forward = forwardToThunderbird) 
         fetchMessage: request => forward(request, config),
         profileRoots: () => cachedCandidateList.map(candidate => candidate.data.profileRoots).flat().filter(Boolean),
       });
-      return { jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: JSON.stringify(saved) }] } };
+      return {
+        jsonrpc: '2.0', id: message.id,
+        result: { content: [{ type: 'text', text: JSON.stringify(saved) }], ...(saved.error ? { isError: true } : {}) },
+      };
     } catch (error) {
-      return { jsonrpc: '2.0', id: message.id, error: { code: -32000, message: error.message } };
+      return toolErrorResponse(message.id, error.message);
     }
   }
   const response = await forward(message, config);
@@ -1985,6 +1990,16 @@ function compactToolResultJsonText(response) {
 }
 
 // BEGIN BRIDGE FORWARDING
+// Failures the model can correct are tool results, in the same { error } shape
+// the extension uses. JSON-RPC errors stay for transport and protocol faults.
+function toolErrorResponse(id, message) {
+  return {
+    jsonrpc: '2.0',
+    id,
+    result: { content: [{ type: 'text', text: JSON.stringify({ error: message }) }], isError: true },
+  };
+}
+
 function requirePinnedConnectionFile(host, connectionFile) {
   if (host && !connectionFile?.trim()) {
     throw new Error(`${HOST_ENV} requires a pinned ${CONNECTION_FILE_ENV}`);
@@ -2008,7 +2023,7 @@ async function forwardToThunderbird(message, { host, connectionFile, inlineOnly 
     try {
       await inlineAttachmentPaths(message.params.arguments, { fields: attachmentFields, inlineOnly });
     } catch (error) {
-      return { jsonrpc: '2.0', id: message.id, error: { code: -32602, message: error.message } };
+      return toolErrorResponse(message.id, error.message);
     }
   }
 
@@ -2049,15 +2064,12 @@ async function forwardToThunderbird(message, { host, connectionFile, inlineOnly 
         await inlineAttachmentPaths(args, { profileRoots, fields: attachmentFields });
         requestMessage = { ...message, params: { ...message.params, arguments: args } };
       } catch (e) {
-        return { jsonrpc: '2.0', id: message.id, error: { code: -32602, message: e.message } };
+        return toolErrorResponse(message.id, e.message);
       }
     }
     const postData = JSON.stringify(requestMessage);
     if (Buffer.byteLength(postData, 'utf8') > MAX_REQUEST_BYTES) {
-      return {
-        jsonrpc: '2.0', id: message.id,
-        error: { code: -32602, message: 'Thunderbird request exceeds the 32 MiB JSON limit. Reduce the body or attachments and inline images (about 24 MiB raw combined, before JSON overhead).' },
-      };
+      return toolErrorResponse(message.id, 'Thunderbird request exceeds the 32 MiB JSON limit. Reduce the body or attachments and inline images (about 24 MiB raw combined, before JSON overhead).');
     }
     try {
       const response = await tryRequest(host, postData, connInfo.port, connInfo.token, policy);

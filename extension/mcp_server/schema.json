@@ -234,6 +234,26 @@
         ]
       },
       {
+        "name": "getServerPort",
+        "type": "function",
+        "async": true,
+        "description": "Get the first port the server tries, with the default and the allowed range",
+        "parameters": []
+      },
+      {
+        "name": "setServerPort",
+        "type": "function",
+        "async": true,
+        "description": "Set the first port the server tries. The next ports are tried when it is taken. Server will be restarted.",
+        "parameters": [
+          {
+            "name": "port",
+            "type": "integer",
+            "description": "Integer from 1024 to 65535. The default port clears the preference."
+          }
+        ]
+      },
+      {
         "name": "setSendLaterInfo",
         "type": "function",
         "async": true,

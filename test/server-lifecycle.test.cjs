@@ -194,9 +194,12 @@ function loadServerLifecycle(overrides = {}) {
     toolAccess: access.policy,
     readAccessListPref: access.readAccessListPref,
     buildTools: access.buildTools,
+    getToolAnnotations: access.getToolAnnotations,
     getConfiguredGetMessagesLimit: access.getConfiguredGetMessagesLimit,
     MCP_DEFAULT_PORT: 8765,
     MCP_MAX_PORT_ATTEMPTS: 10,
+    MCP_MIN_PORT: 1024,
+    MCP_MAX_PORT: 65535,
     CONNECTION_FILE_REFRESH_MS: 30000,
     console: {
       log: (...args) => state.logs.push(args),
@@ -321,6 +324,7 @@ function loadServerLifecycle(overrides = {}) {
     },
     isListenAllEnabled: () => !!state.listenAll,
     PREF_LISTEN_ALL: "extensions.thunderbird-mcp.listenAll",
+    PREF_SERVER_PORT: "extensions.thunderbird-mcp.serverPort",
     readConnectionInfo: () => ({ path: connectionPath, data: state.connection }),
     removeConnectionInfo() {
       state.removals++;
@@ -371,6 +375,7 @@ function loadServerLifecycle(overrides = {}) {
       "UNDISABLEABLE_TOOLS", "GROUP_ORDER", "GROUP_LABELS", "CRUD_ORDER"].map(getConstantDeclaration),
     // Saved-search initialization reuses the production folder-role constants.
     markedSnippet("OUTBOX DESTINATION GUARD"),
+    markedSnippet("SERVER PORT PREFERENCE"),
     markedSnippet("CONNECTION INFO REFRESH HELPERS"),
     markedSnippet("SENSITIVE ATTACHMENT PATH HELPERS"),
     markedSnippet("THUNDERBIRD PROFILE ROOTS"),
@@ -387,6 +392,7 @@ function loadServerLifecycle(overrides = {}) {
         ${markedSnippet("SERVER LIFECYCLE")}
         ${markedSnippet("OPTIONS ACCESS API")}
         ${markedSnippet("LISTEN ALL SETTER")}
+        ${markedSnippet("SERVER PORT OPTIONS")}
         ${markedSnippet("STABLE TOKEN OPTIONS")}
         ${markedSnippet("CURRENT AUTH TOKEN API")}
       };
@@ -406,6 +412,9 @@ function loadServerStatus(api, { authentication = false } = {}) {
   const saveStart = source.indexOf("// BEGIN OPTIONS LISTEN ALL SAVE");
   const saveEnd = source.indexOf("// END OPTIONS LISTEN ALL SAVE", saveStart);
   assert.ok(saveStart >= 0 && saveEnd > saveStart, "options listen-all save markers missing");
+  const portStart = source.indexOf("// BEGIN OPTIONS SERVER PORT");
+  const portEnd = source.indexOf("// END OPTIONS SERVER PORT", portStart);
+  assert.ok(portStart >= 0 && portEnd > portStart, "options server port markers missing");
   const authStart = source.indexOf("// BEGIN OPTIONS AUTHENTICATION");
   const authEnd = source.indexOf("// END OPTIONS AUTHENTICATION", authStart);
   assert.ok(authStart >= 0 && authEnd > authStart, "options authentication markers missing");
@@ -416,6 +425,7 @@ function loadServerStatus(api, { authentication = false } = {}) {
   const elements = Object.fromEntries([
     "statusDot", "statusText", "serverPort", "serverPortNotice", "connFile", "buildInfo", "retryServerBtn",
     "listenAllCheckbox", "saveListenAllBtn", "saveListenAllStatus",
+    "preferredPort", "savePortBtn", "savePortStatus",
     ...(authentication ? authElements : []),
   ].map(id => [id, {
     textContent: "", className: "", hidden: true, disabled: false,
@@ -431,9 +441,9 @@ function loadServerStatus(api, { authentication = false } = {}) {
     document: { getElementById: id => elements[id] },
     browser: { mcpServer: api },
   };
-  vm.runInNewContext(source.slice(start, end) + "\n" + source.slice(saveStart, saveEnd) +
+  vm.runInNewContext(source.slice(start, end) + "\n" + source.slice(saveStart, saveEnd) + "\n" + source.slice(portStart, portEnd) +
     (authentication ? "\n" + source.slice(authStart, authEnd) : "") +
-    "\nthis.loadServerInfo = loadServerInfo;", ui);
+    "\nthis.loadServerInfo = loadServerInfo; this.loadServerPortPref = loadServerPortPref;", ui);
   return ui;
 }
 
@@ -1105,6 +1115,84 @@ describe("probe through S1's real httpd parser", () => {
       assert.match(httpd.request(`GET ${state.channels[0].url.pathname} HTTP/1.1\r\nHost: 127.0.0.1:${HTTPD_PORT}\r\n\r\n`).wire, /^HTTP\/1\.1 404 /);
     });
   }
+});
+
+describe("configurable server port", () => {
+  const PREF = "extensions.thunderbird-mcp.serverPort";
+
+  it("restarts on the saved port and falls back to the following ports", async () => {
+    const { api, state, access } = loadServerLifecycle({
+      bindError: port => port === 40000 ? new Error("busy") : null,
+    });
+    assert.equal((await api.start()).port, 8765);
+    assert.deepEqual({ ...await api.getServerPort() }, { port: 8765, defaultPort: 8765, minPort: 1024, maxPort: 65535 });
+    const result = await api.setServerPort(40000);
+    assert.equal(result.success, true, result.error);
+    assert.equal(result.port, 40001);
+    assert.equal(access.values.get(PREF), 40000);
+    assert.equal(state.connection.port, 40001);
+    const info = await api.getServerInfo();
+    assert.equal(info.port, 40001);
+    assert.equal(info.configuredPort, 40000);
+
+    assert.equal((await api.setServerPort(8765)).port, 8765);
+    assert.equal(access.values.has(PREF), false, "the default is not pinned");
+  });
+
+  it("rejects invalid ports without touching the running server", async () => {
+    const { api, state, access } = loadServerLifecycle();
+    await api.start();
+    for (const port of [0, 80, 1023, 65536, 30000.5, NaN, "30000", null]) {
+      assert.match((await api.setServerPort(port)).error, /integer from 1024 to 65535/);
+    }
+    assert.equal(access.values.has(PREF), false);
+    assert.equal(state.attempts, 1);
+    assert.equal(state.servers[0].listening, true);
+  });
+
+  it("starts on the default when the stored preference is unusable", async () => {
+    for (const stored of [80, 70000, "30000"]) {
+      const { api, access } = loadServerLifecycle();
+      access.values.set(PREF, stored);
+      assert.equal((await api.start()).port, 8765, String(stored));
+    }
+  });
+
+  it("never tries ports above 65535", async () => {
+    const { api, state, access } = loadServerLifecycle({ bindError: () => new Error("busy") });
+    access.values.set(PREF, 65534);
+    assert.match((await api.start()).error, /range 65534-65535/);
+    assert.deepEqual(state.servers[0].binds, [65534, 65535]);
+  });
+
+  it("saves from Options, validates input and compares the notice with the preferred port", async () => {
+    const { api, access } = loadServerLifecycle();
+    await api.start();
+    const ui = loadServerStatus(api);
+    await ui.loadServerPortPref();
+    assert.equal(ui.preferredPort.value, 8765);
+    assert.equal(ui.savePortBtn.disabled, false);
+
+    for (const value of ["80", "70000", "1e4", "30000.5"]) {
+      ui.preferredPort.value = value;
+      await ui.savePortBtn.click();
+      assert.match(ui.savePortStatus.textContent, /1024 to 65535/, value);
+    }
+    assert.equal(access.values.has(PREF), false);
+
+    ui.preferredPort.value = "40000";
+    await ui.savePortBtn.click();
+    assert.equal(ui.savePortStatus.textContent, "Saved.");
+    assert.equal(ui.serverPort.textContent, 40000);
+    assert.equal(ui.serverPortNotice.hidden, true, "a chosen port is not a deviation");
+    assert.equal(ui.authRefreshes, 1);
+    assert.equal(ui.savePortBtn.disabled, false);
+
+    ui.preferredPort.value = "";
+    await ui.savePortBtn.click();
+    assert.equal(ui.preferredPort.value, 8765);
+    assert.equal(access.values.has(PREF), false);
+  });
 });
 
 describe("options server status", () => {
